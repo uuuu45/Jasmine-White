@@ -9,13 +9,16 @@
 | 实验准备 | 可选实验父目录、校验参数、预览目录树、创建目录并设为当前实验。预览和生成共用规则，生成可重试并保留已有数据。 |
 | 工况管理 | 可扫描当前实验或打开已有实验，按工况统计原图、DAT 和发布 PNG。支持搜索、筛选、分页、批量选择、目录详情和样本图像预览。清理仅适用于选中的空工况。 |
 | 参数配置 | 已有 PIVlab、ROI/Mask 和 Tecplot 的页面布局。参数保存、原图坐标编辑和外部工具调用待接入。 |
-| 运行工作站、图片转视频、实验归档、设置 | 已有页面布局。任务执行、恢复、视频导出、归档、背景保存及插件启停待接入。 |
+| 运行工作站、图片转视频、实验归档 | 已有页面布局。任务执行、恢复、视频导出及归档待接入。 |
+| 设置 | 支持主题切换和内置资源监控插件启停。背景保存待接入。 |
 
 应用提供 C「海军蓝 + 科技蓝」、D「暖灰 + 赤陶铜」、E「全深色 + 柔和琥珀」三套主题，默认 E。窗口基准为 1440×900，最小为 760×420，均为逻辑像素。当前实验和表单草稿保留在应用会话中，重启后需重新选取实验。
 
 ## 在 Windows 上运行和构建
 
 准备 Node.js 24、npm、Rust stable MSVC 工具链、Microsoft C++ Build Tools 的「使用 C++ 的桌面开发」组件和 WebView2 Runtime。仓库的 `package-lock.json` 和 `src-tauri/Cargo.lock` 固定依赖版本。以下命令在仓库根目录运行。
+
+已有本地副本时，可用 `git pull --ff-only origin main` 同步，再重新安装锁定的依赖。各电脑分别构建自己的 EXE。
 
 ```powershell
 npm.cmd ci
@@ -27,7 +30,7 @@ npm.cmd run tauri dev
 ```powershell
 npm.cmd run lint
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-npm.cmd run tauri build -- --no-bundle --locked
+npm.cmd run tauri build -- --no-bundle -- --locked
 ```
 
 构建输出为 `src-tauri/target/release/Jasmine White.exe`。若终端找不到 `cargo`，确认 Rust 工具链已安装并将 `%USERPROFILE%\.cargo\bin` 加入 `PATH`。当前配置生成可执行文件，安装包和其他操作系统尚未验证。
@@ -40,6 +43,7 @@ npm.cmd run tauri build -- --no-bundle --locked
 | 实验准备 | [页面](src/pages/ExperimentPreparation.tsx)、[交互逻辑](src/pages/useExperimentPreparation.ts)、[Rust 目录规划与生成](src-tauri/src/experiment.rs) |
 | 工况管理 | [页面](src/pages/Conditions.tsx)、[交互逻辑](src/pages/useConditions.ts)、[Rust 扫描、预览与清理](src-tauri/src/conditions.rs) |
 | 桌面命令与窗口配置 | [命令注册](src-tauri/src/main.rs)、[Tauri 配置](src-tauri/tauri.conf.json) |
+| 内置资源监控插件 | [插件清单和界面入口](src/plugins/resource-monitor/index.ts)、[Tauri 插件入口](src-tauri/src/plugins/resource_monitor.rs) |
 | 下一轮状态与验收历史 | [当前任务](当前任务.md)、[已完成内容](已完成内容.md) |
 
 重构每个模块时同时对照 [编号参考图](PIV_UI_参考图/)、[UI 实现要求](PIV_Workstation_UI_实现与代码要求.md) 和 [Gradio 接线索引](reference/Gradio接线索引.md)。实验准备对应 `02-experiment-preparation.png`，工况管理对应 `03-condition-management.png`。主题以 `PIC/` 下的主题与组件规范图为准。Gradio 快照位于 `reference/mask_pro/`，来源提交为 `0da7894`，保留原许可证。当前桌面应用通过 Rust 完成实验准备与工况管理，快照用于核对参数、目录结构、回调及输入输出。

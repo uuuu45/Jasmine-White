@@ -1,15 +1,53 @@
 import { useState } from 'react'
-import { Images, Palette, Plus, Puzzle } from 'lucide-react'
-import { Action, Actions, Choice, EmptyTable, Field, Panel, Tabs, Toggle } from '../components'
+import { CircleCheck, Images, Palette, Plus, Puzzle } from 'lucide-react'
+import { Action, Actions, Choice, Field, Panel, Tabs, Toggle } from '../components'
+import type { PluginManager } from '../plugins/usePlugins'
 import { themes, type Theme } from '../themes'
+import '../styles/plugin-settings.css'
 
 const settings = ['背景设置', '插件管理'] as const
 
-export function Settings({ theme, applyTheme }: { theme: Theme; applyTheme: (value: Theme) => void }) {
+function PluginSettings({ plugins }: { plugins: PluginManager }) {
+  const active = plugins.entries.filter(plugin => plugin.enabled).length
+  return <section className="panel plugin-panel" aria-labelledby="plugin-heading">
+    <header className="plugin-panel-header">
+      <Puzzle size={22} aria-hidden="true" />
+      <div>
+        <h2 id="plugin-heading">插件管理</h2>
+        <p>启用或停用工作站扩展</p>
+      </div>
+      <span className="plugin-count" data-active={active > 0}>
+        {active > 0 && <CircleCheck size={15} aria-hidden="true" />}已启用 {active} 个 / 共 {plugins.entries.length} 个
+      </span>
+    </header>
+    <div className="plugin-list">
+      {plugins.entries.map(({ id, name, description, version, enabled, icon: Icon }) => <article key={id} className="plugin-card" data-active={enabled}>
+        <span className="plugin-card-icon"><Icon size={27} strokeWidth={1.7} aria-hidden="true" /></span>
+        <div className="plugin-card-body">
+          <h3>{name}</h3>
+          <p>{description}</p>
+          <div className="plugin-card-meta">
+            <span>v{version}</span>
+            <span className="plugin-state" data-active={enabled}>{!plugins.desktop ? '仅桌面版' : enabled ? '已启用' : '已停用'}</span>
+          </div>
+        </div>
+        <label className="plugin-switch" title={`${enabled ? '停用' : '启用'}${name}`}>
+          <input type="checkbox" role="switch" aria-label={`启用${name}`} checked={enabled} disabled={!plugins.desktop}
+            onChange={event => plugins.toggle(id, event.target.checked)} />
+          <span aria-hidden="true" />
+        </label>
+      </article>)}
+    </div>
+  </section>
+}
+
+export function Settings({ theme, applyTheme, plugins }: {
+  theme: Theme; applyTheme: (value: Theme) => void; plugins: PluginManager
+}) {
   const [tab, setTab] = useState<typeof settings[number]>(settings[0])
 
   return <>
-    <Tabs items={settings} value={tab} onChange={setTab} label="设置页面" />
+    <div className="settings-tabs"><Tabs items={settings} value={tab} onChange={setTab} label="设置页面" /></div>
     {tab === '背景设置' ? <>
       <Panel title="主题" icon={Palette}>
         <div className="theme-options">
@@ -29,11 +67,6 @@ export function Settings({ theme, applyTheme }: { theme: Theme; applyTheme: (val
         </div>
       </Panel>
       <Actions hint="主题即时切换"><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button><Action primary>应用背景设置</Action></Actions>
-    </> : <>
-      <Panel title="插件列表" icon={Puzzle}>
-        <EmptyTable icon={Puzzle} label="暂无插件记录" columns={['插件名称', '版本', '运行状态', '启用', '配置']} />
-      </Panel>
-      <Actions><Action>重新扫描</Action><Action primary>应用插件设置</Action></Actions>
-    </>}
+    </> : <PluginSettings plugins={plugins} />}
   </>
 }

@@ -36,6 +36,15 @@
   --tab-text: #f0b26d;
   --good: #68c08a;
   --danger: #e06b6b;
+  --case-ready: #9bc6a2;
+  --case-renderable: #9bbce0;
+  --case-rendered: #c4abe8;
+  --case-insufficient: #ebd085;
+  --case-empty: #efac70;
+  --case-error: #f49a93;
+  --monitor-normal: #9bc6a2;
+  --monitor-elevated: #ebd085;
+  --monitor-high: #f49a93;
 }
 
 :root[data-theme='C'] {
@@ -56,6 +65,15 @@
   --tab-text: #245aa9;
   --good: #4fb37a;
   --danger: #a83131;
+  --case-ready: #216747;
+  --case-renderable: #245aa9;
+  --case-rendered: #524298;
+  --case-insufficient: #755900;
+  --case-empty: #964719;
+  --case-error: #a3333b;
+  --monitor-normal: #8addb6;
+  --monitor-elevated: #f3cb76;
+  --monitor-high: #f89b9c;
 }
 
 :root[data-theme='D'] {
@@ -76,4 +94,13 @@
   --tab-text: #8c492f;
   --good: #63a97a;
   --danger: #a43128;
+  --case-ready: #48622f;
+  --case-renderable: #325e64;
+  --case-rendered: #764768;
+  --case-insufficient: #705613;
+  --case-empty: #8c492f;
+  --case-error: #9b382e;
+  --monitor-normal: #aad09e;
+  --monitor-elevated: #e8bd7f;
+  --monitor-high: #f09b88;
 }

@@ -108,6 +108,10 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_raw_image(extension: &str) -> bool {
+    matches!(extension, "tif" | "tiff" | "png" | "jpg" | "jpeg" | "bmp")
+}
+
 fn scan_files(
     root: &Path,
     skip_directory: impl Fn(&Path) -> bool,
@@ -220,10 +224,7 @@ fn inspect_case(case: &Path, name: String) -> Condition {
             |_| false,
             |file| {
                 let ext = extension(file.path());
-                if matches!(
-                    ext.as_str(),
-                    "tif" | "tiff" | "png" | "jpg" | "jpeg" | "bmp"
-                ) {
+                if is_raw_image(&ext) {
                     row.frames += 1;
                     row.formats.insert(ext.to_ascii_uppercase());
                     if row.sample.is_none() {
@@ -302,13 +303,34 @@ pub struct CaseImage {
     height: u32,
 }
 
-fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, String> {
-    let root = experiment_root(&root)?;
-    let case = child(&root, &name)?;
+fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
+    let root = experiment_root(root)?;
+    let case = child(&root, name)?;
     if !directory_exists(&case)? {
         return Err("工况目录已不存在，请刷新。".into());
     }
-    let mut path = case.join(RAW);
+    Ok(case.join(RAW))
+}
+
+fn image_names(root: &str, name: &str) -> Result<Vec<String>, String> {
+    let raw = raw_directory(root, name)?;
+    let mut names = Vec::new();
+    scan_files(
+        &raw,
+        |_| false,
+        |file| {
+            if is_raw_image(&extension(file.path())) {
+                if let Some(name) = file.path().strip_prefix(&raw).ok().and_then(Path::to_str) {
+                    names.push(name.to_owned());
+                }
+            }
+        },
+    )?;
+    Ok(names)
+}
+
+fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, String> {
+    let mut path = raw_directory(&root, &name)?;
     let relative = Path::new(&sample);
     for component in relative.components() {
         if !directory_exists(&path)? {
@@ -334,9 +356,14 @@ fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, S
     let image = reader
         .decode()
         .map_err(|error| format!("无法解码图像：{error}"))?;
+    let (width, height) = (image.width(), image.height());
+    let preview = if width > 1440 || height > 1080 {
+        image.thumbnail(1440, 1080)
+    } else {
+        image
+    };
     let mut encoded = Cursor::new(Vec::new());
-    image
-        .thumbnail(420, 320)
+    preview
         .write_to(&mut encoded, ImageFormat::Png)
         .map_err(|error| format!("无法生成图像预览：{error}"))?;
     Ok(CaseImage {
@@ -344,8 +371,8 @@ fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, S
             "data:image/png;base64,{}",
             STANDARD.encode(encoded.into_inner())
         ),
-        width: image.width(),
-        height: image.height(),
+        width,
+        height,
     })
 }
 
@@ -469,6 +496,11 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn scan_conditions(root: String) -> Result<ConditionsSnapshot, String> {
     blocking(move || scan(root)).await
+}
+
+#[tauri::command]
+pub async fn list_condition_images(root: String, name: String) -> Result<Vec<String>, String> {
+    blocking(move || image_names(&root, &name)).await
 }
 
 #[tauri::command]
