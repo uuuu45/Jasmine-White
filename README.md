@@ -7,7 +7,7 @@
 | 模块 | 交接状态 |
 | --- | --- |
 | 实验准备 | 可选实验父目录、校验参数、预览目录树、创建目录并设为当前实验。预览和生成共用规则，生成可重试并保留已有数据。 |
-| 工况管理 | 可扫描当前实验或打开已有实验，按工况统计原图、DAT 和发布 PNG。支持搜索、筛选、分页、批量选择、目录详情和样本图像预览。清理仅适用于选中的空工况。 |
+| 工况管理 | 可扫描当前实验或打开已有实验，按工况统计原图、DAT 和发布 PNG。支持搜索、筛选、排序、分页、批量选择，以及原图翻页、帧号跳转和悬停放大。清理仅适用于选中的空工况。 |
 | 参数配置 | 已有 PIVlab、ROI/Mask 和 Tecplot 的页面布局。参数保存、原图坐标编辑和外部工具调用待接入。 |
 | 运行工作站、图片转视频、实验归档 | 已有页面布局。任务执行、恢复、视频导出及归档待接入。 |
 | 设置 | 支持主题切换和内置资源监控插件启停。背景保存待接入。 |
@@ -16,9 +16,16 @@
 
 ## 在 Windows 上运行和构建
 
-准备 Node.js 24、npm、Rust stable MSVC 工具链、Microsoft C++ Build Tools 的「使用 C++ 的桌面开发」组件和 WebView2 Runtime。仓库的 `package-lock.json` 和 `src-tauri/Cargo.lock` 固定依赖版本。以下命令在仓库根目录运行。
+准备 Node.js 24、npm、Rust stable MSVC 工具链、Microsoft C++ Build Tools 的「使用 C++ 的桌面开发」组件和 WebView2 Runtime。仓库的 `package-lock.json` 和 `src-tauri/Cargo.lock` 固定依赖版本。
 
-已有本地副本时，可用 `git pull --ff-only origin main` 同步，再重新安装锁定的依赖。各电脑分别构建自己的 EXE。
+第一次在另一台电脑接手时，先克隆并进入项目目录。
+
+```powershell
+git clone https://github.com/uuuu45/Jasmine-White.git
+Set-Location Jasmine-White
+```
+
+已有本地副本时，用 `git pull --ff-only origin main` 同步。拉取后在仓库根目录安装锁定的依赖并启动开发版。
 
 ```powershell
 npm.cmd ci
