@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Suspense, useState } from 'react'
 import { Aperture, Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
 import { Conditions } from './pages/Conditions'
 import { Experiment } from './pages/ExperimentPreparation'
@@ -6,6 +6,7 @@ import { useExperimentPreparation } from './pages/useExperimentPreparation'
 import { Parameters } from './pages/Parameters'
 import { Run, Video, ArchivePage } from './pages/Workflow'
 import { Settings } from './pages/Settings'
+import { usePlugins } from './plugins/usePlugins'
 import { themes, type Theme } from './themes'
 
 const modules = [
@@ -30,6 +31,7 @@ export default function App() {
   const [current, setCurrent] = useState<Module>(modules[0])
   const [theme, setTheme] = useState<Theme>('E')
   const experiment = useExperimentPreparation()
+  const plugins = usePlugins()
 
   function applyTheme(next: Theme) {
     document.documentElement.dataset.theme = next
@@ -54,6 +56,8 @@ export default function App() {
           </button>)}
         </div>)}
       </nav>
+      {plugins.entries.filter(plugin => plugin.enabled).map(({ id, sidebar: Sidebar }) =>
+        <Suspense key={id} fallback={null}><Sidebar /></Suspense>)}
       <div className="sidebar-foot"><span className="status-dot" />界面原型</div>
     </aside>
 
@@ -81,7 +85,7 @@ export default function App() {
       {current.id === 'run' && <Run />}
       {current.id === 'video' && <Video />}
       {current.id === 'archive' && <ArchivePage />}
-      {current.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} />}
+      {current.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} />}
     </main>
 
     <footer className="statusbar">

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { ChevronLeft, ChevronRight, FolderOpen, Image, Layers3, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, FolderOpen, Image, Layers3, RefreshCw, Trash2 } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
 import type { ActiveExperiment } from './useExperimentPreparation'
 import { conditionStates, useConditions, type CaseImage, type Condition } from './useConditions'
@@ -14,37 +14,138 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', {
 
 function properties(name: string) {
   const match = /^(?:d\d+_)?(gain|nogain)_v?(\d+)(?:_r\d+)?$/i.exec(name)
-  return { mode: match?.[1].toLowerCase(), power: match?.[2] ? Number(match[2]) : '—' }
+  return { mode: match?.[1].toLowerCase() ?? null, power: match?.[2] ? Number(match[2]) : null }
+}
+
+const stageOrder: Record<Condition['status'], number> = {
+  empty: 0, insufficient: 1, ready: 2, renderable: 3, rendered: 4, error: 5,
+}
+
+const sortColumns = [
+  { key: 'name', label: '工况名称', value: (row: Condition) => row.name },
+  { key: 'mode', label: '类型', value: (row: Condition) => properties(row.name).mode },
+  { key: 'power', label: '功率', value: (row: Condition) => properties(row.name).power },
+  { key: 'frames', label: '原始图片', value: (row: Condition) => row.frames },
+  { key: 'dat', label: 'DAT', value: (row: Condition) => row.problem ? null : row.dat },
+  { key: 'png', label: 'PNG', value: (row: Condition) => row.problem ? null : row.png },
+  { key: 'stage', label: '阶段', value: (row: Condition) => stageOrder[row.status] },
+  { key: 'modified', label: '目录更新时间', value: (row: Condition) => row.modified },
+] as const
+
+type SortColumn = typeof sortColumns[number]
+type SortDirection = 'ascending' | 'descending'
+
+function compareConditions(left: Condition, right: Condition, column: SortColumn, direction: SortDirection) {
+  const first = column.value(left)
+  const second = column.value(right)
+  const byName = relativeName.compare(left.name, right.name)
+  if (first === null) return second === null ? byName : 1
+  if (second === null) return -1
+  const order = typeof first === 'string' && typeof second === 'string'
+    ? relativeName.compare(first, second) : Number(first) - Number(second)
+  return (direction === 'ascending' ? order : -order) || byName
 }
 
 function Status({ row }: { row: Condition }) {
-  const tone = row.status === 'error' ? 'error' : ['empty', 'insufficient'].includes(row.status) ? 'warning' : 'ready'
-  return <span className={`case-status ${tone}`}>{conditionStates[row.status]}</span>
+  return <span className="case-status" data-stage={row.status} title={row.problem ?? undefined}>{conditionStates[row.status]}</span>
 }
 
-function CaseImagePanel({ root, row }: { root: string; row: Condition }) {
+function CaseFrame({ root, name, sample }: { root: string; name: string; sample: string }) {
   const [image, setImage] = useState<CaseImage>()
   const [error, setError] = useState('')
+  const imageElement = useRef<HTMLImageElement>(null)
 
   useEffect(() => {
-    if (!row.sample) return
     let cancelled = false
-    void invoke<CaseImage>('preview_condition_image', { root, name: row.name, sample: row.sample })
+    void invoke<CaseImage>('preview_condition_image', { root, name, sample })
       .then(result => { if (!cancelled) setImage(result) })
       .catch(error => { if (!cancelled) setError(String(error)) })
     return () => { cancelled = true }
-  }, [root, row.name, row.sample])
+  }, [root, name, sample])
+
+  const extension = sample.slice(sample.lastIndexOf('.') + 1).toUpperCase()
+  const format = extension === 'TIF' ? 'TIFF' : extension === 'JPG' ? 'JPEG' : extension
+
+  function resetZoom() {
+    const thumbnail = imageElement.current
+    if (thumbnail) delete thumbnail.dataset.zoomed
+  }
+
+  function zoomAtPointer(event: PointerEvent<HTMLDivElement>) {
+    const thumbnail = imageElement.current
+    if (event.pointerType !== 'mouse' || !thumbnail?.naturalWidth) return
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const x = event.clientX - bounds.left
+    const y = event.clientY - bounds.top
+    const fit = Math.min(bounds.width / thumbnail.naturalWidth, bounds.height / thumbnail.naturalHeight)
+    const left = (bounds.width - thumbnail.naturalWidth * fit) / 2
+    const top = (bounds.height - thumbnail.naturalHeight * fit) / 2
+    if (x < left || x > bounds.width - left || y < top || y > bounds.height - top) {
+      resetZoom()
+      return
+    }
+    thumbnail.style.transformOrigin = `${x}px ${y}px`
+    thumbnail.dataset.zoomed = 'true'
+  }
 
   return <>
-    {image ? <img className="case-thumbnail" src={image.url} alt="工况样本图像" />
-      : <Empty icon={Image} label={error ? '图像无法预览' : row.sample ? '正在读取图像…' : '暂无图像数据'} detail={error} />}
-    <dl className="info case-details">
-      <div><dt>原始图片</dt><dd>{row.frames.toLocaleString()}</dd></div>
+    {image ? <div className="case-preview-surface" onPointerMove={zoomAtPointer} onPointerLeave={resetZoom}>
+      <img ref={imageElement} className="case-thumbnail" src={image.url} alt="工况原图预览" draggable={false} />
+    </div>
+      : <Empty icon={Image} label={error ? '图像无法预览' : '正在读取图像…'} detail={error} />}
+    <dl className="info case-preview-meta">
       <div><dt>分辨率</dt><dd>{image ? `${image.width} × ${image.height}` : '—'}</dd></div>
-      <div><dt>图像格式</dt><dd>{row.formats.join(' / ') || '—'}</dd></div>
-      {row.sample && <div><dt>样本</dt><dd>{row.sample}</dd></div>}
+      <div><dt>图像格式</dt><dd>{format}</dd></div>
+      <div><dt>当前文件</dt><dd title={sample}>{sample}</dd></div>
     </dl>
   </>
+}
+
+function CaseFrames({ root, name, files }: { root: string; name: string; files: string[] }) {
+  const [frame, setFrame] = useState(1)
+  const [draft, setDraft] = useState('1')
+  const total = files.length
+  const sample = files[frame - 1]
+
+  function showFrame(next: number) {
+    setFrame(next)
+    setDraft(String(next))
+  }
+
+  return <>
+    <form className="case-preview-controls" aria-label="图像切换" onSubmit={event => {
+      event.preventDefault()
+      showFrame(Number(draft))
+    }}>
+      <button className="button" type="button" aria-label="上一张" title="上一张" disabled={frame === 1}
+        onClick={() => showFrame(frame - 1)}><ChevronLeft size={16} /></button>
+      <input aria-label="预览帧号" title="输入帧号，按 Enter 跳转" type="number" min={1} max={total} step={1} required
+        value={draft} onChange={event => setDraft(event.target.value)} />
+      <small title="图像总数">/ {total.toLocaleString()}</small>
+      <button className="button" type="button" aria-label="下一张" title="下一张" disabled={frame === total}
+        onClick={() => showFrame(frame + 1)}><ChevronRight size={16} /></button>
+    </form>
+    <CaseFrame key={sample} root={root} name={name} sample={sample} />
+  </>
+}
+
+function CaseImagePanel({ root, row }: { root: string; row: Condition }) {
+  const [listing, setListing] = useState<{ row: Condition; files: string[]; error?: string }>()
+
+  useEffect(() => {
+    if (!row.frames) return
+    let cancelled = false
+    void invoke<string[]>('list_condition_images', { root, name: row.name })
+      .then(files => { if (!cancelled) setListing({ row, files: files.sort(relativeName.compare) }) })
+      .catch(error => { if (!cancelled) setListing({ row, files: [], error: String(error) }) })
+    return () => { cancelled = true }
+  }, [root, row])
+
+  if (!row.frames) return <Empty icon={Image} label="暂无图像数据" />
+  if (listing?.row !== row) return <Empty icon={Image} label="正在读取图像列表…" />
+  if (listing.error) return <Empty icon={Image} label="无法读取图像列表" detail={listing.error} />
+  if (!listing.files.length) return <Empty icon={Image} label="暂无图像数据" />
+  return <CaseFrames root={root} name={row.name} files={listing.files} />
 }
 
 export function Conditions({ activeExperiment, activate }: {
@@ -55,6 +156,7 @@ export function Conditions({ activeExperiment, activate }: {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
   const [pageIndex, setPageIndex] = useState(0)
+  const [sort, setSort] = useState<{ column: SortColumn; direction: SortDirection }>({ column: sortColumns[0], direction: 'ascending' })
   const dialog = useRef<HTMLDialogElement>(null)
   const { snapshot, selected, activeName, busy, message, plan } = model
 
@@ -66,7 +168,7 @@ export function Conditions({ activeExperiment, activate }: {
   const rows = snapshot?.cases ?? []
   const search = query.trim().toLocaleLowerCase()
   const filtered = rows.filter(row => (!filter || row.status === filter) && row.name.toLocaleLowerCase().includes(search))
-    .sort((left, right) => relativeName.compare(left.name, right.name))
+    .sort((left, right) => compareConditions(left, right, sort.column, sort.direction))
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const currentPage = Math.min(pageIndex, pages - 1)
   const displayed = filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize)
@@ -79,6 +181,11 @@ export function Conditions({ activeExperiment, activate }: {
     ['原始图片', rows.reduce((total, row) => total + row.frames, 0)],
   ] as const
   const allFiltered = filtered.length > 0 && filtered.every(row => selected.has(row.name))
+
+  function changeSort(column: SortColumn) {
+    setSort(previous => ({ column, direction: previous.column === column && previous.direction === 'ascending' ? 'descending' : 'ascending' }))
+    setPageIndex(0)
+  }
 
   return <>
     <form className="context case-directory" onSubmit={event => {
@@ -124,8 +231,18 @@ export function Conditions({ activeExperiment, activate }: {
         </div>
         <div className="table-wrap case-table-wrap">
           <table aria-label="实验工况">
-            <thead><tr>{['选择', '工况名称', '类型', '功率', '原始图片', 'DAT', 'PNG', '阶段', '目录更新时间']
-              .map(column => <th scope="col" key={column}>{column}</th>)}</tr></thead>
+            <thead><tr>
+              <th scope="col">选择</th>
+              {sortColumns.map(column => {
+                const direction = sort.column === column ? sort.direction : undefined
+                const Icon = direction === 'ascending' ? ChevronUp : direction === 'descending' ? ChevronDown : ChevronsUpDown
+                return <th scope="col" key={column.key} aria-sort={direction}>
+                  <button className="case-sort" type="button" onClick={() => changeSort(column)}>
+                    {column.label}<Icon size={12} aria-hidden="true" />
+                  </button>
+                </th>
+              })}
+            </tr></thead>
             <tbody>
               {displayed.map(row => {
                 const { mode, power } = properties(row.name)
@@ -134,7 +251,7 @@ export function Conditions({ activeExperiment, activate }: {
                     onChange={event => model.changeSelection([row.name], event.target.checked)} /></td>
                   <td><button className="case-name" type="button" aria-pressed={row.name === activeName}
                     onClick={() => model.setActiveName(row.name)} title={row.name}>{row.name}</button></td>
-                  <td>{mode ?? '—'}</td><td>{power}</td>
+                  <td>{mode ?? '—'}</td><td>{power ?? '—'}</td>
                   <td>{row.frames.toLocaleString()}</td><td>{row.problem ? '—' : row.dat.toLocaleString()}</td>
                   <td>{row.problem ? '—' : row.png.toLocaleString()}</td><td><Status row={row} /></td>
                   <td>{row.modified === null ? '—' : timeFormat.format(row.modified * 1000)}</td>
@@ -157,25 +274,12 @@ export function Conditions({ activeExperiment, activate }: {
         </div>
       </Panel>
 
-      <div className="stack">
-        <Panel title="工况详情">
-          {active ? <>
-            <div className="case-detail-title"><strong>{active.name}</strong><Status row={active} /></div>
-            <dl className="info case-details">
-              <div><dt>工况目录</dt><dd className="case-detail-path" title={active.path}>{active.path}</dd></div>
-              <div><dt>原始图像目录</dt><dd className="case-detail-path" title={active.rawPath}>{active.rawPath}</dd></div>
-              <div><dt>DAT / PNG</dt><dd>{active.problem ? '—' : `${active.dat} / ${active.png}`}</dd></div>
-            </dl>
-            {active.problem && <p className="case-problem">{active.problem}</p>}
-          </> : <Empty icon={Layers3} label="请选择一个工况查看详情" />}
-        </Panel>
-        <Panel title="图像预览" icon={Image}>
-          {active && snapshot
-            ? <CaseImagePanel key={`${snapshot.root}/${active.name}/${active.sample ?? ''}/${active.modified ?? 0}`}
-                root={snapshot.root} row={active} />
-            : <Empty icon={Image} label="暂无图像数据" />}
-        </Panel>
-      </div>
+      <Panel title="图像预览" icon={Image} className="case-preview-panel">
+        {active && snapshot
+          ? <CaseImagePanel key={`${snapshot.root}/${active.name}`}
+              root={snapshot.root} row={active} />
+          : <Empty icon={Image} label="选择工况查看图像" />}
+      </Panel>
     </div>
 
     <Actions hint={snapshot ? '仅清理所选工况中不含文件或链接的目录' : '读取实验目录后可管理工况'}>
