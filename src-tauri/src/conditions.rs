@@ -1,0 +1,494 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    io::{Cursor, Read},
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+use walkdir::{DirEntry, WalkDir};
+
+use crate::experiment::{
+    directory_exists, is_link, stage_name, RESULTS_STAGE, STAGES, TECPLOT_STAGE,
+};
+
+const RAW: &str = "00_raw";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Condition {
+    name: String,
+    path: String,
+    raw_path: String,
+    frames: usize,
+    dat: usize,
+    png: usize,
+    formats: BTreeSet<String>,
+    sample: Option<String>,
+    modified: Option<u64>,
+    status: &'static str,
+    problem: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ConditionsSnapshot {
+    root: String,
+    name: String,
+    cases: Vec<Condition>,
+}
+
+fn experiment_root(value: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value.trim().trim_matches('"').trim());
+    if !path.is_absolute() {
+        return Err("请填写实验目录的绝对路径。".into());
+    }
+    let root = dunce::canonicalize(path)
+        .map_err(|error| format!("无法读取实验目录 {}：{error}", path.display()))?;
+    if !directory_exists(&root)? {
+        return Err(format!("实验目录不存在：{}", root.display()));
+    }
+    Ok(root)
+}
+
+fn reserved(name: &str) -> bool {
+    [
+        "00_config",
+        "01_raw_videos",
+        "02_tecplot_videos",
+        "05_archive",
+    ]
+    .iter()
+    .any(|folder| name.eq_ignore_ascii_case(folder))
+}
+
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn has_case_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let parts: Vec<_> = name.split('_').collect();
+    match parts.as_slice() {
+        [mode, power] => matches!(*mode, "gain" | "nogain") && digits(power),
+        [angle, mode, power, group] => {
+            matches!(*mode, "gain" | "nogain")
+                && angle.strip_prefix('d').is_some_and(digits)
+                && power.strip_prefix('v').is_some_and(digits)
+                && group.strip_prefix('r').is_some_and(digits)
+        }
+        _ => false,
+    }
+}
+
+fn is_case(path: &Path, name: &str) -> bool {
+    !reserved(name)
+        && !name.starts_with('.')
+        && (has_case_name(name)
+            || STAGES.iter().any(|(stage, aliases)| {
+                std::iter::once(stage)
+                    .chain(aliases.iter())
+                    .any(|name| fs::symlink_metadata(path.join(name)).is_ok())
+            }))
+}
+
+fn child(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) if part == name => Ok(root.join(part)),
+        _ => Err("工况名称无效。".into()),
+    }
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn scan_files(
+    root: &Path,
+    skip_directory: impl Fn(&Path) -> bool,
+    mut count: impl FnMut(&DirEntry),
+) -> Result<(), String> {
+    if !directory_exists(root)? {
+        return Ok(());
+    }
+    let mut walker = WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = walker.next() {
+        let entry = entry.map_err(|error| format!("读取 {} 失败：{error}", root.display()))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("无法读取 {}：{error}", entry.path().display()))?;
+        if is_link(&metadata) || (metadata.is_dir() && skip_directory(entry.path())) {
+            if metadata.is_dir() {
+                walker.skip_current_dir();
+            }
+        } else if metadata.is_file() {
+            count(&entry);
+        }
+    }
+    Ok(())
+}
+
+fn published_pngs(root: &Path) -> Result<usize, String> {
+    if !directory_exists(root)? {
+        return Ok(0);
+    }
+    let mut render_copies = HashSet::new();
+    for entry in
+        fs::read_dir(root).map_err(|error| format!("无法读取 {}：{error}", root.display()))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_name().to_string_lossy().starts_with("时均")
+            || !fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+        {
+            continue;
+        }
+        let manifest = entry.path().join("设置与来源.json");
+        if !fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.is_file() && !is_link(&meta)) {
+            continue;
+        }
+        if let Ok(file) = fs::File::open(manifest) {
+            if let Ok(document) =
+                serde_json::from_reader::<_, serde_json::Value>(file.take(4 * 1024 * 1024))
+            {
+                if let Some(images) = document.get("images").and_then(|images| images.as_array()) {
+                    for path in images
+                        .iter()
+                        .filter_map(|image| image.get("source").and_then(|source| source.as_str()))
+                    {
+                        render_copies.insert(PathBuf::from(path));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total = 0;
+    scan_files(
+        root,
+        |path| {
+            if path == root {
+                return false;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let parent = path.parent().unwrap_or(root);
+            let parent_name = parent.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with('.')
+                || (name == "data"
+                    && parent.parent() == Some(root)
+                    && (parent_name == "mean" || parent_name.starts_with("mean_first_")))
+        },
+        |file| {
+            if extension(file.path()) == "png" && !render_copies.contains(file.path()) {
+                total += 1;
+            }
+        },
+    )?;
+    Ok(total)
+}
+
+fn inspect_case(case: &Path, name: String) -> Condition {
+    let raw = case.join(RAW);
+    let mut row = Condition {
+        name,
+        path: case.display().to_string(),
+        raw_path: raw.display().to_string(),
+        frames: 0,
+        dat: 0,
+        png: 0,
+        formats: BTreeSet::new(),
+        sample: None,
+        modified: fs::metadata(case)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs()),
+        status: "empty",
+        problem: None,
+    };
+    let counts = (|| {
+        scan_files(
+            &raw,
+            |_| false,
+            |file| {
+                let ext = extension(file.path());
+                if matches!(
+                    ext.as_str(),
+                    "tif" | "tiff" | "png" | "jpg" | "jpeg" | "bmp"
+                ) {
+                    row.frames += 1;
+                    row.formats.insert(ext.to_ascii_uppercase());
+                    if row.sample.is_none() {
+                        row.sample = file
+                            .path()
+                            .strip_prefix(&raw)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .map(str::to_owned);
+                    }
+                }
+            },
+        )?;
+        let tecplot = case.join(stage_name(case, TECPLOT_STAGE.0, TECPLOT_STAGE.1)?);
+        scan_files(
+            &tecplot,
+            |_| false,
+            |file| {
+                if extension(file.path()) == "dat" {
+                    row.dat += 1;
+                }
+            },
+        )?;
+        let results = case.join(stage_name(case, RESULTS_STAGE.0, RESULTS_STAGE.1)?);
+        row.png = published_pngs(&results)?;
+        Ok::<_, String>(())
+    })();
+    row.status = match (counts, row.frames, row.dat, row.png) {
+        (Err(error), ..) => {
+            row.problem = Some(error);
+            "error"
+        }
+        (Ok(()), 0, ..) => "empty",
+        (Ok(()), _, _, png) if png > 0 => "rendered",
+        (Ok(()), _, dat, _) if dat > 0 => "renderable",
+        (Ok(()), frames, ..) if frames >= 2 => "ready",
+        _ => "insufficient",
+    };
+    row
+}
+
+fn scan(root: String) -> Result<ConditionsSnapshot, String> {
+    let root = experiment_root(&root)?;
+    let mut cases = Vec::new();
+    for entry in
+        fs::read_dir(&root).map_err(|error| format!("无法读取 {}：{error}", root.display()))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+            || !is_case(&path, name)
+        {
+            continue;
+        }
+        cases.push(inspect_case(&path, name.to_owned()));
+    }
+    cases.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(ConditionsSnapshot {
+        name: root.file_name().map_or_else(
+            || root.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        root: root.display().to_string(),
+        cases,
+    })
+}
+
+#[derive(Serialize)]
+pub struct CaseImage {
+    url: String,
+    width: u32,
+    height: u32,
+}
+
+fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, String> {
+    let root = experiment_root(&root)?;
+    let case = child(&root, &name)?;
+    if !directory_exists(&case)? {
+        return Err("工况目录已不存在，请刷新。".into());
+    }
+    let mut path = case.join(RAW);
+    let relative = Path::new(&sample);
+    for component in relative.components() {
+        if !directory_exists(&path)? {
+            return Err("原始图像目录已变化，请刷新。".into());
+        }
+        let Component::Normal(part) = component else {
+            return Err("图像路径无效。".into());
+        };
+        path.push(part);
+    }
+    let metadata = fs::symlink_metadata(&path).map_err(|error| format!("无法读取图像：{error}"))?;
+    if !metadata.is_file() || is_link(&metadata) || metadata.len() > 128 * 1024 * 1024 {
+        return Err("图像不可预览或超过 128 MB。".into());
+    }
+    let mut reader = ImageReader::open(&path)
+        .and_then(ImageReader::with_guessed_format)
+        .map_err(|error| format!("无法读取图像：{error}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|error| format!("无法解码图像：{error}"))?;
+    let mut encoded = Cursor::new(Vec::new());
+    image
+        .thumbnail(420, 320)
+        .write_to(&mut encoded, ImageFormat::Png)
+        .map_err(|error| format!("无法生成图像预览：{error}"))?;
+    Ok(CaseImage {
+        url: format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(encoded.into_inner())
+        ),
+        width: image.width(),
+        height: image.height(),
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct EmptyCase {
+    name: String,
+    directories: Vec<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SkippedCase {
+    name: String,
+    reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CleanupPlan {
+    root: String,
+    targets: Vec<EmptyCase>,
+    skipped: Vec<SkippedCase>,
+}
+
+#[derive(Serialize)]
+pub struct CleanupResult {
+    removed: Vec<String>,
+    failures: Vec<SkippedCase>,
+}
+
+fn empty_case(root: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    let path = child(root, name)?;
+    if !directory_exists(&path)? || !is_case(&path, name) {
+        return Err("工况不存在或不属于可清理范围。".into());
+    }
+    let mut directories = Vec::new();
+    for entry in WalkDir::new(&path).follow_links(false).sort_by_file_name() {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let meta = entry.metadata().map_err(|error| error.to_string())?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err("含文件或链接，已保留。".into());
+        }
+        directories.push(
+            entry
+                .path()
+                .strip_prefix(root)
+                .map_err(|error| error.to_string())?
+                .to_path_buf(),
+        );
+    }
+    directories.reverse();
+    Ok(directories)
+}
+
+fn cleanup_plan(root: String, names: Vec<String>) -> Result<CleanupPlan, String> {
+    let root = experiment_root(&root)?;
+    let mut plan = CleanupPlan {
+        root: root.display().to_string(),
+        targets: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for name in names.into_iter().collect::<BTreeSet<_>>() {
+        match empty_case(&root, &name) {
+            Ok(directories) => plan.targets.push(EmptyCase { name, directories }),
+            Err(reason) => plan.skipped.push(SkippedCase { name, reason }),
+        }
+    }
+    Ok(plan)
+}
+
+fn execute_cleanup(plan: CleanupPlan) -> Result<CleanupResult, String> {
+    let root = experiment_root(&plan.root)?;
+    if root != Path::new(&plan.root) || plan.targets.is_empty() {
+        return Err("清理范围已变化，请重新生成计划。".into());
+    }
+    for target in &plan.targets {
+        if !empty_case(&root, &target.name).is_ok_and(|current| current == target.directories) {
+            return Err(format!(
+                "工况 {} 的目录内容已变化，请重新生成清理计划。",
+                target.name
+            ));
+        }
+    }
+    let mut result = CleanupResult {
+        removed: Vec::new(),
+        failures: Vec::new(),
+    };
+    for target in plan.targets {
+        let mut removed_count = 0;
+        let attempt = (|| {
+            for relative in &target.directories {
+                let mut path = root.clone();
+                for segment in relative {
+                    path.push(segment);
+                    if !directory_exists(&path)? {
+                        return Err(format!("目录已变化：{}", path.display()));
+                    }
+                }
+                fs::remove_dir(&path).map_err(|error| format!("{}：{error}", path.display()))?;
+                removed_count += 1;
+            }
+            Ok::<_, String>(())
+        })();
+        match attempt {
+            Ok(()) => result.removed.push(target.name),
+            Err(reason) => result.failures.push(SkippedCase {
+                name: target.name,
+                reason: format!("已移除 {removed_count} 个空目录后停止。{reason}"),
+            }),
+        }
+    }
+    Ok(result)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn scan_conditions(root: String) -> Result<ConditionsSnapshot, String> {
+    blocking(move || scan(root)).await
+}
+
+#[tauri::command]
+pub async fn preview_condition_image(
+    root: String,
+    name: String,
+    sample: String,
+) -> Result<CaseImage, String> {
+    blocking(move || read_image(root, name, sample)).await
+}
+
+#[tauri::command]
+pub async fn plan_empty_case_cleanup(
+    root: String,
+    names: Vec<String>,
+) -> Result<CleanupPlan, String> {
+    blocking(move || cleanup_plan(root, names)).await
+}
+
+#[tauri::command]
+pub async fn remove_empty_cases(plan: CleanupPlan) -> Result<CleanupResult, String> {
+    blocking(move || execute_cleanup(plan)).await
+}

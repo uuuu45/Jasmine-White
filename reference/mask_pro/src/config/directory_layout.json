@@ -1,0 +1,6 @@
+{
+  "raw": {"name": "00_raw", "aliases": []},
+  "pivlab": {"name": "01_pivlab", "aliases": ["01__pivlab"]},
+  "tecplot": {"name": "02_tecplot", "aliases": ["002_TECPLOT"]},
+  "results": {"name": "03_result", "aliases": ["003_result", "003_results"]}
+}

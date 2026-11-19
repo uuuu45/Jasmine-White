@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.local
+
+src-tauri/target/
+src-tauri/gen/schemas/
+__pycache__/
+.venv/
+.pytest_cache/
+experiments/
+workstation_state/
+scan_record.json
