@@ -9,17 +9,17 @@ use crate::{
 
 const PREPROCESSING: &str = "pivlab_preprocessing.mat";
 const ROI: &str = "roi.mat";
-type Mat = BTreeMap<String, Vec<f64>>;
+pub(crate) type Mat = BTreeMap<String, Vec<f64>>;
 
-fn config_dir(root: &str) -> Result<PathBuf, String> {
+pub(crate) fn config_dir(root: &str) -> Result<PathBuf, String> {
     Ok(experiment_root(root)?.join("00_config"))
 }
 
-fn roi_dir(root: &str, case: &str) -> Result<PathBuf, String> {
+pub(crate) fn roi_dir(root: &str, case: &str) -> Result<PathBuf, String> {
     raw_directory(root, case)?.parent().map(Path::to_path_buf).ok_or("工况目录无效。".into())
 }
 
-fn read_mat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_mat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     if !directory_exists(path.parent().ok_or("配置目录无效。")?)? {
         return Ok(None);
     }
@@ -34,7 +34,7 @@ fn read_mat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     fs::read(path).map(Some).map_err(|error| error.to_string())
 }
 
-fn write_mat_file(directory: &Path, name: &str, fields: &[(&str, &[f64])]) -> Result<String, String> {
+pub(crate) fn write_mat_file(directory: &Path, name: &str, fields: &[(&str, &[f64])]) -> Result<String, String> {
     if !directory_exists(directory)? {
         match fs::create_dir(directory) {
             Ok(()) => (),
@@ -62,7 +62,7 @@ fn write_mat_file(directory: &Path, name: &str, fields: &[(&str, &[f64])]) -> Re
     Ok(path.display().to_string())
 }
 
-fn decode_mat(bytes: &[u8]) -> Result<Mat, String> {
+pub(crate) fn decode_mat(bytes: &[u8]) -> Result<Mat, String> {
     fn parse(mut bytes: &[u8]) -> Option<Mat> {
         let mut fields = Mat::new();
         while !bytes.is_empty() {
@@ -86,7 +86,7 @@ fn decode_mat(bytes: &[u8]) -> Result<Mat, String> {
     parse(bytes).ok_or("MAT 文件格式无效或不受支持。".into())
 }
 
-fn scalar(mat: &Mat, name: &str, min: u32, max: u32) -> Result<u32, String> {
+pub(crate) fn scalar(mat: &Mat, name: &str, min: u32, max: u32) -> Result<u32, String> {
     if let Some([value]) = mat.get(name).map(Vec::as_slice) {
         if value.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(value) {
             return Ok(*value as u32);
@@ -138,20 +138,24 @@ pub async fn load_piv_configuration(root: String) -> Result<Option<Configuration
 pub async fn save_piv_configuration(root: String, settings: Settings) -> Result<Configuration, String> {
     blocking(move || {
         settings.validate()?;
-        let path = write_mat_file(&config_dir(&root)?, PREPROCESSING, &[
-            ("pairing_mode", &[u8::from(settings.pairing == "pairwise").into()]),
-            ("background_mode", &[match settings.background.as_str() { "mean" => 1.0, "minimum" => 2.0, _ => 0.0 }]),
-            ("Autolimit", &[u8::from(settings.auto_contrast).into()]),
-            ("clahe_enable", &[u8::from(settings.clahe).into()]),
-            ("clahe_size", &[settings.clahe_size.into()]),
-            ("enable_highpass", &[u8::from(settings.highpass).into()]),
-            ("highp_size", &[settings.highpass_size.into()]),
-            ("enable_intenscap", &[0.0]),
-            ("wienerwurst", &[u8::from(settings.wiener).into()]),
-            ("wienerwurstsize", &[settings.wiener_size.into()]),
-        ])?;
+        let path = write_preprocessing(&config_dir(&root)?, &settings)?;
         Ok(Configuration { path, settings })
     }).await
+}
+
+pub(crate) fn write_preprocessing(directory: &Path, settings: &Settings) -> Result<String, String> {
+    write_mat_file(directory, PREPROCESSING, &[
+        ("pairing_mode", &[u8::from(settings.pairing == "pairwise").into()]),
+        ("background_mode", &[match settings.background.as_str() { "mean" => 1.0, "minimum" => 2.0, _ => 0.0 }]),
+        ("Autolimit", &[u8::from(settings.auto_contrast).into()]),
+        ("clahe_enable", &[u8::from(settings.clahe).into()]),
+        ("clahe_size", &[settings.clahe_size.into()]),
+        ("enable_highpass", &[u8::from(settings.highpass).into()]),
+        ("highp_size", &[settings.highpass_size.into()]),
+        ("enable_intenscap", &[0.0]),
+        ("wienerwurst", &[u8::from(settings.wiener).into()]),
+        ("wienerwurstsize", &[settings.wiener_size.into()]),
+    ])
 }
 
 #[derive(Deserialize, Serialize)]

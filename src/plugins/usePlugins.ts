@@ -1,9 +1,11 @@
 import { isTauri } from '@tauri-apps/api/core'
 import { useState } from 'react'
+import { pythonPivPreview } from './python-piv-preview'
+import { pythonPreprocessing } from './python-preprocessing'
 import { resourceMonitor } from './resource-monitor'
 import type { PluginDefinition } from './types'
 
-const catalog: readonly PluginDefinition[] = [resourceMonitor]
+const catalog: readonly PluginDefinition[] = [resourceMonitor, pythonPreprocessing, pythonPivPreview]
 const preference = (id: string) => `jasmine-white:plugin:${id}`
 
 function preferred(plugin: PluginDefinition) {

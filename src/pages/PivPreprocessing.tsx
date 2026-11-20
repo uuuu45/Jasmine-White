@@ -1,7 +1,8 @@
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { Aperture, ChevronLeft, ChevronRight, Image, SlidersHorizontal } from 'lucide-react'
 import { Actions, Empty, Panel, Toggle } from '../components'
 import { defaults, type ImageView, type Preprocessing, type PreprocessingModel } from './usePivlab'
+import { PivPreviewViewer } from './PivPreviewViewer'
 import type { Condition } from './useConditions'
 import '../styles/pivlab.css'
 
@@ -28,6 +29,7 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
   root: string; current: Condition | undefined; cases: Condition[]; selectCase: (name: string) => void
   unavailable: string; model: PreprocessingModel; loading: boolean; batchBusy: boolean
 }) {
+  const [viewerOpen, setViewerOpen] = useState(false)
   const { draft, setDraft, configuration, configurationError, saving } = model
   const preview = model.job?.root === root && model.job.name === current?.name ? model.job : undefined
   const index = preview?.index ?? 0
@@ -41,8 +43,12 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
     ? (index % 2 === 0 ? '奇数帧背景' : '偶数帧背景') : '背景图'
   const image = view === 'background' ? background : frame?.[view]
   const filename = view === 'background' ? backgroundLabel : frame?.name
+  const imageLabel = view === 'raw' ? '当前帧原图' : view === 'processed' ? '当前帧处理后图像' : backgroundLabel
+  const progress = preview?.progress
+  const percent = progress ? Math.floor(100 * progress.completed / progress.total) : undefined
   const count = preview?.frames.length ?? 0
-  const blocked = unavailable || (loading ? '正在读取工况…' : !current ? (root ? '当前实验没有可预览的工况。' : '请先在工况管理中选择实验目录。') : current.frames < 2 ? '所选工况至少需要两张原始图像。' : '')
+  const caseBlocked = loading ? '正在读取工况…' : !current ? (root ? '当前实验没有可预览的工况。' : '请先在工况管理中选择实验目录。') : current.frames < 2 ? '所选工况至少需要两张原始图像。' : ''
+  const blocked = unavailable || caseBlocked
 
   function update<K extends keyof Preprocessing>(key: K, value: Preprocessing[K]) {
     setDraft(previous => previous[key] === value ? previous : { ...previous, [key]: value })
@@ -69,14 +75,14 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
                 {cases.map(item => <option key={item.name} value={item.name}>{item.name} | {item.frames.toLocaleString()} 张图片</option>)}
               </select>
             </label>
-            <label className="field"><span>图像配对</span><select value={draft.pairing} disabled={Boolean(blocked)}
+            <label className="field"><span>图像配对</span><select value={draft.pairing} disabled={Boolean(caseBlocked)}
               onChange={event => update('pairing', event.target.value as Preprocessing['pairing'])}>
               <option value="adjacent">连续配对（1–2、2–3）</option><option value="pairwise">隔组配对（1–2、3–4）</option>
             </select></label>
           </div>
         </Panel>
         <Panel title="预处理设置" icon={SlidersHorizontal}>
-          <fieldset className="stack tight piv-filters" disabled={Boolean(blocked)} aria-label="PIVlab 滤镜">
+          <fieldset className="stack tight piv-filters" disabled={Boolean(caseBlocked)} aria-label="PIVlab 滤镜">
             {filters.map(filter => <div className="piv-filter" key={filter.key}>
               <Toggle checked={draft[filter.key]} onChange={value => update(filter.key, value)}>{filter.label}</Toggle>
               {'size' in filter && draft[filter.key] && <label className="field"><span>窗口尺寸 (px)</span>
@@ -101,7 +107,7 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
           <button type="button" className="button" aria-pressed={view === 'processed'} onClick={() => setView('processed')}>处理后图</button>
           <button type="button" className="button" aria-pressed={view === 'background'} disabled={!background}
             onClick={() => setView('background')}>背景图</button>
-          <Toggle checked={draft.autoContrast} disabled={Boolean(blocked)}
+          <Toggle checked={draft.autoContrast} disabled={Boolean(caseBlocked)}
             onChange={value => update('autoContrast', value)}>自动拉伸对比度</Toggle>
           <div className="row piv-frames" aria-label="预览帧切换">
             <button className="button" type="button" aria-label="上一张" disabled={index === 0} onClick={() => setIndex(index - 1)}><ChevronLeft size={15} /></button>
@@ -110,9 +116,22 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
           </div>
         </div>
         <div className="canvas-surface piv-image" aria-busy={busy}>
-          {image ? <img src={image.url} alt={view === 'raw' ? '当前帧原图' : view === 'processed' ? '当前帧处理后图像' : backgroundLabel} /> :
+          {image ? <button type="button" className="piv-preview-trigger" aria-label={`查看大图 · ${imageLabel}`}
+            title="双击查看大图" onDoubleClick={() => setViewerOpen(true)}
+            onClick={event => { if (event.detail === 0) setViewerOpen(true) }}>
+            <img src={image.url} alt={imageLabel} draggable={false} />
+          </button> :
             <Empty icon={Image} label={busy
-              ? <>正在生成预览<span className="piv-progress-dots" aria-hidden="true">...</span></>
+              ? <>正在生成预览<span className="piv-progress-dots" aria-hidden="true">...</span>
+                <span className="piv-progress">
+                  <progress aria-label="预览处理进度" max={progress?.total ?? 100} value={progress?.completed} />
+                  <span className="piv-progress-stage">
+                    {progress ? (progress.completed === progress.total
+                      ? '正在整理图像'
+                      : progress.phase === 'background' ? '正在计算背景' : '正在处理预览帧') : '正在准备图像'}
+                    {percent !== undefined && <span>{percent}%</span>}
+                  </span>
+                </span></>
               : blocked || '点击生成预览，查看前 10 张图像'} />}
         </div>
         <div className="panel-foot canvas-meta"><span>{image ? `${image.width} × ${image.height}` : '尺寸 —'}</span><span className="piv-filename" title={filename}>{filename}</span></div>
@@ -126,12 +145,14 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
         </dl></Panel>
       </div>
     </div>
+    {viewerOpen && image && <PivPreviewViewer image={image} label={imageLabel} filename={filename}
+      onClose={() => setViewerOpen(false)} />}
     {(configurationError || preview?.error) && <p className="piv-error" role="alert">{configurationError || preview?.error}</p>}
     {configuration && <p className="notice" role="status">MATLAB 配置已保存 <span className="piv-config-path">{configuration.path}</span></p>}
     <Actions hint={busy ? (preview.settings.background === 'mean' ? '读取整个序列计算平均背景。'
       : preview.settings.background === 'minimum' ? '读取整个序列计算最小背景。' : '正在生成预览。') : running ? '另一个工况正在生成预览。' : blocked || (stale ? '参数已更改，请重新生成预览。' : '')}>
-      <button type="button" className="button" disabled={Boolean(blocked)} onClick={() => setDraft(defaults)}>还原参数</button>
-      <button type="button" className="button" disabled={!root || saving || batchBusy} onClick={() => void model.save()}>{saving ? '保存中…' : '保存参数'}</button>
+      <button type="button" className="button" disabled={Boolean(caseBlocked)} onClick={() => setDraft(configuration?.settings ?? defaults)}>还原参数</button>
+      <button type="button" className="button" disabled={!root || saving || batchBusy} title="写入实验的 pivlab_preprocessing.mat" onClick={() => void model.save()}>{saving ? '保存中…' : '保存 MAT'}</button>
       <button type="button" className="button primary" disabled={Boolean(blocked) || running} onClick={load}>{busy ? '正在生成…' : '生成预览'}</button>
     </Actions>
   </>

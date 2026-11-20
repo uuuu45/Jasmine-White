@@ -45,7 +45,7 @@ switch action
         restoreButton=onCleanup(@()set(handles.ascii_all,'String',asciiText)); %#ok<NASGU>
         set(handles.ascii_all,'String','Please wait...');
         gui.put('alreadydisplayed',1);
-        results=gui.retr('resultslist');
+        gui.put('derived',cell(0,0));
         receipt.status='running'; persist();
         for frame=1:prepared.pairCount
             check_pause();
@@ -55,8 +55,10 @@ switch action
             end
             name=sprintf('PIVlab_%04d.dat',frame);
             pending=['.writing_' name]; destination=fullfile(directory,name);
-            export.file_save(frame,pending,directory,4);
+            results=gui.retr('resultslist');
             gridSize=size(results{1,frame});
+            clear results;
+            export_frame(frame,pending,directory);
             validate_dat(fullfile(directory,pending),frame,gridSize);
             entry=struct('frame',frame,'file',name,'gridSize',gridSize,'rows',prod(gridSize),...
                 'bytes',0,'sha256',pivlab_workflow_file_hash(fullfile(directory,pending)));
@@ -85,6 +87,11 @@ end
             error('workflow:Paused','已保存 Tecplot 逐帧导出进度，项目已暂停。');
         end
     end
+end
+
+function export_frame(frame,name,directory)
+cleanup=onCleanup(@()gui.put('derived',cell(0,0))); %#ok<NASGU>
+export.file_save(frame,name,directory,4);
 end
 
 function yes=valid_frame(entry,directory,frame)

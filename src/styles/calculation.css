@@ -1,0 +1,95 @@
+.calculation-layout { grid-template-columns: minmax(205px, .82fr) minmax(0, 2.35fr) minmax(165px, .68fr); }
+.calculation-parameters { gap: 12px; }
+.calculation-parameters .panel-heading { min-height: 42px; }
+.calculation-parameters .panel-body { display: grid; gap: 10px; padding-block: 12px; }
+.calculation-velocity, .calculation-correlation {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+}
+.calculation-velocity .calculation-threshold { grid-column: 1 / -1; }
+.calculation-correlation .field span { font-size: 12px; color: var(--muted); }
+.calculation-parameters input:not([type='checkbox']), .calculation-parameters select { min-height: 34px; }
+.calculation-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(51px, 1fr));
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.calculation-windows legend { padding: 0; margin-bottom: 5px; }
+.calculation-windows .field span { color: var(--muted); font-size: 12px; }
+.calculation-windows select { padding-inline: 4px; font-size: 13px; }
+.calculation-overlap-field {
+  grid-template-columns: minmax(0, 1fr) 70px;
+  align-items: center;
+}
+.calculation-overlap small {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.calculation-threshold { padding-inline-start: 19px; }
+.calculation-threshold span { font-size: 12px; color: var(--muted); }
+.calculation-zoom { gap: 4px; }
+.calculation-pairs { margin-left: auto; }
+.calculation-pair-form { display: flex; align-items: center; gap: 3px; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.calculation-pair-form input[name='pair'] {
+  width: 48px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.calculation-pair-form input[name='pair']:hover, .calculation-pair-form input[name='pair']:focus-visible { border-color: var(--line); background: var(--well); }
+.calculation-surface { position: relative; height: clamp(290px, calc(100vh - 444px), 720px); }
+.calculation-viewport { position: absolute; inset: 0; overflow: auto; scrollbar-width: none; }
+.calculation-viewport[data-zoomed='true'] { cursor: grab; touch-action: none; }
+.calculation-viewport[data-zoomed='true']:active { cursor: grabbing; }
+.calculation-stage { display: grid; place-items: center; width: max-content; min-width: 100%; min-height: 100%; }
+.calculation-image { position: relative; user-select: none; }
+.calculation-image img, .calculation-image canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.calculation-image canvas { pointer-events: none; }
+.calculation-running {
+  position: absolute;
+  inset: auto 12px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--well);
+  color: var(--text);
+  font-size: 12px;
+}
+.calculation-running progress { width: clamp(80px, 12vw, 160px); height: 7px; accent-color: var(--accent); }
+.calculation-meta { min-width: 0; }
+.calculation-meta .piv-filename { flex: 1 1 120px; overflow: hidden; text-overflow: ellipsis; }
+.calculation-meta span { white-space: nowrap; }
+.calculation-counts { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.calculation-counts dt { display: flex; align-items: center; gap: 8px; }
+.calculation-counts dt span { font-size: 18px; line-height: 12px; }
+.calculation-counts [data-vector-status='1'] dt span { color: var(--good); }
+.calculation-counts [data-vector-status='2'] dt span { color: var(--case-error); }
+.calculation-counts [data-vector-status='3'] dt span { color: var(--case-renderable); }
+.calculation-counts [data-vector-status='4'] dt span { color: var(--case-rendered); }
+.calculation-result-note { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
+.calculation-actions .row { flex-wrap: wrap; }
+.calculation-actions .calculation-error { max-height: 86px; overflow: auto; white-space: pre-wrap; color: var(--danger); }
+
+@media (max-width: 1080px) {
+  .calculation-layout { grid-template-columns: minmax(190px, .9fr) minmax(0, 2fr); }
+  .calculation-layout > .stack:last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 750px) {
+  .calculation-layout { grid-template-columns: minmax(0, 1fr); }
+  .calculation-surface { height: clamp(250px, 48vh, 400px); }
+}

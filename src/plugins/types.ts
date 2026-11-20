@@ -8,5 +8,5 @@ export interface PluginDefinition {
   description: string
   defaultEnabled: boolean
   icon: LucideIcon
-  sidebar: ComponentType
+  sidebar?: ComponentType
 }

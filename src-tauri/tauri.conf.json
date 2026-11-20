@@ -32,6 +32,14 @@
         "identifier": "resource-monitor",
         "windows": ["main"],
         "permissions": ["resource-monitor:allow-sample-usage"]
+      }, {
+        "identifier": "python-preprocessing",
+        "windows": ["main"],
+        "permissions": ["python-preprocessing:allow-preview"]
+      }, {
+        "identifier": "python-piv-preview",
+        "windows": ["main"],
+        "permissions": ["python-piv-preview:allow-trial", "python-piv-preview:allow-analyze"]
       }]
     }
   },

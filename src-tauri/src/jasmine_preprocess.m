@@ -6,10 +6,17 @@ assert(~isempty(ver('images')) && license('test','image_toolbox'), ...
 settings = load(fullfile(request.destination, 'pivlab_preprocessing.mat'), '-mat');
 roirect = [];
 image_size = [];
+maskPositions = [];
 if request.nativeGeometry
     geometry = load(fullfile(request.destination, 'roi_mask.mat'), '-mat', 'roirect', 'expected_image_size');
     roirect = geometry.roirect;
     image_size = geometry.expected_image_size;
+    if isfield(request, 'trial')
+        geometry = load(fullfile(request.destination, 'roi_mask.mat'), '-mat', 'masks_in_frame');
+        if isfield(geometry, 'masks_in_frame') && ~isempty(geometry.masks_in_frame)
+            maskPositions = geometry.masks_in_frame{1};
+        end
+    end
 elseif request.hasRoi
     geometry = load(fullfile(request.destination, 'roi.mat'), '-mat', 'roirect', 'image_size');
     roirect = geometry.roirect;
@@ -48,11 +55,19 @@ if settings.background_mode ~= 0
     end
     if groups == 1, background{2} = background{1}; end
 end
-fprintf('PIVlab preprocessing: %d frames.\n', count);
-for index = 1:count
+trial = isfield(request, 'trial');
+indices = 1:count;
+if trial
+    indices = request.firstFrame + [0 1];
+    frames = cell(1,2);
+    rawFrames = cell(1,2);
+end
+fprintf('PIVlab preprocessing: %d frames.\n', numel(indices));
+for index = indices
     raw = import.imread_wrapper(files{index}, 1, []);
     if size(raw,3) > 3, raw = raw(:,:,1:3); end
     frame = luminance(raw);
+    if trial, rawFrames{index - indices(1) + 1} = frame; end
     bg = background{1 + mod(index - 1, 2)};
     if ~isempty(bg)
         frame = max(frame - bg, 0);
@@ -69,11 +84,18 @@ for index = 1:count
         clahesize=settings.clahe_size, highp=settings.enable_highpass, highpsize=settings.highp_size, ...
         intenscap=0, wienerwurst=settings.wienerwurst, ...
         wienerwurstsize=settings.wienerwurstsize, minintens=limits(1), maxintens=limits(2));
+    if trial
+        frames{index - indices(1) + 1} = processed;
+        continue
+    end
     writeTiff(processed, fullfile(request.destination, sprintf('%08d.tif',index)));
     if mod(index, 50) == 0 || index == count
         fprintf('Preprocessed %d/%d frames.\n', index, count);
         drawnow limitrate
     end
+end
+if trial
+    jasmine_trial_vectors(request, frames, rawFrames, roirect, maskPositions);
 end
 end
 
