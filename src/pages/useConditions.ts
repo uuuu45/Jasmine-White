@@ -53,7 +53,15 @@ export interface CaseImage {
   height: number
 }
 
+const lastRootKey = 'jasmine-white.conditions.last-root.v1'
+
+function readLastRoot() {
+  try { return localStorage.getItem(lastRootKey) ?? '' }
+  catch { return '' }
+}
+
 export function useConditions(activeRoot: string, activate: (experiment: ActiveExperiment) => void) {
+  const [lastRoot] = useState(readLastRoot)
   const [path, setPath] = useState(activeRoot)
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
@@ -62,15 +70,21 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null)
   const [plan, setPlan] = useState<CleanupPlan | null>(null)
   const loadedRoot = useRef('')
+  const checkedStartupRoot = useRef(false)
   const running = useRef(false)
   const desktop = isTauri()
 
-  const scan = useCallback(async (root: string, useAsCurrent = false) => {
-    const result = await invoke<Snapshot>('scan_conditions', { root })
+  const scan = useCallback(async (root: string, useAsCurrent = false, restoring = false) => {
+    const result = await invoke<Snapshot | null>('scan_conditions', { root, restoring })
+    if (!result) {
+      try { localStorage.removeItem(lastRootKey) } catch { /* Keep the current session usable. */ }
+      return
+    }
     const sameRoot = result.root === loadedRoot.current
     loadedRoot.current = result.root
     setSnapshot(result)
     setPath(result.root)
+    try { localStorage.setItem(lastRootKey, result.root) } catch { /* Keep the current session usable. */ }
     const found = new Set(result.cases.map(row => row.name))
     setSelected(previous => sameRoot ? new Set([...previous].filter(name => found.has(name))) : new Set())
     setActiveName(previous => sameRoot && found.has(previous) ? previous : '')
@@ -93,10 +107,12 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
   }, [desktop])
 
   useEffect(() => {
-    if (activeRoot && loadedRoot.current !== activeRoot) {
-      void run('正在读取工况…', () => scan(activeRoot))
+    const root = activeRoot || (!checkedStartupRoot.current ? lastRoot : '')
+    checkedStartupRoot.current = true
+    if (root && loadedRoot.current !== root) {
+      void run('正在读取工况…', () => scan(root, !activeRoot, !activeRoot))
     }
-  }, [activeRoot, run, scan])
+  }, [activeRoot, lastRoot, run, scan])
 
   function refresh() {
     return run('正在读取工况…', () => scan(path, true))
@@ -142,6 +158,8 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
         setMessage({ error: Boolean(failures), text })
       } catch (error) {
         setMessage({ error: true, text: `${text}刷新失败：${String(error)}` })
+      } finally {
+        setSelected(new Set())
       }
     })
   }

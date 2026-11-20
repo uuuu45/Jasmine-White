@@ -11,7 +11,7 @@ export function Panel({ title, icon: Icon, children, className = '' }: {
 }
 
 export function Empty({ icon: Icon, label, detail }: {
-  icon: LucideIcon; label: string; detail?: string
+  icon: LucideIcon; label: ReactNode; detail?: string
 }) {
   return <div className="empty">
     <span className="empty-icon"><Icon size={24} strokeWidth={1.35} aria-hidden="true" /></span>
@@ -45,8 +45,8 @@ export function Choice({ label, options }: { label: string; options: readonly st
   </label>
 }
 
-export function Toggle({ children, disabled = false }: { children: ReactNode; disabled?: boolean }) {
-  return <label className="toggle"><input type="checkbox" disabled={disabled} />{children}</label>
+export function Toggle({ children, disabled = false, checked, onChange }: { children: ReactNode; disabled?: boolean; checked?: boolean; onChange?: (value: boolean) => void }) {
+  return <label className="toggle"><input type="checkbox" disabled={disabled} checked={checked} onChange={onChange ? event => onChange(event.target.checked) : undefined} />{children}</label>
 }
 
 export function Action({ children, primary, danger, icon: Icon }: {

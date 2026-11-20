@@ -2,8 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, FolderOpen, Image, Layers3, RefreshCw, Trash2 } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
-import type { ActiveExperiment } from './useExperimentPreparation'
-import { conditionStates, useConditions, type CaseImage, type Condition } from './useConditions'
+import { conditionStates, type useConditions, type CaseImage, type Condition } from './useConditions'
 import '../styles/conditions.css'
 
 const pageSize = 20
@@ -148,11 +147,7 @@ function CaseImagePanel({ root, row }: { root: string; row: Condition }) {
   return <CaseFrames root={root} name={row.name} files={listing.files} />
 }
 
-export function Conditions({ activeExperiment, activate }: {
-  activeExperiment: ActiveExperiment | null
-  activate: (experiment: ActiveExperiment) => void
-}) {
-  const model = useConditions(activeExperiment?.root ?? '', activate)
+export function Conditions({ model }: { model: ReturnType<typeof useConditions> }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
   const [pageIndex, setPageIndex] = useState(0)
@@ -194,7 +189,7 @@ export function Conditions({ activeExperiment, activate }: {
       void model.refresh()
     }}>
       <label htmlFor="case-experiment-root">实验目录</label>
-      <input id="case-experiment-root" value={model.path} placeholder="输入已有实验目录或浏览" disabled={Boolean(busy)}
+      <input id="case-experiment-root" autoComplete="off" value={model.path} placeholder="输入已有实验目录或浏览" disabled={Boolean(busy)}
         onChange={event => model.setPath(event.target.value)} />
       <button type="button" className="button" disabled={!model.desktop || Boolean(busy)} onClick={model.browse}>
         <FolderOpen size={16} aria-hidden="true" />浏览
@@ -293,9 +288,8 @@ export function Conditions({ activeExperiment, activate }: {
       <p>{plan.targets.length ? `将永久删除以下 ${plan.targets.length} 个空工况目录。` : '所选工况中没有可删除的空目录。'}</p>
       <p className="case-dialog-root">{plan.root}</p>
       {plan.targets.length > 0 && <ul>{plan.targets.map(item => <li key={item.name}>{item.name}（{item.directories.length} 个空目录）</li>)}</ul>}
-      {plan.skipped.length > 0 && <ul>{plan.skipped.map(item => <li key={item.name}>{item.name}：{item.reason}</li>)}</ul>}
       <div className="row">
-        <button className="button" type="button" autoFocus onClick={() => model.setPlan(null)}>取消</button>
+        <button className="button" type="button" autoFocus onClick={() => model.setPlan(null)}>{plan.targets.length ? '取消' : '关闭'}</button>
         {plan.targets.length > 0 && <button className="button danger" type="button" onClick={model.confirmCleanup}>确认删除</button>}
       </div>
     </dialog>}

@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import { CircleCheck, Images, Palette, Plus, Puzzle } from 'lucide-react'
+import { CircleCheck, Images, Palette, Plus, Puzzle, Search, Wrench } from 'lucide-react'
 import { Action, Actions, Choice, Field, Panel, Tabs, Toggle } from '../components'
 import type { PluginManager } from '../plugins/usePlugins'
 import { themes, type Theme } from '../themes'
 import '../styles/plugin-settings.css'
 
-const settings = ['背景设置', '插件管理'] as const
+import { softwareLabels, type Software, type Toolchain } from './useToolchain'
+
+const settings = ['背景设置', '插件管理', '工具链'] as const
 
 function PluginSettings({ plugins }: { plugins: PluginManager }) {
   const active = plugins.entries.filter(plugin => plugin.enabled).length
@@ -41,8 +43,8 @@ function PluginSettings({ plugins }: { plugins: PluginManager }) {
   </section>
 }
 
-export function Settings({ theme, applyTheme, plugins }: {
-  theme: Theme; applyTheme: (value: Theme) => void; plugins: PluginManager
+export function Settings({ theme, applyTheme, plugins, toolchain }: {
+  theme: Theme; applyTheme: (value: Theme) => void; plugins: PluginManager; toolchain: Toolchain
 }) {
   const [tab, setTab] = useState<typeof settings[number]>(settings[0])
 
@@ -67,6 +69,26 @@ export function Settings({ theme, applyTheme, plugins }: {
         </div>
       </Panel>
       <Actions hint="主题即时切换"><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button><Action primary>应用背景设置</Action></Actions>
-    </> : <PluginSettings plugins={plugins} />}
+    </> : tab === '插件管理' ? <PluginSettings plugins={plugins} /> : <ToolchainSettings model={toolchain} />}
   </>
+}
+
+function ToolchainSettings({ model }: { model: Toolchain }) {
+  return <Panel title="软件路径与工作站配置" icon={Wrench}>
+    <div className="stack">
+      {(Object.keys(softwareLabels) as Software[]).map(key => <div className="toolchain-entry" key={key}>
+        <strong>{softwareLabels[key]}</strong>
+        <span className="toolchain-status" data-found={Boolean(model.paths?.[key])}>
+          {model.checking ? '检测中' : !model.paths ? '待检测' : model.paths[key] ? '已找到' : '未找到'}
+        </span>
+        <span className="toolchain-path" title={model.paths?.[key] ?? undefined}>{model.paths?.[key] ?? '—'}</span>
+      </div>)}
+      {model.error && <p role="alert" className="piv-error">{model.error}</p>}
+      <div className="row">
+        <button className="button primary" type="button" disabled={model.checking || !model.desktop} onClick={() => void model.check()}>
+          <Search size={16} aria-hidden="true" />{model.checking ? '正在检测…' : '一键检测'}
+        </button>
+      </div>
+    </div>
+  </Panel>
 }

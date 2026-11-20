@@ -2,13 +2,24 @@ import { useState } from 'react'
 import { Activity, Archive, Clapperboard, Database, FolderOpen, ListOrdered, Play, Terminal } from 'lucide-react'
 import { Action, Actions, Choice, EmptyTable, Field, Info, Panel, PathField, Summary, Toggle } from '../components'
 
-export function Run() {
+import { PivBatch } from './PivBatch'
+import type { PreprocessingModel, PivBatchModel } from './usePivlab'
+import type { Toolchain } from './useToolchain'
+
+export function Run({ root, toolchain, configuration, savingConfiguration, batch }: { root: string; toolchain: Toolchain; configuration: PreprocessingModel['configuration']; savingConfiguration: boolean; batch: PivBatchModel }) {
+  const [tool, setTool] = useState('PIVlab')
+  const pivMissing = toolchain.unavailable('matlab', 'pivlab')
+  const tecMissing = toolchain.unavailable('tecplot')
   const [mode, setMode] = useState<'case' | 'resume'>('case')
   return <>
-    <Summary labels={['队列工况', '已完成', '运行中', '失败']} />
+
     <Panel title="工作流配置" icon={Activity}>
       <div className="flow-options">
-        <Choice label="工作流" options={['PIVlab', 'Tecplot']} />
+        <label className="field"><span>工作流</span><select value={tool} onChange={event => setTool(event.target.value)}>
+          <option value="PIVlab">PIVlab 预处理{pivMissing ? '（不可用）' : ''}</option>
+          <option value="Tecplot" disabled={Boolean(tecMissing)}>Tecplot{tecMissing ? '（不可用）' : ''}</option>
+        </select></label>
+        {tool === 'Tecplot' && !tecMissing && <>
         <fieldset className="check-row">
           <legend>执行模式</legend>
           {(['case', 'resume'] as const).map(option => <label key={option}>
@@ -16,8 +27,11 @@ export function Run() {
           </label>)}
         </fieldset>
         {mode === 'resume' && <Choice label="恢复记录" options={[]} />}
+        </>}
       </div>
     </Panel>
+    <div className="tab-content" hidden={tool !== 'PIVlab'}><PivBatch key={root} root={root} configuration={configuration} blocked={pivMissing || (savingConfiguration ? '正在保存 MATLAB 参数…' : '')} model={batch} /></div>
+    {tool === 'Tecplot' && (tecMissing ? <p className="notice">{tecMissing}</p> : <>
     <div className="layout queue-layout">
       <Panel title="任务队列" icon={ListOrdered}><EmptyTable icon={ListOrdered} label="暂无任务" columns={['工况', '工作流', '状态']} /></Panel>
       <div className="stack">
@@ -31,6 +45,7 @@ export function Run() {
       </div>
     </div>
     <Actions><Action>运行前检查</Action><Action>停止当前工况</Action><Action primary icon={Play}>开始运行</Action></Actions>
+    </>)}
   </>
 }
 
