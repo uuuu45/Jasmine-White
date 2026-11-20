@@ -1,0 +1,313 @@
+import { useEffect, useRef, useState } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { ChevronLeft, ChevronRight, Eye, EyeOff, Image, Play, Plus, Save, Scan, SlidersHorizontal, SquarePen, Trash2 } from 'lucide-react'
+import { Field, Panel, Toggle } from '../components'
+import type { CaseImage, Condition } from './useConditions'
+import { PivMaskCanvas } from './PivMaskCanvas'
+import { editPolygon, emptyGeometry, type Geometry, type Pick, type Point, type Tool } from './maskGeometry'
+
+interface Session {
+  timeline: Geometry[]
+  cursor: number
+  saved?: Geometry
+  applied?: Geometry
+  orphanMat?: boolean
+  size?: [number, number]
+}
+interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: boolean; orphanMat?: boolean; size?: [number, number]; url?: string }
+type Operation = 'load' | 'validate' | 'offset' | 'align' | 'parallel' | 'collinear' | 'review' | 'save' | 'apply'
+const initial: Session = { timeline: [emptyGeometry], cursor: 0 }
+
+export function PivRoi({ root, current, cases, selectCase, unavailable, batchBusy }: {
+  root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
+  unavailable: string; batchBusy: boolean
+}) {
+  const cache = useRef(new Map<string, Session>())
+  const key = JSON.stringify([root, current?.name, current?.sample])
+  return <RoiWorkspace key={key} root={root} current={current} cases={cases} selectCase={selectCase}
+    unavailable={unavailable} batchBusy={batchBusy} remembered={cache.current.get(key)}
+    remember={session => cache.current.set(key, session)} />
+}
+
+function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy, remembered, remember }: {
+  root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
+  unavailable: string; batchBusy: boolean; remembered?: Session; remember: (session: Session) => void
+}) {
+  const name = current?.name
+  const sample = current?.sample
+  const [session, setSession] = useState(remembered ?? initial)
+  const [loaded, setLoaded] = useState(Boolean(remembered))
+  const [frames, setFrames] = useState<string[]>(sample ? [sample] : [])
+  const [frame, setFrame] = useState(0)
+  const [picture, setPicture] = useState<{ file: string; image: CaseImage }>()
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState<Operation>()
+  const inFlight = useRef(false)
+  const [tool, setTool] = useState<Tool>('roi')
+  const [expanded, setExpanded] = useState(false)
+  const [draft, setDraft] = useState<Point[]>([])
+  const [selected, setSelected] = useState(-1)
+  const [vertices, setVertices] = useState<Pick[]>([])
+  const [edges, setEdges] = useState<Pick[]>([])
+  const [hidden, setHidden] = useState<number[]>([])
+  const [review, setReview] = useState('')
+  const [display, setDisplay] = useState({ roi: true, mask: true, points: true, opacity: 40, fit: true, brightness: 0 })
+  const file = frames[frame]
+  const image = picture?.file === file ? picture?.image : undefined
+  const geometry = session.timeline[session.cursor]
+  const mismatch = Boolean(image && session.size && (image.width !== session.size[0] || image.height !== session.size[1]))
+  const canEdit = Boolean(image && !mismatch && loaded && !busy && !review && !unavailable)
+  const ready = canEdit && !draft.length
+  const selectedPolygon = geometry.polygons[selected]
+
+  useEffect(() => {
+    if (!root || !name || !sample || !isTauri()) return
+    let active = true
+    invoke<string[]>('list_condition_images', { root, name }).then(
+      result => { if (active && result.length) setFrames(result.slice(0, 10)) },
+      failure => { if (active) setError(String(failure)) },
+    )
+    return () => { active = false }
+  }, [root, name, sample])
+  useEffect(() => {
+    if (!root || !name || !file || !isTauri()) return
+    let active = true
+    invoke<CaseImage>('preview_condition_image', { root, name, sample: file, detailed: true }).then(
+      image => { if (active) setPicture({ file, image }) },
+      failure => { if (active) setError(String(failure)) },
+    )
+    return () => { active = false }
+  }, [root, name, file])
+  useEffect(() => {
+    if (!root || !name || !sample || unavailable || loaded || !isTauri()) return
+    let active = true
+    invoke<GeometryResponse>('edit_mask_geometry', { root, case: name, sample, action: 'load', data: null }).then(
+      result => {
+        if (!active) return
+        setSession({ timeline: [result.geometry], cursor: 0,
+          saved: result.saved ? result.geometry : undefined, applied: result.applied ? result.geometry : undefined, orphanMat: result.orphanMat, size: result.size })
+        setLoaded(true)
+      },
+      failure => { if (active) setError(String(failure)) },
+    )
+    return () => { active = false }
+  }, [root, name, sample, unavailable, loaded])
+
+  function updateSession(next: Session) {
+    setSession(next)
+    remember(next)
+  }
+  function resetSelection() {
+    setSelected(-1); setVertices([]); setEdges([]); setHidden([])
+  }
+  function commit(next: Geometry) {
+    if (JSON.stringify(geometry) === JSON.stringify(next)) return
+    const timeline = [...session.timeline.slice(Math.max(0, session.cursor - 39), session.cursor + 1), next]
+    updateSession({ ...session, timeline, cursor: timeline.length - 1 })
+    setReview('')
+    setNotice('')
+    setError('')
+  }
+  function history(delta: number) {
+    if (busy) return
+    const cursor = session.cursor + delta
+    if (cursor < 0 || cursor >= session.timeline.length) return
+    updateSession({ ...session, cursor })
+    setDraft([]); setReview(''); resetSelection(); setNotice(''); setError('')
+  }
+  async function perform(action: Operation, candidate = geometry, extra: Record<string, unknown> = {}, success?: () => void) {
+    if (!name || !sample || unavailable || inFlight.current) return
+    inFlight.current = true
+    setBusy(action); setError(''); setNotice('')
+    try {
+      const result = await invoke<GeometryResponse>('edit_mask_geometry', {
+        root, case: name, sample, action, data: { geometry: candidate, ...extra },
+      })
+      if (action === 'save' || action === 'apply') {
+        updateSession({ ...session, saved: geometry, applied: action === 'apply' ? geometry : session.applied, orphanMat: false })
+        setNotice(action === 'apply' ? '已应用到当前工况，已生成 roi_mask.mat。' : '已保存可编辑工程。应用配置后更新批处理使用的 MAT。')
+      } else if (action === 'review') setReview(result.url ?? '')
+      else commit(result.geometry)
+      success?.()
+    } catch (failure) { setError(String(failure)) }
+    finally { setBusy(undefined); inFlight.current = false }
+  }
+
+  function change(next: Geometry, validate?: boolean) {
+    if (!canEdit) return
+    if (validate) void perform('validate', next)
+    else commit(next)
+  }
+  function selectTool(next: Tool) {
+    if (tool !== next && draft.length) {
+      setError('请先闭合当前 Mask，或按 Esc 放弃描点。')
+      return
+    }
+    setTool(next); setError('')
+  }
+  function closePolygon(points = draft) {
+    if (!canEdit) return
+    if (points.length < 3) { setError('闭合 Mask 至少需要三个顶点。'); return }
+    void perform('validate', { ...geometry, polygons: [...geometry.polygons, { kind: 'exclude', points, fixed_vertices: [] }] },
+      {}, () => { setDraft([]); setSelected(geometry.polygons.length) })
+  }
+  function removePolygon(index: number) {
+    if (!ready || index < 0) return
+    if (geometry.polygons[index]?.fixed_vertices.length) { setError('请先解除轮廓上的固定点。'); return }
+    commit({ ...geometry, polygons: geometry.polygons.filter((_,i) => i !== index) })
+    resetSelection()
+  }
+  function remove() {
+    if (!ready) return
+    if (vertices.length !== 1) { if (!vertices.length) removePolygon(selected); return }
+    const [i,j] = vertices[0]
+    const polygon = geometry.polygons[i]
+    if (polygon.fixed_vertices.includes(j)) { setError('请先解除此固定点。'); return }
+    if (polygon.points.length === 3) { removePolygon(i); return }
+    void perform('validate', editPolygon(geometry,i, p => ({ ...p, points: p.points.filter((_,k) => k !== j),
+      fixed_vertices: p.fixed_vertices.map(k => k > j ? k - 1 : k) })), {}, resetSelection)
+  }
+  function lockPoints() {
+    const edge = edges.at(-1)
+    const selection: Pick[] = vertices.length ? vertices : edge
+      ? [edge, [edge[0], (edge[1]+1) % geometry.polygons[edge[0]].points.length]] : []
+    if (!selection.length) return
+    const allFixed = selection.every(([i,j]) => geometry.polygons[i].fixed_vertices.includes(j))
+    const next = selection.reduce((shape,[i,j]) => editPolygon(shape,i,p => ({ ...p, fixed_vertices: allFixed
+      ? p.fixed_vertices.filter(k => k !== j) : [...new Set([...p.fixed_vertices,j])] })), geometry)
+    commit(next)
+  }
+  function toggleReview() {
+    if (review) setReview('')
+    else if (canEdit) void perform('review')
+  }
+  function shortcut(key: string) {
+    if (busy) return false
+    if (key === 'b') { toggleReview(); return true }
+    if (!canEdit) return false
+    if (key === '2' || key === '3' || key === '4') {
+      selectTool(key === '2' ? 'mask' : key === '3' ? 'edit' : 'roi')
+      return true
+    }
+    if (!ready || tool !== 'edit') return false
+    if (key === 'l') lockPoints()
+    else if (key === 'p' || key === 'c') {
+      if (edges.length === 2) void perform(key === 'p' ? 'parallel' : 'collinear', geometry, { selection: edges })
+    } else if (key === 'h' || key === 'v') {
+      if (vertices.length > 1) void perform('align', geometry, { selection: vertices, axis: key === 'h' ? 1 : 0 })
+    } else return false
+    return true
+  }
+
+  const currentRoi = geometry.roi ?? (image ? [0, 0, image.width - 1, image.height - 1] : [0,0,0,0])
+  const [x,y,right,bottom] = currentRoi
+  const rows = [x+1,y+1,right-x,bottom-y]
+  function editRoi(index: number, value: number) {
+    if (!image || !ready || !Number.isSafeInteger(value)) return
+    const next = [...rows]
+    next[index] = value
+    if (index === 0) next[2] = Math.min(next[2], image.width - value)
+    if (index === 1) next[3] = Math.min(next[3], image.height - value)
+    const [nx,ny,width,height] = next
+    if (nx < 1 || ny < 1 || width < 1 || height < 1 || nx + width > image.width || ny + height > image.height) {
+      setError('ROI 坐标和跨度必须位于原图内。'); return
+    }
+    commit({ ...geometry, roi: [nx-1, ny-1, nx+width-1, ny+height-1] })
+  }
+  function save(action: 'save' | 'apply') {
+    if (!ready || (action === 'apply' && batchBusy)) return
+    const replaceExisting = Boolean(session.orphanMat)
+    if (replaceExisting && !window.confirm('当前工况已有单独的 roi_mask.mat。确认用本页工程替换原有配置？')) return
+    void perform(action, geometry, { replaceExisting })
+  }
+  function toggleDisplay<K extends keyof typeof display>(key: K, value: typeof display[K]) {
+    setDisplay(previous => ({ ...previous, [key]: value }))
+  }
+
+  return <>
+    <div className="layout roi-layout" data-expanded={expanded}>
+      <div className="mask-sidebar">
+        <Panel title="显示与辅助" icon={SlidersHorizontal} className="mask-side-panel">
+          <div className="mask-options">
+            <div className="mask-layer-setting"><Toggle checked={display.roi} onChange={value => toggleDisplay('roi',value)}>显示 ROI</Toggle><i className="mask-roi-swatch" /></div>
+            <div className="mask-layer-setting"><Toggle checked={display.mask} onChange={value => toggleDisplay('mask',value)}>显示 Mask</Toggle><i className="mask-exclude-swatch" /></div>
+            <Toggle checked={display.points} onChange={value => toggleDisplay('points',value)}>显示控制点</Toggle>
+            <Field label={`Mask 透明度 ${display.opacity}%`} type="range" value={display.opacity} onChange={e => toggleDisplay('opacity', +e.target.value)} />
+            <button type="button" className="button" aria-pressed={Boolean(review)} disabled={(!canEdit && !review) || Boolean(busy)} onClick={toggleReview}>
+              {review ? '返回编辑' : '黑白校核 (B)'}</button>
+            {review && <small>灰色为 ROI 外，白色为排除区，黑色为有效区。</small>}
+          </div>
+          <h3 className="mask-subheading"><Image size={15}/>图像信息</h3>
+          <label className="field"><span>工况</span><select aria-label="ROI 工况" value={name ?? ''} disabled={!cases.length || Boolean(busy)} onChange={event => selectCase(event.target.value)}>
+            {!name && <option value="">未选择工况</option>}
+            {cases.map(item => <option key={item.name} value={item.name}>{item.name} | {item.frames.toLocaleString()} 张</option>)}
+          </select></label>
+          <div className="mask-frame-pager">
+            <button type="button" className="button" aria-label="上一张 ROI 原图" disabled={frame === 0} onClick={() => setFrame(frame-1)}><ChevronLeft size={16}/></button>
+            <span>{frames.length ? frame+1 : '—'} / {frames.length}</span>
+            <button type="button" className="button" aria-label="下一张 ROI 原图" disabled={frame+1 >= frames.length} onClick={() => setFrame(frame+1)}><ChevronRight size={16}/></button>
+          </div>
+          {!!frames.length && <label className="field"><span>图像文件</span><select aria-label="ROI 图像文件" value={frame} onChange={event => setFrame(+event.target.value)}>
+            {frames.map((file,i) => <option key={file} value={i}>{file.split(/[\\/]/).at(-1)}</option>)}
+          </select></label>}
+          <h3 className="mask-subheading">视图控制</h3>
+          <Toggle checked={display.fit} onChange={value => toggleDisplay('fit',value)}>自动适应窗口</Toggle>
+          <Field label={`预览提亮 ${(2 ** (display.brightness / 25)).toFixed(1)}×`} type="range" min={0} max={100} value={display.brightness} onChange={e => toggleDisplay('brightness',+e.target.value)} />
+        </Panel>
+      </div>
+      <PivMaskCanvas image={image} filename={file} geometry={geometry} tool={tool} selectTool={selectTool} selected={selected}
+        select={setSelected} hidden={hidden} display={display} vertices={vertices} edges={edges}
+        selectVertices={setVertices} selectEdges={setEdges} draft={draft} setDraft={setDraft} finish={closePolygon}
+        remove={remove} undo={() => history(-1)} redo={() => history(1)} canUndo={session.cursor > 0}
+        canRedo={session.cursor + 1 < session.timeline.length} change={change}
+        offset={(edge,delta) => void perform('offset',geometry,{ selection: [edge], delta })}
+        shortcut={shortcut} expanded={expanded} setExpanded={setExpanded} fitWindow={() => toggleDisplay('fit',true)} save={save} busy={!loaded || Boolean(busy || unavailable || mismatch)} review={review} error={error} />
+      <div className="mask-sidebar">
+        <Panel title="ROI 设置" icon={Scan} className="mask-side-panel">
+          <div className="mask-roi-fields">
+            {['X','Y','W','H'].map((label,index) => <RoiField key={label} label={label} value={rows[index]} disabled={!ready} onCommit={value => editRoi(index,value)} />)}
+          </div>
+          <button type="button" className="button mask-clear" disabled={!ready || !geometry.roi} onClick={() => commit({ ...geometry, roi: null })}><Trash2 size={15}/>清除 ROI</button>
+          <h3 className="mask-subheading">Mask 管理</h3>
+          <div className="mask-layer-actions">
+            <button type="button" className="button primary" disabled={!canEdit} onClick={() => selectTool('mask')}><Plus size={15}/>添加 Mask</button>
+            <button type="button" className="button" disabled={!canEdit || !selectedPolygon} onClick={() => selectTool('edit')} title="编辑选中 Mask" aria-label="编辑选中 Mask"><SquarePen size={15}/></button>
+            <button type="button" className="button" disabled={!ready || !selectedPolygon} onClick={() => removePolygon(selected)} title="删除选中 Mask" aria-label="删除选中 Mask"><Trash2 size={15}/></button>
+          </div>
+          {draft.length > 0 && <button type="button" className="button" disabled={!canEdit || draft.length < 3} onClick={() => closePolygon()}>闭合轮廓</button>}
+          <ul className="mask-layer-list" aria-label="Mask 列表">
+            {!geometry.polygons.length && <li className="mask-list-empty">暂无 Mask</li>}
+            {geometry.polygons.map((polygon,index) => <li key={index} data-selected={selected === index}>
+              <button type="button" className="mask-layer-label" aria-pressed={selected === index} onClick={() => {
+                setSelected(index); setVertices([]); setEdges([])
+              }} title={`${polygon.points.length} 个顶点`}><i className="mask-exclude-swatch"/>Mask_{index+1}</button>
+              <button type="button" className="mask-layer-eye" aria-label={`${hidden.includes(index) ? '显示' : '隐藏'} Mask_${index+1}`}
+                onClick={() => setHidden(previous => previous.includes(index) ? previous.filter(i => i !== index) : [...previous,index])}>
+                {hidden.includes(index) ? <EyeOff size={16}/> : <Eye size={16}/>}
+              </button>
+            </li>)}
+          </ul>
+          {tool === 'edit' && <small className="mask-shortcuts">Ctrl 多选点或边。H/V 对齐，P 平行，C 共线，L 固定。</small>}
+        </Panel>
+      </div>
+    </div>
+    {(error || unavailable || mismatch) && <p className="piv-error" role="alert">{error || unavailable || '此帧尺寸与工况参考图不同，请切回同尺寸原图再编辑。'}</p>}
+    <div className="actions mask-footer">
+      <div className="row">
+        <button type="button" className="button" disabled={!ready} onClick={() => save('save')}><Save size={16}/>保存参数</button>
+        <button type="button" className="button primary" disabled={!ready || batchBusy} onClick={() => save('apply')}><Play size={15}/>应用配置</button>
+      </div>
+      <small role="status">{busy ? '正在处理 ROI / Mask…' : notice || (draft.length ? '继续描点，右键或 Enter 闭合轮廓。'
+        : session.orphanMat ? '当前工况只有 MAT，应用前会确认是否替换。'
+        : geometry === session.applied ? '已应用到当前工况' : geometry === session.saved ? '工程已保存，等待应用' : name ? `应用到当前工况（${name}）` : '')}</small>
+    </div>
+  </>
+}
+
+function RoiField({ label, value, disabled, onCommit }: { label: string; value: number; disabled: boolean; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState<string>()
+  return <Field label={label} type="number" min={1} step={1} disabled={disabled} value={draft ?? value}
+    onChange={event => setDraft(event.target.value)} onBlur={() => { if (draft !== undefined) onCommit(Number(draft)); setDraft(undefined) }}
+    onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
+}

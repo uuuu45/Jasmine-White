@@ -39,7 +39,7 @@ pub struct ConditionsSnapshot {
     cases: Vec<Condition>,
 }
 
-fn experiment_root(value: &str) -> Result<PathBuf, String> {
+pub(crate) fn experiment_root(value: &str) -> Result<PathBuf, String> {
     let path = Path::new(value.trim().trim_matches('"').trim());
     if !path.is_absolute() {
         return Err("请填写实验目录的绝对路径。".into());
@@ -303,7 +303,7 @@ pub struct CaseImage {
     height: u32,
 }
 
-fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
     let root = experiment_root(root)?;
     let case = child(&root, name)?;
     if !directory_exists(&case)? {
@@ -312,7 +312,7 @@ fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
     Ok(case.join(RAW))
 }
 
-fn image_names(root: &str, name: &str) -> Result<Vec<String>, String> {
+pub(crate) fn image_names(root: &str, name: &str) -> Result<Vec<String>, String> {
     let raw = raw_directory(root, name)?;
     let mut names = Vec::new();
     scan_files(
@@ -329,9 +329,9 @@ fn image_names(root: &str, name: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, String> {
-    let mut path = raw_directory(&root, &name)?;
-    let relative = Path::new(&sample);
+pub(crate) fn condition_image_path(root: &str, name: &str, sample: &str) -> Result<PathBuf, String> {
+    let mut path = raw_directory(root, name)?;
+    let relative = Path::new(sample);
     for component in relative.components() {
         if !directory_exists(&path)? {
             return Err("原始图像目录已变化，请刷新。".into());
@@ -345,6 +345,11 @@ fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, S
     if !metadata.is_file() || is_link(&metadata) || metadata.len() > 128 * 1024 * 1024 {
         return Err("图像不可预览或超过 128 MB。".into());
     }
+    Ok(path)
+}
+
+fn read_image(root: String, name: String, sample: String, detailed: bool) -> Result<CaseImage, String> {
+    let path = condition_image_path(&root, &name, &sample)?;
     let mut reader = ImageReader::open(&path)
         .and_then(ImageReader::with_guessed_format)
         .map_err(|error| format!("无法读取图像：{error}"))?;
@@ -357,8 +362,9 @@ fn read_image(root: String, name: String, sample: String) -> Result<CaseImage, S
         .decode()
         .map_err(|error| format!("无法解码图像：{error}"))?;
     let (width, height) = (image.width(), image.height());
-    let preview = if width > 1440 || height > 1080 {
-        image.thumbnail(1440, 1080)
+    let (max_width, max_height) = if detailed { (4096, 4096) } else { (1440, 1080) };
+    let preview = if width > max_width || height > max_height {
+        image.thumbnail(max_width, max_height)
     } else {
         image
     };
@@ -485,7 +491,7 @@ fn execute_cleanup(plan: CleanupPlan) -> Result<CleanupResult, String> {
     Ok(result)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)
@@ -494,8 +500,17 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn scan_conditions(root: String) -> Result<ConditionsSnapshot, String> {
-    blocking(move || scan(root)).await
+pub async fn scan_conditions(root: String, restoring: Option<bool>) -> Result<Option<ConditionsSnapshot>, String> {
+    blocking(move || {
+        if restoring == Some(true) {
+            match fs::metadata(&root) {
+                Ok(metadata) if !metadata.is_dir() => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                _ => (),
+            }
+        }
+        scan(root).map(Some)
+    }).await
 }
 
 #[tauri::command]
@@ -508,8 +523,9 @@ pub async fn preview_condition_image(
     root: String,
     name: String,
     sample: String,
+    detailed: Option<bool>,
 ) -> Result<CaseImage, String> {
-    blocking(move || read_image(root, name, sample)).await
+    blocking(move || read_image(root, name, sample, detailed.unwrap_or(false))).await
 }
 
 #[tauri::command]
