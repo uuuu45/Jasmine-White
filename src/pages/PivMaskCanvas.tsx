@@ -47,6 +47,8 @@ const toolbar = [
   ['roi', Scan], ['mask', Pentagon], ['edit', SquarePen], ['pan', MousePointer2],
 ] as const
 const points = (positions: Point[]) => positions.map(p => p.join(',')).join(' ')
+const handleDirections: Point[] = [[-1,-1],[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0]]
+const handleCursors = ['nwse-resize','ns-resize','nesw-resize','ew-resize','nwse-resize','ns-resize','nesw-resize','ew-resize']
 const handles = (r: Rectangle): Point[] => {
   const [x, y, right, bottom] = r
   const midX = (x + right) / 2
@@ -121,11 +123,15 @@ export function PivMaskCanvas(props: CanvasProps) {
 
   function handleDrag(drag: Drag, p: Point, shift: boolean): Geometry | undefined {
     if (drag.mode === 'roi') {
-      if (!drag.handle || !geometry.roi) return { ...geometry, roi: rectangle(drag.start, p) }
+      if (!drag.handle || !geometry.roi) return { ...geometry, roi: rectangle(clamp(drag.start), clamp(p)) }
       const [a,b,c,d] = geometry.roi
       const [hx,hy] = drag.handle
-      const next: Rectangle = [hx < 0 ? Math.min(c - 1, Math.round(p[0])) : a, hy < 0 ? Math.min(d - 1, Math.round(p[1])) : b,
-        hx > 0 ? Math.max(a + 1, Math.round(p[0])) : c, hy > 0 ? Math.max(b + 1, Math.round(p[1])) : d]
+      const [x,y] = clamp([
+        Math.round((hx < 0 ? a : c) + p[0] - drag.start[0]),
+        Math.round((hy < 0 ? b : d) + p[1] - drag.start[1]),
+      ])
+      const next: Rectangle = [hx < 0 ? Math.min(c - 1, x) : a, hy < 0 ? Math.min(d - 1, y) : b,
+        hx > 0 ? Math.max(a + 1, x) : c, hy > 0 ? Math.max(b + 1, y) : d]
       return { ...geometry, roi: next }
     }
     if (drag.mode === 'vertex') {
@@ -148,14 +154,28 @@ export function PivMaskCanvas(props: CanvasProps) {
       capture({ mode: 'pan', start: [event.clientX,event.clientY], origin: pan, selectOnClick: tool === 'pan' && event.button === 0 && !space.current && !review && !busy })
       return
     }
-    if (event.button !== 0 || busy || review || !inside(point)) return
-    const p = clamp(point)
-    if (tool === 'roi') {
+    if (event.button !== 0 || busy || review || !image) return
+    if (tool === 'roi' || tool === 'edit') {
       const roi = geometry.roi
-      const hit = roi && display.roi && display.points ? handles(roi).findIndex(([hx,hy]) => Math.hypot(hx-p[0],hy-p[1])*scale <= 8) : -1
-      const sides: Point[] = [[-1,-1],[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0]]
-      capture({ mode: 'roi', start: p, handle: sides[hit] })
-    } else if (tool === 'mask') {
+      let handle: Point | undefined
+      if (roi && display.roi && display.points) {
+        let closest = 9 / scale
+        handles(roi).forEach(([hx, hy], index) => {
+          const distance = Math.hypot(hx - point[0], hy - point[1])
+          if (distance < closest) {
+            closest = distance
+            handle = handleDirections[index]
+          }
+        })
+      }
+      if (handle || tool === 'roi') {
+        capture({ mode: 'roi', start: point, handle })
+        return
+      }
+    }
+    if (!inside(point)) return
+    const p = clamp(point)
+    if (tool === 'mask') {
       const first = props.draft.at(-1)
       if (props.draft.length < 5000) props.setDraft([...props.draft, event.shiftKey && first ? constrain(first,p) : p])
     } else if (tool === 'edit' && display.mask) {
@@ -181,7 +201,7 @@ export function PivMaskCanvas(props: CanvasProps) {
     const drag = gesture.current
     if (drag?.mode === 'pan') {
       setPan([drag.origin[0] + event.clientX - drag.start[0], drag.origin[1] + event.clientY - drag.start[1]])
-    } else if (drag) { setTemporary(handleDrag(drag, clamp(p), event.shiftKey)) }
+    } else if (drag) { setTemporary(handleDrag(drag, drag.mode === 'roi' ? p : clamp(p), event.shiftKey)) }
   }
 
   function pointerUp(event: PointerEvent<SVGSVGElement>) {
@@ -202,7 +222,8 @@ export function PivMaskCanvas(props: CanvasProps) {
       }
       return
     }
-    const p = clamp(origin(event))
+    const point = origin(event)
+    const p = drag.mode === 'roi' ? point : clamp(point)
     if (!dragHasMoved(drag, p)) return
     if (drag.mode === 'edge') props.offset(drag.pick, [p[0] - drag.start[0], p[1] - drag.start[1]])
     else {
@@ -307,7 +328,8 @@ export function PivMaskCanvas(props: CanvasProps) {
             </svg>
             {roi && display.roi && <g className="mask-roi">
               <rect x={roi[0]} y={roi[1]} width={roi[2]-roi[0]+1} height={roi[3]-roi[1]+1} />
-              {display.points && handles(roi).map(([px,py],i) => <rect key={i} className="mask-roi-handle" x={px-radius} y={py-radius} width={radius*2} height={radius*2} />)}
+              {display.points && handles(roi).map(([px,py],i) => <rect key={i} className="mask-roi-handle"
+                style={tool === 'roi' || tool === 'edit' ? { cursor: handleCursors[i] } : undefined} x={px-radius} y={py-radius} width={radius*2} height={radius*2} />)}
             </g>}
           </>}
         </g>

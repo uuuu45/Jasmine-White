@@ -1,6 +1,8 @@
 """Headless preview of the PIVlab preprocessing pipeline (full frame, before ROI)."""
 import json
+from runpy import run_path
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 from PIL import Image
@@ -163,17 +165,15 @@ def preprocess(frame, settings, bg=None):
     return frame
 
 
-def background(files, settings):
-    mode = settings['background']
-    if mode == 'off':
+def background(files, mode, groups, frame_read):
+    if not files:
         return [None, None]
-    groups = 2 if settings['pairing'] == 'pairwise' else 1
-    count = len(files) // groups * groups
     result = []
     for group in range(groups):
-        group_files = files[group:count:groups]
+        group_files = files[group::groups]
         first = luminance(read_frame(group_files[0]))
         acc = first.astype(np.float64)
+        frame_read()
         for name in group_files[1:]:
             frame = luminance(read_frame(name))
             if frame.shape != first.shape or frame.dtype != first.dtype:
@@ -182,6 +182,7 @@ def background(files, settings):
                 acc += frame
             else:
                 np.minimum(acc, frame, out=acc)
+            frame_read()
         if mode == 'mean':
             acc /= len(group_files)
         result.append(quantize(acc, first.dtype))
@@ -216,34 +217,71 @@ def load_native_roi():
     return {'rect': [int(value) for value in values], 'imageSize': size.tolist()}
 
 
+def process_frame(path, settings, bg, roi):
+    frame = read_frame(path)
+    if frame.ndim == 3 and frame.shape[2] > 3:
+        frame = frame[..., :3]
+    if roi and tuple(roi['imageSize']) != frame.shape[:2]:
+        raise ValueError(f'ROI size does not match the source image: {path}')
+    if not roi or not roi['rect']:
+        return frame, preprocess(frame, settings, bg)
+    x, y, width, height = roi['rect']
+    region = np.s_[y-1:y+height, x-1:x+width]
+    result = luminance(frame).copy()
+    if bg is not None:
+        result = quantize(np.maximum(result.astype(np.float64) - bg, 0), result.dtype)
+    # PIVlab computes contrast limits from the full frame and applies them within the ROI.
+    source = contrast(result) if settings['autoContrast'] else result
+    result[region] = preprocess(source[region], {**settings, 'autoContrast': False})
+    return frame, result
+
+
 def main():
     request = json.loads(Path('request.json').read_text(encoding='utf-8'))
     files, settings = request['files'], request['settings']
-    reference = background(files, settings)
-    if settings['background'] != 'off':
-        for index, image in enumerate(reference[:2 if settings['pairing'] == 'pairwise' else 1], 1):
+    groups = 2 if settings['pairing'] == 'pairwise' else 1
+    background_files = files[:len(files) // groups * groups] if settings['background'] != 'off' else []
+    start = request.get('firstFrame', 0)
+    calculation = request.get('calculation')
+    preview_files = files[start:start+2] if calculation else files[:10]
+    total = len(background_files) + len(preview_files)
+    completed = 0
+    last_report = monotonic()
+
+    def report(phase):
+        print(json.dumps({'phase': phase, 'completed': completed, 'total': total}), flush=True)
+
+    def frame_read():
+        nonlocal completed, last_report
+        completed += 1
+        now = monotonic()
+        if now - last_report >= 0.1:
+            report('background')
+            last_report = now
+
+    if background_files:
+        report('background')
+    reference = background(background_files, settings['background'], groups, frame_read)
+    if background_files and not calculation:
+        for index, image in enumerate(reference[:groups], 1):
             write_preview(image, index, 'background')
+
+    report('frames')
     roi = load_native_roi() if request.get('nativeGeometry') else request.get('roi')
-    for index, path in enumerate(files[:10], 1):
-        frame = read_frame(path)
-        if frame.ndim == 3 and frame.shape[2] > 3:
-            frame = frame[..., :3]
-        bg = reference[(index-1) % 2]
-        if roi and tuple(roi['imageSize']) != frame.shape[:2]:
-            raise ValueError(f'ROI size does not match the source image: {path}')
-        if roi and roi['rect']:
-            x, y, width, height = roi['rect']
-            region = np.s_[y-1:y+height, x-1:x+width]
-            result = luminance(frame).copy()
-            if bg is not None:
-                result = quantize(np.maximum(result.astype(np.float64) - bg, 0), result.dtype)
-            # PIVlab computes contrast limits from the full frame and applies them within the ROI.
-            source = contrast(result) if settings['autoContrast'] else result
-            result[region] = preprocess(source[region], {**settings, 'autoContrast': False})
-        else:
-            result = preprocess(frame, settings, bg)
+    if calculation:
+        frames = [process_frame(path, settings, reference[(start+index) % 2], roi)[1]
+                  for index, path in enumerate(preview_files)]
+        run_path('jasmine_vector_trial.py')['trial'](frames, calculation, roi, request.get('nativeGeometry'))
+        image = Image.fromarray(bins(frames[0], 256).astype(np.uint8))
+        image.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+        image.save('overlay.png', compress_level=1)
+        return
+    for index, path in enumerate(preview_files, 1):
+        frame, result = process_frame(path, settings, reference[(index-1) % 2], roi)
         write_preview(frame, index, 'raw')
         write_preview(result, index, 'processed')
+        completed += 1
+        report('frames')
 
 
 if __name__ == '__main__':

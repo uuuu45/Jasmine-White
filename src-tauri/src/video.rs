@@ -1,0 +1,330 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::Mutex,
+    time::UNIX_EPOCH,
+};
+use tauri::{ipc::Channel, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use walkdir::WalkDir;
+
+use crate::{
+    conditions::{blocking, experiment_root},
+    experiment::is_link,
+    pivlab::{job_id, JobDirectory},
+    toolchain::{hidden_command, installed_exe},
+};
+
+static EXPORT: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Raw,
+    Tecplot,
+}
+
+impl Source {
+    fn stage(self, name: &str) -> bool {
+        match self {
+            Self::Raw => matches!(name, "00_raw" | "raw"),
+            Self::Tecplot => matches!(name, "03_result" | "003_result" | "003_results" | "02_tecplot" | "002_TECPLOT"),
+        }
+    }
+
+    fn accepts(self, folder: &Path) -> bool {
+        self == Self::Raw || folder.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("png_"))
+    }
+}
+
+#[derive(Serialize)]
+pub struct Sequence {
+    folder: String,
+    label: String,
+    format: String,
+    fingerprint: String,
+    frames: usize,
+    width: u32,
+    height: u32,
+}
+
+fn format(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "tif" | "tiff" => Some("TIFF"),
+        "png" => Some("PNG"),
+        "jpg" | "jpeg" => Some("JPEG"),
+        "bmp" => Some("BMP"),
+        _ => None,
+    }
+}
+
+fn natural_key(path: &Path) -> Vec<(u8, usize, String)> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let mut start = 0;
+    let mut digits = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let mut pieces = Vec::new();
+    for (index, character) in name.char_indices().chain(std::iter::once((name.len(), '\0'))) {
+        let next = character.is_ascii_digit();
+        if index == name.len() || next != digits {
+            let value = &name[start..index];
+            if digits {
+                let without_zeros = value.trim_start_matches('0');
+                pieces.push((1, without_zeros.len(), without_zeros.to_string()));
+            } else if !value.is_empty() {
+                pieces.push((0, 0, value.to_string()));
+            }
+            start = index;
+            digits = next;
+        }
+    }
+    pieces
+}
+
+fn local_images(folder: &Path, kind: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    let entries = fs::read_dir(folder).map_err(|error| format!("无法读取 {}：{error}", folder.display()))?;
+    let mut images = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if format(&path).is_some_and(|value| kind.is_none_or(|wanted| wanted == value)) {
+            let meta = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if meta.is_file() && !is_link(&meta) {
+                images.push(path);
+            }
+        }
+    }
+    images.sort_by_cached_key(|path| (natural_key(path), path.clone()));
+    Ok(images)
+}
+
+// Use stable file identities so queued entries remain valid after an app restart.
+fn fingerprint(files: &[PathBuf]) -> Result<String, String> {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for file in files {
+        let meta = fs::symlink_metadata(file).map_err(|error| error.to_string())?;
+        let modified = meta.modified().map_err(|error| error.to_string())?;
+        let timestamp = match modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        for byte in name.bytes().chain([0]).chain(meta.len().to_le_bytes()).chain(timestamp.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+fn label(folder: &Path, source: Source) -> String {
+    folder.components().enumerate().filter(|(index, item)| {
+        !(*index == 1 && source.stage(&item.as_os_str().to_string_lossy()))
+    }).map(|(_, item)| item.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" / ")
+}
+
+#[tauri::command]
+pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Sequence>, String> {
+    blocking(move || {
+        let root = experiment_root(&root)?;
+        let mut sequences = Vec::new();
+        let walk = WalkDir::new(&root).follow_links(false).sort_by_file_name().into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 { return true; }
+                let name = entry.file_name().to_string_lossy();
+                entry.file_type().is_dir() && !name.starts_with('.') &&
+                    entry.metadata().is_ok_and(|meta| !is_link(&meta)) &&
+                    (entry.depth() != 2 || source.stage(&name))
+            });
+        for entry in walk {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry.depth() < 2 || !source.accepts(entry.path()) { continue; }
+            let relative = entry.path().strip_prefix(&root).map_err(|error| error.to_string())?;
+            let files = local_images(entry.path(), None)?;
+            let mut groups: std::collections::BTreeMap<&str, Vec<PathBuf>> = Default::default();
+            for file in files {
+                if let Some(kind) = format(&file) {
+                    groups.entry(kind).or_default().push(file);
+                }
+            }
+            let several = groups.len() > 1;
+            for (format, frames) in groups {
+                let Some((width, height)) = frames.iter().find_map(|path| image::image_dimensions(path).ok()) else { continue; };
+                let label = label(relative, source);
+                sequences.push(Sequence { folder: relative.to_string_lossy().into_owned(),
+                    label: if several { format!("{label} · {format}") } else { label },
+                    format: format.into(), fingerprint: fingerprint(&frames)?, frames: frames.len(), width, height });
+            }
+        }
+        Ok(sequences)
+    }).await
+}
+
+fn ffmpeg_path() -> Option<PathBuf> {
+    installed_exe("FFmpeg", "ffmpeg.exe", Vec::new())
+}
+
+#[tauri::command]
+pub async fn detect_video_encoder() -> Result<Option<PathBuf>, String> {
+    blocking(|| Ok(ffmpeg_path())).await
+}
+
+#[tauri::command]
+pub async fn choose_video_path(window: WebviewWindow, current: String, purpose: String) -> Result<Option<String>, String> {
+    blocking(move || {
+        let title = match purpose.as_str() {
+            "source" => "选择实验目录",
+            "output" => "选择 MP4 输出目录",
+            "encoder" => "选择 ffmpeg.exe",
+            _ => return Err("未知的路径类型。".into()),
+        };
+        let mut picker = window.dialog().file().set_parent(&window).set_title(title);
+        let path = Path::new(current.trim().trim_matches('"'));
+        if let Some(dir) = (if path.is_dir() { Some(path) } else { path.parent() }).filter(|path| path.is_absolute() && path.is_dir()) {
+            picker = picker.set_directory(dir);
+        }
+        let entry = if purpose == "encoder" { picker.add_filter("FFmpeg", &["exe"]).blocking_pick_file() } else { picker.blocking_pick_folder() };
+        entry.map(|entry| entry.into_path().map(|path| path.display().to_string()).map_err(|error| error.to_string())).transpose()
+    }).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Export {
+    root: String,
+    source: Source,
+    folder: String,
+    format: String,
+    #[serde(default)]
+    fingerprint: String,
+    frames: usize,
+    start: usize,
+    limit: usize,
+    fps: f64,
+    capture_fps: f64,
+    duration: Option<f64>,
+    output: String,
+    encoder: String,
+}
+
+fn plan(files: &[PathBuf], request: &Export) -> Result<Vec<PathBuf>, String> {
+    if !request.fps.is_finite() || request.fps <= 0.0 || !request.capture_fps.is_finite() || request.capture_fps <= 0.0 {
+        return Err("采集和播放 FPS 必须为正数。".into());
+    }
+    let start = request.start.checked_sub(1).filter(|&offset| offset < files.len()).ok_or("起始序号超出序列范围。")?;
+    let available = files.len() - start;
+    let count = if request.limit == 0 { available } else { available.min(request.limit) };
+    let selected = match request.duration {
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
+            let target = (seconds * request.fps).round();
+            if target < if count == 1 { 1.0 } else { 2.0 } || target > count as f64 {
+                return Err("目标时长需要的帧数超出可抽帧范围。".into());
+            }
+            target as usize
+        }
+        Some(_) => return Err("目标时长必须为正数。".into()),
+        None => count,
+    };
+    Ok((0..selected).map(|index| {
+        let offset = if selected == 1 { 0 } else { (index as f64 * (count - 1) as f64 / (selected - 1) as f64).round() as usize };
+        files[start + offset].clone()
+    }).collect())
+}
+
+#[derive(Serialize, Clone)]
+pub struct Progress {
+    completed: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+pub struct Output {
+    path: PathBuf,
+    frames: usize,
+    seconds: f64,
+}
+
+#[tauri::command]
+pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Result<Output, String> {
+    blocking(move || {
+        let _guard = EXPORT.try_lock().map_err(|_| "已有视频正在导出。")?;
+        let root = experiment_root(&request.root)?;
+        let relative = Path::new(&request.folder);
+        if relative.components().any(|part| !matches!(part, Component::Normal(_))) ||
+            !relative.components().nth(1).is_some_and(|part| request.source.stage(&part.as_os_str().to_string_lossy())) {
+            return Err("图片序列路径无效。".into());
+        }
+        let folder = root.join(relative);
+        let resolved = dunce::canonicalize(&folder).map_err(|error| error.to_string())?;
+        if resolved != folder || !request.source.accepts(&folder) {
+            return Err("图片序列路径发生变化，请重新扫描。".into());
+        }
+        let files = local_images(&folder, Some(&request.format))?;
+        if files.len() != request.frames || fingerprint(&files)? != request.fingerprint {
+            return Err("图片序列已变化，请重新扫描后加入队列。".into());
+        }
+        let frames = plan(&files, &request)?;
+        let dimensions = image::image_dimensions(&frames[0]).map_err(|error| error.to_string())?;
+        for frame in &frames[1..] {
+            let size = image::image_dimensions(frame)
+                .map_err(|error| format!("无法读取 {}：{error}", frame.display()))?;
+            if size != dimensions {
+                return Err(format!("{} 的尺寸为 {} × {}，首帧为 {} × {}。",
+                    frame.file_name().unwrap_or_default().to_string_lossy(), size.0, size.1, dimensions.0, dimensions.1));
+            }
+        }
+        let encoder = if request.encoder.trim().is_empty() { ffmpeg_path() } else { Some(PathBuf::from(request.encoder.trim().trim_matches('"'))) }
+            .filter(|path| path.is_absolute() && path.is_file() && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("ffmpeg.exe")))
+            .ok_or("未找到 ffmpeg.exe。")?;
+        let output = Path::new(request.output.trim().trim_matches('"'));
+        if !output.is_absolute() { return Err("请选择输出目录的绝对路径。".into()); }
+        fs::create_dir_all(output).map_err(|error| format!("无法创建输出目录：{error}"))?;
+        let output = dunce::canonicalize(output).map_err(|error| error.to_string())?;
+        let id = job_id()?;
+        let stage = JobDirectory::create(&output,&format!(".video-{id}"))?;
+        let list = stage.0.join("frames.ffconcat");
+        let mut content = String::new();
+        for frame in &frames {
+            let path = frame.to_string_lossy().replace('\\', "/");
+            if path.contains(['\n','\r']) { return Err("图片路径包含不支持的换行符。".into()); }
+            content.push_str(&format!("file '{}'\n", path.replace('\'', "'\\''")));
+        }
+        fs::write(&list,content).map_err(|error| error.to_string())?;
+        let pending = stage.0.join("output.mp4");
+        let log = stage.0.join("ffmpeg.log");
+        let stderr = fs::File::create(&log).map_err(|error| error.to_string())?;
+        let mut child = hidden_command(&encoder).current_dir(&stage.0)
+            .args(["-hide_banner", "-nostdin", "-n", "-r", &request.fps.to_string(),
+                "-f", "concat", "-safe", "0", "-i", "frames.ffconcat",
+                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "output.mp4"])
+            .stdout(Stdio::piped()).stderr(Stdio::from(stderr)).spawn()
+            .map_err(|error| format!("无法启动 FFmpeg：{error}"))?;
+        let mut completed = 0;
+        let stream = child.stdout.take().ok_or("无法读取 FFmpeg 进度。")?;
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some(value) = line.strip_prefix("frame=").and_then(|value| value.trim().parse::<usize>().ok()) {
+                completed = value;
+                let _ = on_progress.send(Progress { completed: value.min(frames.len()), total: frames.len() });
+            }
+        }
+        let status = child.wait().map_err(|error| error.to_string())?;
+        if !status.success() || completed != frames.len() || !pending.is_file() {
+            let detail = fs::read_to_string(&log).unwrap_or_default().lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!("FFmpeg 导出未完成（{completed}/{} 帧）。\n{detail}", frames.len()));
+        }
+        let after = local_images(&folder, Some(&request.format))?;
+        if fingerprint(&after)? != request.fingerprint {
+            return Err("导出期间图片序列发生变化，请重新扫描。".into());
+        }
+        let basename: String = label(relative, request.source).chars()
+            .map(|character| if "<>:\"/\\|?*".contains(character) || character.is_control() { '_' } else { character })
+            .take(100).collect();
+        let basename = basename.trim().trim_end_matches('.');
+        let path = output.join(format!("{basename}-{id}.mp4"));
+        fs::rename(&pending,&path).map_err(|error| format!("无法保存 MP4：{error}"))?;
+        Ok(Output { path, frames: frames.len(), seconds: frames.len() as f64 / request.fps })
+    }).await
+}

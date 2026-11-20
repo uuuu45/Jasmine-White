@@ -1,13 +1,22 @@
 import { useState } from 'react'
-import { Activity, Archive, Clapperboard, Database, FolderOpen, ListOrdered, Play, Terminal } from 'lucide-react'
-import { Action, Actions, Choice, EmptyTable, Field, Info, Panel, PathField, Summary, Toggle } from '../components'
+import { Activity, Archive, Database, FolderOpen, ListOrdered, Play, Terminal } from 'lucide-react'
+import { Action, Actions, Choice, EmptyTable, Info, Panel, Summary, Toggle } from '../components'
 
 import { PivBatch } from './PivBatch'
+import { PythonPivBatch } from './PythonPivBatch'
+import type { useConditions } from './useConditions'
 import type { PreprocessingModel, PivBatchModel } from './usePivlab'
 import type { Toolchain } from './useToolchain'
 
-export function Run({ root, toolchain, configuration, savingConfiguration, batch }: { root: string; toolchain: Toolchain; configuration: PreprocessingModel['configuration']; savingConfiguration: boolean; batch: PivBatchModel }) {
-  const [tool, setTool] = useState('PIVlab')
+export function Run({ root, toolchain, preprocessing, batch, conditions, pythonEnabled }: {
+  root: string; toolchain: Toolchain; preprocessing: PreprocessingModel; batch: PivBatchModel
+  conditions: ReturnType<typeof useConditions>; pythonEnabled: boolean
+}) {
+  const [selectedTool, setTool] = useState('PIVlab')
+  const tool = selectedTool === 'python' && !pythonEnabled ? 'PIVlab' : selectedTool
+  const cases = conditions.snapshot?.root === root ? conditions.snapshot.cases : []
+  const current = cases.find(item => item.name === conditions.activeName) ?? cases.find(item => item.frames >= 2)
+  const pythonUnavailable = toolchain.paths?.maskEditor ? '' : toolchain.unavailable('python')
   const pivMissing = toolchain.unavailable('matlab', 'pivlab')
   const tecMissing = toolchain.unavailable('tecplot')
   const [mode, setMode] = useState<'case' | 'resume'>('case')
@@ -15,8 +24,9 @@ export function Run({ root, toolchain, configuration, savingConfiguration, batch
 
     <Panel title="工作流配置" icon={Activity}>
       <div className="flow-options">
-        <label className="field"><span>工作流</span><select value={tool} onChange={event => setTool(event.target.value)}>
+        <label className="field"><span>工作流</span><select aria-label="工作流" value={tool} onChange={event => setTool(event.target.value)}>
           <option value="PIVlab">PIVlab 预处理{pivMissing ? '（不可用）' : ''}</option>
+          {pythonEnabled && <option value="python">Python PIV 分析</option>}
           <option value="Tecplot" disabled={Boolean(tecMissing)}>Tecplot{tecMissing ? '（不可用）' : ''}</option>
         </select></label>
         {tool === 'Tecplot' && !tecMissing && <>
@@ -30,7 +40,11 @@ export function Run({ root, toolchain, configuration, savingConfiguration, batch
         </>}
       </div>
     </Panel>
-    <div className="tab-content" hidden={tool !== 'PIVlab'}><PivBatch key={root} root={root} configuration={configuration} blocked={pivMissing || (savingConfiguration ? '正在保存 MATLAB 参数…' : '')} model={batch} /></div>
+    <div className="tab-content" hidden={tool !== 'PIVlab'}><PivBatch key={root} root={root} configuration={preprocessing.configuration} blocked={pivMissing || (preprocessing.saving ? '正在保存 MATLAB 参数…' : '')} model={batch} /></div>
+    <div className="tab-content" hidden={tool !== 'python'}>
+      <PythonPivBatch root={root} cases={cases} current={current} selectCase={conditions.setActiveName}
+        preprocessing={preprocessing.configuration?.settings ?? preprocessing.draft} blocked={pythonUnavailable} batchBusy={batch.busy} />
+    </div>
     {tool === 'Tecplot' && (tecMissing ? <p className="notice">{tecMissing}</p> : <>
     <div className="layout queue-layout">
       <Panel title="任务队列" icon={ListOrdered}><EmptyTable icon={ListOrdered} label="暂无任务" columns={['工况', '工作流', '状态']} /></Panel>
@@ -46,25 +60,6 @@ export function Run({ root, toolchain, configuration, savingConfiguration, batch
     </div>
     <Actions><Action>运行前检查</Action><Action>停止当前工况</Action><Action primary icon={Play}>开始运行</Action></Actions>
     </>)}
-  </>
-}
-
-export function Video() {
-  return <>
-    <Summary labels={['扫描序列', '已完成', '导出中', '等待中']} />
-    <div className="layout video-layout">
-      <Panel title="图片来源" icon={FolderOpen}>
-        <div className="stack tight"><PathField label="实验目录" /><Choice label="来源类型" options={['Raw 原图', 'Tecplot 瞬态结果']} /><Action>扫描图片</Action></div>
-      </Panel>
-      <Panel title="图片序列" icon={ListOrdered}>
-        <EmptyTable icon={ListOrdered} label="暂无图片序列" columns={['工况 / 序列', '帧数', '尺寸']} />
-      </Panel>
-      <Panel title="输出参数" icon={Clapperboard}>
-        <div className="stack tight"><Field label="播放帧率 (FPS)" placeholder="输入帧率" /><PathField label="输出目录" /><Info labels={['输出摘要', '预计时长']} /></div>
-      </Panel>
-    </div>
-    <Panel title="导出队列"><EmptyTable icon={Clapperboard} label="暂无导出任务" columns={['图片序列', '帧数', '进度', '输出位置', '状态']} /></Panel>
-    <Actions><Action>加入导出队列</Action><Action primary>生成视频</Action></Actions>
   </>
 }
 

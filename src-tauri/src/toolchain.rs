@@ -51,7 +51,7 @@ fn registry_paths(key: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn installed_exe(vendor: &str, exe: &str, registry: Vec<PathBuf>) -> Option<PathBuf> {
+pub(crate) fn installed_exe(vendor: &str, exe: &str, registry: Vec<PathBuf>) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
     let mut candidates: Vec<_> = env::split_paths(&path)
         .filter(|path| path.is_absolute())
@@ -148,7 +148,7 @@ pub(crate) fn detect_mask_python() -> Option<PathBuf> {
     python_with(candidates, "import numpy, h5py, hdf5storage, shapely, scipy.ndimage; from PIL import Image")
 }
 
-pub(crate) fn detect() -> Toolchain {
+pub(crate) fn detect_pivlab() -> Option<PathBuf> {
     let mut piv_roots: Vec<_> = env::var_os("PIVLAB_ROOT")
         .map(PathBuf::from)
         .into_iter()
@@ -159,7 +159,7 @@ pub(crate) fn detect() -> Toolchain {
     if let Some(profile) = env::var_os("USERPROFILE") {
         piv_roots.push(PathBuf::from(profile).join("Documents/MATLAB/PIVlab"));
     }
-    let pivlab = piv_roots.into_iter().find(|root| {
+    piv_roots.into_iter().find(|root| {
         root.is_absolute()
             && [
                 "PIVlab_GUI.m",
@@ -168,14 +168,21 @@ pub(crate) fn detect() -> Toolchain {
             ]
             .iter()
             .all(|file| root.join(file).is_file())
-    });
+    })
+}
+
+pub(crate) fn detect_matlab() -> Option<PathBuf> {
+    installed_exe(
+        "MATLAB",
+        "matlab.exe",
+        registry_paths(r"HKLM\SOFTWARE\MathWorks\MATLAB"),
+    )
+}
+
+fn detect() -> Toolchain {
     Toolchain {
-        matlab: installed_exe(
-            "MATLAB",
-            "matlab.exe",
-            registry_paths(r"HKLM\SOFTWARE\MathWorks\MATLAB"),
-        ),
-        pivlab,
+        matlab: detect_matlab(),
+        pivlab: detect_pivlab(),
         python: detect_python(),
         mask_editor: detect_mask_python(),
         tecplot: installed_exe(

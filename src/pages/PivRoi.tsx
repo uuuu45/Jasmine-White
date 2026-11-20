@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Image, Play, Plus, Save, Scan, SlidersHorizontal, SquarePen, Trash2 } from 'lucide-react'
-import { Field, Panel, Toggle } from '../components'
+import { Actions, Field, Panel, Toggle } from '../components'
 import type { CaseImage, Condition } from './useConditions'
 import { PivMaskCanvas } from './PivMaskCanvas'
 import { editPolygon, emptyGeometry, type Geometry, type Pick, type Point, type Tool } from './maskGeometry'
@@ -18,20 +18,21 @@ interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: bool
 type Operation = 'load' | 'validate' | 'offset' | 'align' | 'parallel' | 'collinear' | 'review' | 'save' | 'apply'
 const initial: Session = { timeline: [emptyGeometry], cursor: 0 }
 
-export function PivRoi({ root, current, cases, selectCase, unavailable, batchBusy }: {
+export function PivRoi({ root, current, cases, selectCase, unavailable, batchBusy, onApplied }: {
   root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
-  unavailable: string; batchBusy: boolean
+  unavailable: string; batchBusy: boolean; onApplied: (root: string, name: string) => void
 }) {
   const cache = useRef(new Map<string, Session>())
   const key = JSON.stringify([root, current?.name, current?.sample])
   return <RoiWorkspace key={key} root={root} current={current} cases={cases} selectCase={selectCase}
-    unavailable={unavailable} batchBusy={batchBusy} remembered={cache.current.get(key)}
+    unavailable={unavailable} batchBusy={batchBusy} onApplied={onApplied} remembered={cache.current.get(key)}
     remember={session => cache.current.set(key, session)} />
 }
 
-function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy, remembered, remember }: {
+function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy, onApplied, remembered, remember }: {
   root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
-  unavailable: string; batchBusy: boolean; remembered?: Session; remember: (session: Session) => void
+  unavailable: string; batchBusy: boolean; onApplied: (root: string, name: string) => void
+  remembered?: Session; remember: (session: Session) => void
 }) {
   const name = current?.name
   const sample = current?.sample
@@ -126,7 +127,8 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
       })
       if (action === 'save' || action === 'apply') {
         updateSession({ ...session, saved: geometry, applied: action === 'apply' ? geometry : session.applied, orphanMat: false })
-        setNotice(action === 'apply' ? '已应用到当前工况，已生成 roi_mask.mat。' : '已保存可编辑工程。应用配置后更新批处理使用的 MAT。')
+        if (action === 'apply') onApplied(root, name)
+        setNotice(action === 'apply' ? '已应用' : '已保存编辑稿')
       } else if (action === 'review') setReview(result.url ?? '')
       else commit(result.geometry)
       success?.()
@@ -293,15 +295,17 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
       </div>
     </div>
     {(error || unavailable || mismatch) && <p className="piv-error" role="alert">{error || unavailable || '此帧尺寸与工况参考图不同，请切回同尺寸原图再编辑。'}</p>}
-    <div className="actions mask-footer">
-      <div className="row">
-        <button type="button" className="button" disabled={!ready} onClick={() => save('save')}><Save size={16}/>保存参数</button>
-        <button type="button" className="button primary" disabled={!ready || batchBusy} onClick={() => save('apply')}><Play size={15}/>应用配置</button>
-      </div>
-      <small role="status">{busy ? '正在处理 ROI / Mask…' : notice || (draft.length ? '继续描点，右键或 Enter 闭合轮廓。'
-        : session.orphanMat ? '当前工况只有 MAT，应用前会确认是否替换。'
-        : geometry === session.applied ? '已应用到当前工况' : geometry === session.saved ? '工程已保存，等待应用' : name ? `应用到当前工况（${name}）` : '')}</small>
-    </div>
+    <Actions className="mask-footer" hint={<span role="status">{busy ? '正在处理…' : notice ||
+      (geometry === session.applied ? '已应用' : geometry === session.saved ? '已保存编辑稿' : '')}</span>}>
+      <button type="button" className="button" disabled={!ready} onClick={() => {
+        commit(session.saved ?? emptyGeometry)
+        resetSelection()
+      }}>还原参数</button>
+      <button type="button" className="button" disabled={!ready} onClick={() => save('save')}
+        title="保存 piv_mask_project.json"><Save size={16} />保存编辑稿</button>
+      <button type="button" className="button primary" disabled={!ready || batchBusy} onClick={() => save('apply')}
+        title="写入当前工况的 roi_mask.mat"><Play size={15} />应用配置</button>
+    </Actions>
   </>
 }
 

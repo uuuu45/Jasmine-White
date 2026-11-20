@@ -1,0 +1,12 @@
+.python-batch-layout { grid-template-columns: minmax(240px, .8fr) minmax(0, 2.4fr); align-items: stretch; }
+.python-batch-panel .panel-body { display: flex; flex-direction: column; }
+.python-batch-canvas { position: relative; min-height: clamp(305px, 48vh, 710px); flex: 1; }
+.python-batch-progress { display: grid; gap: 9px; }
+.python-batch-stage { display: flex; justify-content: space-between; gap: 12px; font-variant-numeric: tabular-nums; }
+.python-batch-progress progress { width: 100%; height: 9px; accent-color: var(--accent); }
+.python-batch-progress small { color: var(--muted); }
+.python-batch-error { margin: 12px 0 0; color: var(--danger); overflow-wrap: anywhere; }
+.python-batch-summary { margin-top: 14px; }
+.python-batch-actions > small { flex: 1; min-width: 0; }
+.python-batch-file { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 900px) { .python-batch-layout { grid-template-columns: minmax(0, 1fr); } }

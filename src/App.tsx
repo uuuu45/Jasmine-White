@@ -5,11 +5,14 @@ import { useConditions } from './pages/useConditions'
 import { Experiment } from './pages/ExperimentPreparation'
 import { useExperimentPreparation } from './pages/useExperimentPreparation'
 import { Parameters } from './pages/Parameters'
-import { Run, Video, ArchivePage } from './pages/Workflow'
+import { Run, ArchivePage } from './pages/Workflow'
+import { Video } from './pages/Video'
 import { Settings } from './pages/Settings'
 import { useToolchain } from './pages/useToolchain'
 import { usePivBatch, usePreprocessing } from './pages/usePivlab'
 import { usePlugins } from './plugins/usePlugins'
+import { pythonPivPreview } from './plugins/python-piv-preview'
+import { pythonPreprocessing } from './plugins/python-preprocessing'
 import { themes, type Theme } from './themes'
 
 const modules = [
@@ -40,7 +43,9 @@ export default function App() {
 
   const batch = usePivBatch()
   const root = experiment.activeExperiment?.root ?? ''
-  const preprocessing = usePreprocessing(root)
+  const previewEnabled = plugins.entries.some(plugin => plugin.id === pythonPreprocessing.id && plugin.enabled)
+  const trialEnabled = plugins.entries.some(plugin => plugin.id === pythonPivPreview.id && plugin.enabled)
+  const preprocessing = usePreprocessing(root, previewEnabled)
   const conditions = useConditions(root, experiment.setActiveExperiment)
 
   function applyTheme(next: Theme) {
@@ -69,7 +74,7 @@ export default function App() {
           </button>)}
         </div>)}
       </nav>
-      {plugins.entries.filter(plugin => plugin.enabled).map(({ id, sidebar: Sidebar }) =>
+      {plugins.entries.map(({ id, enabled, sidebar: Sidebar }) => enabled && Sidebar &&
         <Suspense key={id} fallback={null}><Sidebar /></Suspense>)}
       <div className="sidebar-foot"><span className="status-dot" />界面原型</div>
     </aside>
@@ -94,9 +99,9 @@ export default function App() {
       </div>
       {item.id === 'experiment' && <Experiment model={experiment} />}
       {item.id === 'conditions' && <Conditions model={conditions} />}
-      {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions} batchBusy={batch.busy} />}
-      {item.id === 'run' && <Run root={root} toolchain={toolchain} configuration={preprocessing.configuration} savingConfiguration={preprocessing.saving} batch={batch} />}
-      {item.id === 'video' && <Video />}
+      {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions} batchBusy={batch.busy} previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
+      {item.id === 'run' && <Run root={root} toolchain={toolchain} preprocessing={preprocessing} batch={batch} conditions={conditions} pythonEnabled={trialEnabled} />}
+      {item.id === 'video' && <Video root={root} />}
       {item.id === 'archive' && <ArchivePage />}
       {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} toolchain={toolchain} />}
     </main>)}

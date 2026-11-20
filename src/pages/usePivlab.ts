@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import type { CaseImage, Condition } from './useConditions'
+import type { Condition } from './useConditions'
+import { previewPreprocessing, type PreviewFrame, type PreviewImage, type PreviewProgress } from '../plugins/python-preprocessing'
 
 export interface Preprocessing {
   pairing: 'adjacent' | 'pairwise'
@@ -18,16 +19,14 @@ export const defaults: Preprocessing = {
   pairing: 'adjacent', background: 'off', autoContrast: true, clahe: true,
   claheSize: 64, highpass: false, highpassSize: 15, wiener: false, wienerSize: 3,
 }
-interface PreviewImage extends CaseImage { histogram: number[] }
-interface Frame { name: string; raw: PreviewImage; processed: PreviewImage }
 export type ImageView = 'raw' | 'processed' | 'background'
-interface PreviewResult { frames: Frame[]; backgrounds: PreviewImage[] }
 interface PreviewJob {
   root: string
   name: string
   settings: Preprocessing
-  frames: Frame[]
+  frames: PreviewFrame[]
   backgrounds: PreviewImage[]
+  progress?: PreviewProgress
   status: 'running' | 'done' | 'failed'
   error: string
   index: number
@@ -36,7 +35,7 @@ interface PreviewJob {
 
 const configurationKey = 'jasmine-white.pivlab.preprocessing.v1'
 interface Configuration { path: string; settings: Preprocessing }
-export function usePreprocessing(root: string) {
+export function usePreprocessing(root: string, previewEnabled: boolean) {
   const [initial] = useState<Preprocessing>(() => {
     try {
       const stored = JSON.parse(localStorage.getItem(configurationKey) ?? '{}')
@@ -69,11 +68,14 @@ export function usePreprocessing(root: string) {
   const running = useRef(false)
 
   async function preview(root: string, name: string) {
-    if (running.current) return
+    if (!previewEnabled || running.current) return
     running.current = true
     setJob({ root, name, settings: draft, frames: [], backgrounds: [], status: 'running', error: '', index: 0, view: 'raw' })
     try {
-      const result = await invoke<PreviewResult>('preview_pivlab', { root, case: name, settings: draft })
+      const result = await previewPreprocessing(root, name, draft, progress => {
+        setJob(current => current?.status === 'running' && current.root === root && current.name === name
+          ? { ...current, progress } : current)
+      })
       setJob(current => current && { ...current, ...result, status: 'done' })
     } catch (error) {
       setJob(current => current && { ...current, status: 'failed', error: String(error) })
