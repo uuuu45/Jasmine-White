@@ -2,9 +2,31 @@
 import json
 from collections import deque
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
+
+
+class VectorField(NamedTuple):
+    x: np.ndarray
+    y: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+    raw_u: np.ndarray
+    raw_v: np.ndarray
+    status: np.ndarray
+    auto_applied: bool
+    correlation: np.ndarray
+
+
+class CorrelationField(NamedTuple):
+    x: np.ndarray
+    y: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+    correlation: np.ndarray
+    excluded: np.ndarray
 
 
 def native_mask(shape):
@@ -328,7 +350,34 @@ def inside_bounds(u,v,bounds):
     return region[y,x] & finite & (uu >= 0) & (uu <= 1) & (vv >= 0) & (vv <= 1)
 
 
-def vector_field(frames, options, roi, mask):
+def validate_field(raw_u, raw_v, valid, excluded, bounds, options, find_alternates):
+    u, v = raw_u.copy(), raw_v.copy()
+    if bounds is not None:
+        valid &= inside_bounds(u,v,bounds)
+    if options['localMedian']:
+        valid &= local_score(u,v,valid) <= options['medianThreshold']
+    rejected = ~valid & ~excluded
+    alternate_u, alternate_v = find_alternates(rejected)
+    candidates = rejected & np.isfinite(alternate_u) & np.isfinite(alternate_v)
+    if bounds is not None:
+        candidates &= inside_bounds(alternate_u,alternate_v,bounds)
+    if options['localMedian'] and valid.any() and candidates.any():
+        base_u, base_v = inpaint(u,v,valid)
+        mid_u, mid_v = median_filter(base_u), median_filter(base_v)
+        scale_u, scale_v = median_filter(np.abs(base_u-mid_u))+.1, median_filter(np.abs(base_v-mid_v))+.1
+        candidates &= np.hypot((alternate_u-mid_u)/scale_u,(alternate_v-mid_v)/scale_v) <= options['medianThreshold']
+    u[candidates], v[candidates] = alternate_u[candidates], alternate_v[candidates]
+    valid |= candidates
+    status = np.where(excluded, 0, np.where(valid,1,2)).astype(np.uint8)
+    if options['interpolate'] and valid.any():
+        u, v = inpaint(u,v,valid)
+        status[~valid & ~excluded] = 3
+    invalid = (status == 0) | (status == 2)
+    u[invalid] = v[invalid] = np.nan
+    return u, v, status
+
+
+def correlation_field(frames, options, roi, mask):
     first, second = [frame.astype(np.float32) for frame in frames]
     if first.shape != second.shape:
         raise ValueError('A、B 两张图的尺寸不同。')
@@ -370,48 +419,66 @@ def vector_field(frames, options, roi, mask):
             smoothed = smooth(inpaint(u,v,clean), 4 if index + 2 < len(windows) else 1)
             prediction = dense_prediction(smoothed,x,y,w,h)
 
-    raw_u, raw_v = u.copy(), v.copy()
-    bounds = velocity_bounds(u,v,measured) if options['velocityAuto'] else None
-    valid = measured.copy()
-    if options['correlation']:
-        valid &= quality >= options['correlationThreshold']
-    if bounds is not None:
-        valid &= inside_bounds(u,v,bounds)
-    if options['localMedian']:
-        valid &= local_score(u,v,valid) <= options['medianThreshold']
-    if deferred_peaks is not None:
-        fill_alternates(deferred_peaks, ~valid & ~excluded, alternate_u, alternate_v)
-        if prediction is not None:
-            alternate_u += du
-            alternate_v += dv
-    candidates = np.isfinite(alternate_u) & np.isfinite(alternate_v) & ~excluded & ~valid
-    if bounds is not None:
-        candidates &= inside_bounds(alternate_u,alternate_v,bounds)
-    if options['localMedian'] and valid.any() and candidates.any():
-        base_u, base_v = inpaint(u,v,valid)
-        mid_u, mid_v = median_filter(base_u), median_filter(base_v)
-        scale_u, scale_v = median_filter(np.abs(base_u-mid_u))+.1, median_filter(np.abs(base_v-mid_v))+.1
-        candidates &= np.hypot((alternate_u-mid_u)/scale_u,(alternate_v-mid_v)/scale_v) <= options['medianThreshold']
-    replacement = candidates & ~valid
-    u[replacement], v[replacement] = alternate_u[replacement], alternate_v[replacement]
-    valid |= replacement
-    status = np.where(excluded, 0, np.where(valid,1,2))
-    if options['interpolate'] and valid.any():
-        u, v = inpaint(u,v,valid)
-        status[~valid & ~excluded] = 3
-    u[status == 0] = v[status == 0] = np.nan
-    u[status == 2] = v[status == 2] = np.nan
+    checked_peaks = np.zeros_like(excluded)
+
+    def find_alternates(rejected):
+        if deferred_peaks is not None:
+            pending = rejected & ~checked_peaks
+            fill_alternates(deferred_peaks, pending, alternate_u, alternate_v)
+            if prediction is not None:
+                alternate_u[pending] += du[pending]
+                alternate_v[pending] += dv[pending]
+            checked_peaks[pending] = True
+        return alternate_u, alternate_v
+
     xx, yy = np.meshgrid(x+left+1, y+top+1)
-    return xx, yy, u, v, raw_u, raw_v, status.astype(np.uint8), bounds is not None
+    return CorrelationField(xx, yy, u, v, quality, excluded), find_alternates
+
+
+def uses_velocity_validation(options):
+    return options['velocityAuto'] or options['localMedian'] or options['interpolate']
+
+
+def measured_vectors(raw):
+    return np.isfinite(raw.u) & np.isfinite(raw.v) & ~raw.excluded
+
+
+def correlation_velocity_bounds(raw, options):
+    return velocity_bounds(raw.u,raw.v,measured_vectors(raw)) if options['velocityAuto'] else None
+
+
+def validate_correlation(raw, options, bounds, find_alternates, *, image_validation=False):
+    valid = measured_vectors(raw)
+    if image_validation:
+        valid &= raw.correlation >= options['correlationThreshold']
+    u, v, status = validate_field(raw.u, raw.v, valid, raw.excluded, bounds, options, find_alternates)
+    return VectorField(raw.x, raw.y, u, v, raw.u, raw.v, status, bounds is not None, raw.correlation)
+
+
+def vector_field(frames, options, roi, mask, report=None):
+    raw, find_alternates = correlation_field(frames, options, roi, mask)
+    if report is not None:
+        report('analysis')
+    bounds = correlation_velocity_bounds(raw, options)
+    velocity_stage = uses_velocity_validation(options)
+    if velocity_stage or not options['correlation']:
+        field = validate_correlation(raw, options, bounds, find_alternates)
+        if velocity_stage and report is not None:
+            report('velocityValidation')
+    if options['correlation']:
+        # Rerun the combined filters from the raw vectors, as in PIVlab's image validation.
+        field = validate_correlation(raw, options, bounds, find_alternates, image_validation=True)
+        if report is not None:
+            report('imageValidation')
+    return field
 
 
 def write_trial(frame, roi, outlines, field):
     height, width = frame.shape
     rect = roi['rect'] if roi and roi.get('rect') else []
-    xx, yy, u, v, raw_u, raw_v, status, auto_applied = field
-    values = np.stack((xx,yy,u,v,raw_u,raw_v,status), axis=-1).reshape(-1,7)
+    values = np.stack((field.x,field.y,field.u,field.v,field.raw_u,field.raw_v,field.status), axis=-1).reshape(-1,7)
     rows = [[None if not np.isfinite(value) else value for value in row] for row in values.tolist()]
-    payload = dict(width=width, height=height, roi=rect, masks=outlines, autoApplied=auto_applied, vectors=rows)
+    payload = dict(width=width, height=height, roi=rect, masks=outlines, autoApplied=field.auto_applied, vectors=rows)
     Path('trial.json').write_text(json.dumps(payload, separators=(',',':'), allow_nan=False), encoding='utf-8')
 
 

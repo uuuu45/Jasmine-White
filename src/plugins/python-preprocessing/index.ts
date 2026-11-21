@@ -6,9 +6,9 @@ import type { PluginDefinition } from '../types'
 
 export const pythonPreprocessing = {
   id: 'python-preprocessing',
-  name: 'Python 预处理预览',
+  name: 'Python 图像预处理',
   version: '1.0.0',
-  description: '用本机 Python 生成预处理图、背景图和直方图。',
+  description: '图像预览、试算和批处理使用本地 Python 预处理。',
   defaultEnabled: true,
   icon: Aperture,
 } satisfies PluginDefinition
@@ -19,9 +19,10 @@ export interface PreviewProgress { phase: 'background' | 'frames'; completed: nu
 interface PreviewResult { frames: PreviewFrame[]; backgrounds: PreviewImage[] }
 
 export function previewPreprocessing(
-  root: string, name: string, settings: Preprocessing, report: (progress: PreviewProgress) => void,
+  python: boolean, root: string, name: string, settings: Preprocessing, report: (progress: PreviewProgress) => void,
 ) {
   const onProgress = new Channel<PreviewProgress>()
   onProgress.onmessage = report
-  return invoke<PreviewResult>(`plugin:${pythonPreprocessing.id}|preview`, { root, case: name, settings, onProgress })
+  const command = python ? 'plugin:' + pythonPreprocessing.id + '|preview' : 'preview_matlab_preprocessing'
+  return invoke<PreviewResult>(command, { root, case: name, settings, onProgress })
 }

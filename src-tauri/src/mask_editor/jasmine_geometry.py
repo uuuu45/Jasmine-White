@@ -45,14 +45,18 @@ def geometry(project):
 def execute(request):
     action = request['action']
     source = Path(request['image'])
-    folder = Path(request['case'])
+    shared = Path(request['shared'])
+    shared_native = shared / 'roi_mask.mat'
+    shared_editable = shared / 'piv_mask_project.json'
+    using_shared = shared_native.is_file()
+    folder = shared if using_shared else Path(request['case'])
     editable = folder / 'piv_mask_project.json'
     native = folder / 'roi_mask.mat'
     with Image.open(source) as image:
         width, height = image.size
     if editable.is_file():
         project = load_project(editable)
-        if (project.width, project.height) != (width, height):
+        if (project.width, project.height) != (width, height) and not (action == 'load' and using_shared):
             raise ValueError('工程尺寸与工况原图不同。')
         project.image_path = str(source)
     else:
@@ -64,7 +68,8 @@ def execute(request):
     if action == 'load':
         applied = native.is_file() and editable.is_file() and native.stat().st_mtime_ns >= editable.stat().st_mtime_ns
         return {'geometry': geometry(project), 'saved': editable.is_file(), 'applied': applied,
-                'orphanMat': native.is_file() and not editable.is_file(), 'size': [width, height]}
+                'orphanMat': native.is_file() and not editable.is_file(),
+                'shared': using_shared, 'size': [project.width, project.height]}
     data = request['data']
     project.roi = tuple(data['geometry']['roi']) if data['geometry']['roi'] is not None else None
     project.polygons = [Polygon(p['kind'], [tuple(point) for point in p['points']], p['fixed_vertices'])
@@ -101,14 +106,14 @@ def execute(request):
         buffer = BytesIO()
         preview.save(buffer, format='PNG')
         return {'url': 'data:image/png;base64,' + b64encode(buffer.getvalue()).decode('ascii')}
-    if action in ('save', 'apply'):
-        if native.exists() and not editable.exists() and not data.get('replaceExisting'):
-            raise ValueError('该工况已有单独的 roi_mask.mat。请确认替换后再保存。')
-        if action == 'apply':
-            apply_geometry(project, folder)
-        else:
-            save_project(project, editable)
-    return {'geometry': geometry(project)}
+    if action == 'apply':
+        if using_shared and not shared_editable.is_file() and not data.get('replaceExisting'):
+            raise ValueError('已有实验共享 ROI / Mask。请确认替换后再应用。')
+        apply_geometry(project, shared)
+        using_shared = True
+    elif action == 'save':
+        save_project(project, editable)
+    return {'geometry': geometry(project), 'shared': using_shared}
 
 
 try:

@@ -5,20 +5,9 @@ import { Actions, Empty, Panel, Toggle } from '../components'
 import type { CaseImage, Condition } from './useConditions'
 import type { Preprocessing } from './usePivlab'
 import { CalculationCanvas, type Trial } from './CalculationCanvas'
-import { trialCalculation } from '../plugins/python-piv-preview'
+import { trialCalculation, type CalculationSettings as Calculation } from '../plugins/python-piv-preview'
 import '../styles/calculation.css'
 
-type Calculation = {
-  windows: number[]
-  firstStep: number
-  firstOverlapPercent?: number
-  velocityAuto: boolean
-  interpolate: boolean
-  localMedian: boolean
-  medianThreshold: number
-  correlation: boolean
-  correlationThreshold: number
-}
 type NumericField = 'firstOverlapPercent' | 'medianThreshold' | 'correlationThreshold'
 type Draft = Omit<Calculation, 'firstStep' | NumericField> & Record<NumericField, string>
 type Configuration = { path: string; settings: Calculation }
@@ -63,9 +52,9 @@ function fromDraft(draft: Draft): Calculation | undefined {
   return { ...draft, firstStep, firstOverlapPercent, medianThreshold, correlationThreshold }
 }
 
-export function PivCalculation({ root, current, cases, selectCase, preprocessing, geometryRevision, unavailable, batchBusy, loading, pythonTrial }: {
+export function PivCalculation({ root, current, cases, selectCase, preprocessing, geometryRevision, unavailable, batchBusy, loading, pythonTrial, pythonPreprocessing }: {
   root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
-  preprocessing: Preprocessing; geometryRevision: number; unavailable: string; batchBusy: boolean; loading: boolean; pythonTrial: boolean
+  preprocessing: Preprocessing; geometryRevision: number; unavailable: string; batchBusy: boolean; loading: boolean; pythonTrial: boolean; pythonPreprocessing: boolean
 }) {
   const name = current?.name
   const caseKey = JSON.stringify([root, name])
@@ -99,8 +88,8 @@ export function PivCalculation({ root, current, cases, selectCase, preprocessing
   const pair = Math.min(pairIndexes[caseKey] ?? 0, Math.max(0, pairCount - 1))
   const firstFrame = filenames?.[pair * stride]
   const secondFrame = filenames?.[pair * stride + 1]
-  const pairKey = JSON.stringify([caseKey, stride, pair, firstFrame, secondFrame, pythonTrial])
-  const inputKey = JSON.stringify([settings, preprocessing, geometryRevision])
+  const pairKey = JSON.stringify([caseKey, stride, pair, firstFrame, secondFrame, pythonTrial, pythonPreprocessing, geometryRevision])
+  const inputKey = JSON.stringify([settings, preprocessing])
   const job = jobs[caseKey]?.pairKey === pairKey ? jobs[caseKey] : undefined
   const result = job?.result
   const stale = Boolean(result && job?.inputKey !== inputKey)
@@ -195,8 +184,7 @@ export function PivCalculation({ root, current, cases, selectCase, preprocessing
     setFeedback(undefined)
     setJobs(previous => ({ ...previous, [caseKey]: { pairKey, inputKey, running: true } }))
     try {
-      const result = pythonTrial ? await trialCalculation(root, name, pair, preprocessing, settings)
-        : await invoke<Trial>('trial_pivlab', { root, case: name, pair, preprocessing, settings })
+      const result = await trialCalculation({ python: pythonTrial, pythonPreprocessing }, root, name, pair, preprocessing, settings)
       if (result.names[0] !== firstFrame || result.names[1] !== secondFrame) {
         throw new Error('图像列表已变化，请刷新工况后重新试算。')
       }
@@ -250,17 +238,17 @@ export function PivCalculation({ root, current, cases, selectCase, preprocessing
             {overlapAdjusted && <small>按像素网格取整，实际为 {effectiveOverlap.toLocaleString('zh-CN', { maximumFractionDigits: 7 })}%</small>}
           </div>
         </Panel>
-        <Panel title="速度校验">
+        <Panel title="速度校核与插补">
           <div className="calculation-velocity">
             <Toggle checked={draft.velocityAuto} onChange={value => update('velocityAuto', value)}>速度 Auto 校验</Toggle>
-            <Toggle checked={draft.interpolate} onChange={value => update('interpolate', value)}>缺失数据插补</Toggle>
             <Toggle checked={draft.localMedian} onChange={value => update('localMedian', value)}>局部中值校验</Toggle>
             {draft.localMedian && <label className="field calculation-threshold"><span>局部中值阈值（0.5–10）</span>
               <input type="number" min={.5} max={10} step={.1} value={draft.medianThreshold}
                 onChange={event => update('medianThreshold', event.target.value)} /></label>}
+            <Toggle checked={draft.interpolate} onChange={value => update('interpolate', value)}>缺失数据插补</Toggle>
           </div>
         </Panel>
-        <Panel title="图像校验">
+        <Panel title="图像校核">
           <div className="calculation-correlation">
             <Toggle checked={draft.correlation} onChange={value => update('correlation', value)}>图像相关校验</Toggle>
             {draft.correlation && <label className="field"><span>相关阈值（0–1）</span>
@@ -345,7 +333,7 @@ export function PivCalculation({ root, current, cases, selectCase, preprocessing
           ...previous, [caseKey]: asDraft(configuration?.settings ?? defaults),
         }))}>还原参数</button>
         <button className="button" disabled={!root || !settings || saving || !isTauri()} title="写入实验的 pivlab_calculation.mat" onClick={() => void save(false)}>
-          <Save size={16} />保存 MAT
+          <Save size={16} />保存参数 MAT
         </button>
         <button className="button" disabled={!name || !settings || saving || !isTauri()} title="写入当前工况的 pivlab_calculation.mat" onClick={() => void save(true)}>
           应用配置

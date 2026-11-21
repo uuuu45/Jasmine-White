@@ -1,6 +1,7 @@
 """Headless preview of the PIVlab preprocessing pipeline (full frame, before ROI)."""
 import json
 from runpy import run_path
+import struct
 from pathlib import Path
 from time import monotonic
 
@@ -165,27 +166,36 @@ def preprocess(frame, settings, bg=None):
     return frame
 
 
-def background(files, mode, groups, frame_read):
-    if not files:
-        return [None, None]
-    result = []
-    for group in range(groups):
-        group_files = files[group::groups]
-        first = luminance(read_frame(group_files[0]))
-        acc = first.astype(np.float64)
-        frame_read()
-        for name in group_files[1:]:
-            frame = luminance(read_frame(name))
-            if frame.shape != first.shape or frame.dtype != first.dtype:
+def background_frames(files, mode, completed=0, dtype=None, acc=None):
+    for index in range(completed, len(files)):
+        name = files[index]
+        frame = luminance(read_frame(name))
+        if acc is None:
+            dtype, acc = frame.dtype, frame.astype(np.float64)
+        else:
+            if frame.shape != acc.shape or frame.dtype != dtype:
                 raise ValueError(f'Background sequence contains different image sizes or pixel types: {name}')
             if mode == 'mean':
                 acc += frame
             else:
                 np.minimum(acc, frame, out=acc)
+        yield index+1, dtype, acc
+
+
+def finish_background(acc, dtype, mode, count):
+    if mode == 'mean':
+        acc /= count
+    return quantize(acc, dtype)
+
+
+def background(files, mode, groups, frame_read):
+    if not files:
+        return [None, None]
+    result = []
+    for group in range(groups):
+        for count, dtype, acc in background_frames(files[group::groups], mode):
             frame_read()
-        if mode == 'mean':
-            acc /= len(group_files)
-        result.append(quantize(acc, first.dtype))
+        result.append(finish_background(acc, dtype, mode, count))
     return result if groups == 2 else result * 2
 
 
@@ -236,11 +246,82 @@ def process_frame(path, settings, bg, roi):
     return frame, result
 
 
-def main():
-    request = json.loads(Path('request.json').read_text(encoding='utf-8'))
+PIXEL_TYPES = (np.dtype('u1'), np.dtype('<u2'), np.dtype('<f4'), np.dtype('<f8'))
+
+
+def write_prepared(path, frame):
+    dtype = frame.dtype.newbyteorder('<')
+    if frame.ndim != 2 or dtype not in PIXEL_TYPES:
+        raise ValueError(f'Unsupported prepared pixel data: {frame.dtype}')
+    with Path(path).open('wb') as handle:
+        handle.write(struct.pack('<III', *frame.shape, PIXEL_TYPES.index(dtype) + 1))
+        handle.write(memoryview(np.ascontiguousarray(frame, dtype=dtype)).cast('B'))
+
+
+def read_prepared(directory, index):
+    path = Path(directory) / f'{index+1:08}.pixels'
+    with path.open('rb') as handle:
+        header = handle.read(12)
+        if len(header) != 12:
+            raise ValueError(f'Incomplete prepared frame: {path}')
+        rows, columns, kind = struct.unpack('<III', header)
+        if not (rows and columns and 1 <= kind <= len(PIXEL_TYPES)):
+            raise ValueError(f'Invalid prepared frame: {path}')
+        data = handle.read()
+    dtype = PIXEL_TYPES[kind - 1]
+    if len(data) != rows * columns * dtype.itemsize:
+        raise ValueError(f'Incomplete prepared frame: {path}')
+    return np.frombuffer(data, dtype=dtype).reshape(rows, columns)
+
+
+def prepare_series(request):
+    started = monotonic()
     files, settings = request['files'], request['settings']
     groups = 2 if settings['pairing'] == 'pairwise' else 1
-    background_files = files[:len(files) // groups * groups] if settings['background'] != 'off' else []
+    start, count = request['firstFrame'], request['prepareImages']
+    if start < 0 or count < 2 or start + count > len(files):
+        raise ValueError('The requested frames are outside the source sequence.')
+    sources = files[:len(files)//groups*groups]
+    last_report = -float('inf')
+    completed = 0
+
+    def report(phase, done, total):
+        print(json.dumps(dict(phase=phase, completed=done, total=total,
+                              elapsedSeconds=monotonic()-started)), flush=True)
+
+    def frame_read():
+        nonlocal completed, last_report
+        completed += 1
+        now = monotonic()
+        if now-last_report >= .3 or completed == len(sources):
+            report('background', completed, len(sources))
+            last_report = now
+
+    if settings['background'] != 'off':
+        report('background', 0, len(sources))
+    refs = background(sources if settings['background'] != 'off' else [], settings['background'], groups, frame_read)
+    if refs[0] is not None:
+        for group in range(groups):
+            write_prepared(f'background-{group}.pixels', refs[group])
+    roi = load_native_roi() if request['nativeGeometry'] else request.get('roi')
+    report('preprocess', 0, count)
+    for index in range(start, start + count):
+        processed = process_frame(files[index], settings, refs[index%2], roi)[1]
+        write_prepared(f'{index+1:08}.pixels', processed)
+        now = monotonic()
+        if now-last_report >= .3 or index + 1 == start + count:
+            report('preprocess', index+1-start, count)
+            last_report = now
+
+
+def main():
+    request = json.loads(Path('request.json').read_text(encoding='utf-8'))
+    if 'prepareImages' in request:
+        return prepare_series(request)
+    files, settings = request['files'], request['settings']
+    groups = 2 if settings['pairing'] == 'pairwise' else 1
+    prepared = request.get('prepared')
+    background_files = files[:len(files) // groups * groups] if settings['background'] != 'off' and not prepared else []
     start = request.get('firstFrame', 0)
     calculation = request.get('calculation')
     preview_files = files[start:start+2] if calculation else files[:10]
@@ -269,8 +350,11 @@ def main():
     report('frames')
     roi = load_native_roi() if request.get('nativeGeometry') else request.get('roi')
     if calculation:
-        frames = [process_frame(path, settings, reference[(start+index) % 2], roi)[1]
-                  for index, path in enumerate(preview_files)]
+        if prepared:
+            frames = [read_prepared(prepared, start+index) for index in range(2)]
+        else:
+            frames = [process_frame(path, settings, reference[(start+index) % 2], roi)[1]
+                      for index, path in enumerate(preview_files)]
         run_path('jasmine_vector_trial.py')['trial'](frames, calculation, roi, request.get('nativeGeometry'))
         image = Image.fromarray(bins(frames[0], 256).astype(np.uint8))
         image.thumbnail((4096, 4096), Image.Resampling.LANCZOS)

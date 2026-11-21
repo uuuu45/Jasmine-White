@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod conditions;
 mod experiment;
 mod mask_editor;
 mod matlab_desktop;
+mod piv_batch;
+mod piv_checkpoint;
+mod piv_dat;
 mod pivlab;
 mod pivlab_config;
 mod pivlab_calculation;
@@ -32,6 +36,12 @@ fn main() {
             pivlab_config::save_piv_configuration,
             mask_editor::edit_mask_geometry,
             pivlab::batch_pivlab,
+            piv_batch::analyze_pivlab_batch,
+            restart_workstation,
+            piv_batch::pause_piv_batch,
+            piv_batch::inspect_piv_batch,
+            activate_workstation,
+            plugins::python_preprocessing::preview_matlab_preprocessing,
             pivlab_calculation::load_piv_calculation,
             pivlab_calculation::save_piv_calculation,
             pivlab_calculation::trial_pivlab,
@@ -39,11 +49,40 @@ fn main() {
             experiment::preview_experiment,
             experiment::generate_experiment,
             conditions::scan_conditions,
+            archive::scan_archive_inventory,
             conditions::list_condition_images,
             conditions::preview_condition_image,
             conditions::plan_empty_case_cleanup,
             conditions::remove_empty_cases,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if piv_checkpoint::pause_for_close().unwrap_or(false) {
+                    api.prevent_close();
+                    let window = window.clone();
+                    std::thread::spawn(move || {
+                        piv_checkpoint::wait_for_pause();
+                        let _ = window.destroy();
+                    });
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("failed to launch Jasmine White");
+}
+
+#[tauri::command]
+fn restart_workstation(app: tauri::AppHandle) -> Result<(), String> {
+    let busy = "有任务正在运行，请等待完成后重启。";
+    let _piv = pivlab::PIV_JOB.try_lock().map_err(|_| busy)?;
+    let _video = video::EXPORT.try_lock().map_err(|_| busy)?;
+    app.request_restart();
+    Ok(())
+}
+
+#[tauri::command]
+fn activate_workstation(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|error| error.to_string())?;
+    window.unminimize().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())
 }

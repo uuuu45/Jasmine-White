@@ -34,6 +34,7 @@ interface CanvasProps {
   setExpanded: (value: boolean) => void
   fitWindow: () => void
   save: (action: 'save' | 'apply') => void
+  showOverlay: boolean
   busy: boolean
   error: string
 }
@@ -312,7 +313,7 @@ export function PivMaskCanvas(props: CanvasProps) {
         <g transform={`translate(${x} ${y}) scale(${scale})`} data-image-transform="true">
           <image href={review || image.url} data-editor-image="true" width={image.width} height={image.height} preserveAspectRatio="none"
             style={review ? { imageRendering: 'pixelated' } : { filter: `brightness(${2 ** (display.brightness / 25)})` }} />
-          {!review && <>
+          {!review && props.showOverlay && <>
             <svg width={image.width} height={image.height} overflow="hidden">
               {display.mask && rendered.polygons.map((polygon, i) => !props.hidden.includes(i) && <g key={i} className="mask-shape" data-selected={i === props.selected}>
                 <polygon points={points(polygon.points)} style={polygonStyle} />

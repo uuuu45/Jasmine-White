@@ -1,15 +1,18 @@
-import { Suspense, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { Suspense, useEffect, useState } from 'react'
 import { Aperture, Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
 import { Conditions } from './pages/Conditions'
 import { useConditions } from './pages/useConditions'
 import { Experiment } from './pages/ExperimentPreparation'
 import { useExperimentPreparation } from './pages/useExperimentPreparation'
 import { Parameters } from './pages/Parameters'
-import { Run, ArchivePage } from './pages/Workflow'
+import { ArchivePage } from './pages/ArchiveCleanup'
+import { PivBatch } from './pages/PivBatch'
+import { usePivBatch } from './pages/usePivBatch'
 import { Video } from './pages/Video'
 import { Settings } from './pages/Settings'
 import { useToolchain } from './pages/useToolchain'
-import { usePivBatch, usePreprocessing } from './pages/usePivlab'
+import { usePreprocessing } from './pages/usePivlab'
 import { usePlugins } from './plugins/usePlugins'
 import { pythonPivPreview } from './plugins/python-piv-preview'
 import { pythonPreprocessing } from './plugins/python-preprocessing'
@@ -19,9 +22,9 @@ const modules = [
   { id: 'experiment', label: '实验准备', description: '配置实验目录与工况生成参数', icon: FlaskConical },
   { id: 'conditions', label: '工况管理', description: '查看实验工况、采集信息与处理状态', icon: Layers3 },
   { id: 'parameters', label: '参数配置', description: '配置 PIVlab 分析与 Tecplot 出图', icon: SlidersHorizontal },
-  { id: 'run', label: '运行工作站', description: '选择工作流并查看队列、阶段与日志', icon: Gauge },
+  { id: 'run', label: '运行工作站', description: '按工况串行处理', icon: Gauge },
   { id: 'video', label: '图像转视频', description: '选择图片序列并配置视频导出', icon: Clapperboard },
-  { id: 'archive', label: '归档清理', description: '查看实验产物的归档与清理范围', icon: Archive },
+  { id: 'archive', label: '归档清理', description: '核对 DAT 文件、结果图与可释放空间', icon: Archive },
   { id: 'settings', label: '设置', description: '管理工作站外观、插件与工具链', icon: Settings2 },
 ] as const
 
@@ -33,20 +36,25 @@ const groups = [
   { title: '系统', items: modules.slice(6) },
 ]
 
-export default function App() {
-  const [current, setCurrent] = useState<Module>(modules[0])
-  const [visited, setVisited] = useState(() => new Set<Module['id']>([modules[0].id]))
+export default function App({ restorePlugins }: { restorePlugins: boolean }) {
+  const initial = (restorePlugins && modules.find(item => item.id === 'settings')) || modules[0]
+  const [current, setCurrent] = useState<Module>(initial)
+  const [visited, setVisited] = useState(() => new Set<Module['id']>([initial.id]))
+  useEffect(() => {
+    if (restorePlugins) void invoke('activate_workstation').catch(() => {})
+  }, [restorePlugins])
   const [theme, setTheme] = useState<Theme>('E')
   const experiment = useExperimentPreparation()
   const plugins = usePlugins()
   const toolchain = useToolchain()
 
-  const batch = usePivBatch()
   const root = experiment.activeExperiment?.root ?? ''
+  const conditions = useConditions(root, experiment.setActiveExperiment)
+  const batch = usePivBatch(root, conditions.refreshPublished)
+  const [videoBusy, setVideoBusy] = useState(false)
   const previewEnabled = plugins.entries.some(plugin => plugin.id === pythonPreprocessing.id && plugin.enabled)
   const trialEnabled = plugins.entries.some(plugin => plugin.id === pythonPivPreview.id && plugin.enabled)
   const preprocessing = usePreprocessing(root, previewEnabled)
-  const conditions = useConditions(root, experiment.setActiveExperiment)
 
   function applyTheme(next: Theme) {
     document.documentElement.dataset.theme = next
@@ -100,10 +108,10 @@ export default function App() {
       {item.id === 'experiment' && <Experiment model={experiment} />}
       {item.id === 'conditions' && <Conditions model={conditions} />}
       {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions} batchBusy={batch.busy} previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
-      {item.id === 'run' && <Run root={root} toolchain={toolchain} preprocessing={preprocessing} batch={batch} conditions={conditions} pythonEnabled={trialEnabled} />}
-      {item.id === 'video' && <Video root={root} />}
-      {item.id === 'archive' && <ArchivePage />}
-      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} toolchain={toolchain} />}
+      {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
+      {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
+      {item.id === 'archive' && <ArchivePage root={root} />}
+      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
     </main>)}
 
     <footer className="statusbar">

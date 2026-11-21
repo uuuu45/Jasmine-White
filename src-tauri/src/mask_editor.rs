@@ -1,18 +1,19 @@
 use serde_json::{json, Value};
-use std::{fs, path::{Path, PathBuf}, sync::Mutex};
+use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, sync::Mutex};
 use tauri::Manager;
 
 use crate::{
     conditions::{blocking, condition_image_path, raw_directory},
-    experiment::is_link,
+    experiment::{directory_exists, is_link},
     pivlab::{job_id, JobDirectory},
-    pivlab_config::load_roi,
+    pivlab_config::{config_dir, load_roi},
     toolchain::{detect_mask_python, hidden_command},
 };
 
 static WRITE_GEOMETRY: Mutex<()> = Mutex::new(());
 const NATIVE: &str = "roi_mask.mat";
 const PROJECT: &str = "piv_mask_project.json";
+const SHARED: &str = "roi_mask_shared";
 const SOURCES: &[(&str, &[u8])] = &[
     ("jasmine_geometry.py", include_bytes!("mask_editor/jasmine_geometry.py")),
     ("piv_mask/__init__.py", include_bytes!("mask_editor/piv_mask/__init__.py")),
@@ -34,8 +35,38 @@ fn regular_file(path: PathBuf) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn shared_directory(root: &str, create: bool) -> Result<PathBuf, String> {
+    let config = config_dir(root)?;
+    let shared = config.join(SHARED);
+    for directory in [&config, &shared] {
+        if !directory_exists(directory)? && create {
+            match fs::create_dir(directory) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(format!("无法创建 {}：{error}", directory.display())),
+            }
+            if !directory_exists(directory)? {
+                return Err(format!("共享参数目录已不存在：{}", directory.display()));
+            }
+        }
+    }
+    Ok(shared)
+}
+
+fn lock_shared_write(directory: &Path) -> Result<File, String> {
+    let path = directory.join(".write.lock");
+    regular_file(path.clone())?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path).map_err(|error| format!("无法锁定实验 ROI / Mask：{error}"))?;
+    lock.lock().map_err(|error| format!("无法锁定实验 ROI / Mask：{error}"))?;
+    Ok(lock)
+}
+
 pub(crate) fn native_geometry(root: &str, case: &str) -> Result<Option<PathBuf>, String> {
     let raw = raw_directory(root, case)?;
+    if let Some(shared) = regular_file(shared_directory(root, false)?.join(NATIVE))? {
+        return Ok(Some(shared));
+    }
     regular_file(case_directory(&raw)?.join(NATIVE))
 }
 
@@ -61,17 +92,35 @@ pub async fn edit_mask_geometry(
         let image = condition_image_path(&root, &case, &sample)?;
         let raw = raw_directory(&root, &case)?;
         let folder = case_directory(&raw)?;
-        let native = regular_file(folder.join(NATIVE))?;
-        let project = regular_file(folder.join(PROJECT))?;
-        let legacy = if action == "load" && native.is_none() && project.is_none() { load_roi(&root, &case)? } else { None };
         let python = detect_mask_python().ok_or("请在设置 → 工具链检测 ROI / Mask 编辑环境。")?;
+        let shared = shared_directory(&root, action == "apply")?;
+        let shared_applied = regular_file(shared.join(NATIVE))?.is_some();
+        let _shared_write = if action == "apply" || (action == "save" && shared_applied) {
+            Some(lock_shared_write(&shared)?)
+        } else {
+            None
+        };
+        if shared_applied || action == "apply" {
+            regular_file(shared.join(PROJECT))?;
+        }
+        let legacy = if shared_applied {
+            None
+        } else {
+            let native = regular_file(folder.join(NATIVE))?;
+            let project = regular_file(folder.join(PROJECT))?;
+            if action == "load" && native.is_none() && project.is_none() {
+                load_roi(&root, &case)?
+            } else {
+                None
+            }
+        };
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let job = JobDirectory::create(&cache, &format!("geometry-{}", job_id()?))?;
         fs::create_dir(job.0.join("piv_mask")).map_err(|error| error.to_string())?;
         for (file, bytes) in SOURCES {
             fs::write(job.0.join(file), bytes).map_err(|error| error.to_string())?;
         }
-        let request = json!({"case": folder, "image": image, "action": action, "legacy": legacy, "data": data});
+        let request = json!({"case": folder, "shared": shared, "image": image, "action": action, "legacy": legacy, "data": data});
         fs::write(job.0.join("request.json"), request.to_string()).map_err(|error| error.to_string())?;
         let output = hidden_command(&python)
             .current_dir(&job.0)
