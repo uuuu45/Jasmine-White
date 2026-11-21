@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 
-export const softwareLabels = { matlab: 'MATLAB', pivlab: 'PIVlab', tecplot: 'Tecplot 360', python: 'Python（NumPy、Pillow）', maskEditor: 'ROI / Mask 编辑环境' }
+export const softwareLabels = { matlab: 'MATLAB', pivlab: 'PIVlab', tecplot: 'Tecplot 360' }
 export type Software = keyof typeof softwareLabels
 type ToolPaths = Record<Software, string | null>
 

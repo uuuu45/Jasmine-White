@@ -357,9 +357,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const flowEngine = flowJob?.engine ?? detailEngine
   const background = (flowJob?.preprocessing ?? detailSettings).background !== 'off'
   const inspectedStatus = inspectedJob?.status ?? (inspectedCase ? queueStatus(inspectedCase) : undefined)
-  const pythonUnavailable = toolchain.paths?.maskEditor ? '' : toolchain.unavailable('python')
-  const engineIssue = (choice: PivEngine) => (choice.python || choice.pythonPreprocessing ? pythonUnavailable : '')
-    || (!choice.python || !choice.pythonPreprocessing ? toolchain.unavailable('matlab', 'pivlab') : '')
+  const engineIssue = (choice: PivEngine) => (!choice.python || !choice.pythonPreprocessing ? toolchain.unavailable('matlab', 'pivlab') : '')
   const blocked = workEngines.map(engineIssue).find(Boolean)
   const metrics = [
     { label: '总工况', count: cases.length, icon: Layers3, status: '' },

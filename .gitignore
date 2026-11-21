@@ -1,6 +1,7 @@
 # Dependencies, caches and build outputs
 node_modules/
 /dist/
+/runtime/mask-python/
 /target/
 /src-tauri/target/
 /src-tauri/gen/schemas/

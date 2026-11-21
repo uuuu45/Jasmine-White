@@ -20,10 +20,9 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
   const cases = snapshot?.cases ?? []
   const current = cases.find(item => item.name === conditions.activeName) ?? cases[0]
   const scanError = !snapshot && conditions.message?.error ? conditions.message.text : ''
-  const pythonUnavailable = toolchain.paths?.maskEditor ? '' : toolchain.unavailable('python')
   const matlabUnavailable = toolchain.unavailable('matlab', 'pivlab')
-  const previewUnavailable = previewEnabled ? pythonUnavailable : matlabUnavailable
-  const trialUnavailable = previewUnavailable || (trialEnabled ? pythonUnavailable : matlabUnavailable)
+  const previewUnavailable = previewEnabled ? '' : matlabUnavailable
+  const trialUnavailable = previewUnavailable || (trialEnabled ? '' : matlabUnavailable)
   const tecMissing = toolchain.unavailable('tecplot')
   const [tool, setTool] = useState<typeof tools[number]>('PIVlab')
   const [tecplotOpened, setTecplotOpened] = useState(false)
@@ -57,7 +56,7 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
       </div>
       {roiOpened && <div className="tab-content" hidden={view !== 'ROI 与 Mask'}>
         <PivRoi root={root} current={current} cases={cases} selectCase={conditions.setActiveName} batchBusy={batchBusy}
-          unavailable={toolchain.unavailable('maskEditor')} onApplied={geometryApplied} />
+          unavailable={scanError} onApplied={geometryApplied} />
       </div>}
       {calculationOpened && <div className="tab-content" hidden={view !== '计算与校验'}>
         <PivCalculation root={root} current={current} cases={cases} selectCase={conditions.setActiveName}

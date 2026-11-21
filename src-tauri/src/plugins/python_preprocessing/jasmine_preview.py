@@ -52,7 +52,7 @@ def contrast(frame):
     h = np.bincount(bins(frame, count).ravel(), minlength=count)
     cdf = h.cumsum() / frame.size
     lo = np.searchsorted(cdf, .01, side='right')
-    hi = np.searchsorted(cdf, .995)
+    hi = np.searchsorted(cdf, .99)
     if hi <= lo:
         return frame
     lo /= count - 1

@@ -7,7 +7,7 @@ use crate::{
     experiment::{directory_exists, is_link},
     pivlab::{job_id, JobDirectory},
     pivlab_config::{config_dir, load_roi},
-    toolchain::{detect_mask_python, hidden_command},
+    toolchain::hidden_command,
 };
 
 static WRITE_GEOMETRY: Mutex<()> = Mutex::new(());
@@ -92,7 +92,7 @@ pub async fn edit_mask_geometry(
         let image = condition_image_path(&root, &case, &sample)?;
         let raw = raw_directory(&root, &case)?;
         let folder = case_directory(&raw)?;
-        let python = detect_mask_python().ok_or("请在设置 → 工具链检测 ROI / Mask 编辑环境。")?;
+        let python = crate::builtin_python::executable()?;
         let shared = shared_directory(&root, action == "apply")?;
         let shared_applied = regular_file(shared.join(NATIVE))?.is_some();
         let _shared_write = if action == "apply" || (action == "save" && shared_applied) {

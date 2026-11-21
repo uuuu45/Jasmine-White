@@ -18,6 +18,7 @@ class VectorField(NamedTuple):
     status: np.ndarray
     auto_applied: bool
     correlation: np.ndarray
+    derivative: np.ndarray | None
 
 
 class CorrelationField(NamedTuple):
@@ -369,12 +370,14 @@ def validate_field(raw_u, raw_v, valid, excluded, bounds, options, find_alternat
     u[candidates], v[candidates] = alternate_u[candidates], alternate_v[candidates]
     valid |= candidates
     status = np.where(excluded, 0, np.where(valid,1,2)).astype(np.uint8)
+    derivative = None
     if options['interpolate'] and valid.any():
-        u, v = inpaint(u,v,valid)
+        derivative = inpaint(u,v,valid)
+        u, v = derivative.copy()
         status[~valid & ~excluded] = 3
     invalid = (status == 0) | (status == 2)
     u[invalid] = v[invalid] = np.nan
-    return u, v, status
+    return u, v, status, derivative
 
 
 def correlation_field(frames, options, roi, mask):
@@ -431,7 +434,11 @@ def correlation_field(frames, options, roi, mask):
             checked_peaks[pending] = True
         return alternate_u, alternate_v
 
-    xx, yy = np.meshgrid(x+left+1, y+top+1)
+    # PIVlab adds the one-based ROI origin to the one-based local center.
+    # Image sampling and mask lookup still use zero-based array indices.
+    origin_x = rect[0] if rect else 0
+    origin_y = rect[1] if rect else 0
+    xx, yy = np.meshgrid(x + origin_x + 1, y + origin_y + 1)
     return CorrelationField(xx, yy, u, v, quality, excluded), find_alternates
 
 
@@ -451,8 +458,8 @@ def validate_correlation(raw, options, bounds, find_alternates, *, image_validat
     valid = measured_vectors(raw)
     if image_validation:
         valid &= raw.correlation >= options['correlationThreshold']
-    u, v, status = validate_field(raw.u, raw.v, valid, raw.excluded, bounds, options, find_alternates)
-    return VectorField(raw.x, raw.y, u, v, raw.u, raw.v, status, bounds is not None, raw.correlation)
+    u, v, status, derivative = validate_field(raw.u, raw.v, valid, raw.excluded, bounds, options, find_alternates)
+    return VectorField(raw.x, raw.y, u, v, raw.u, raw.v, status, bounds is not None, raw.correlation, derivative)
 
 
 def vector_field(frames, options, roi, mask, report=None):

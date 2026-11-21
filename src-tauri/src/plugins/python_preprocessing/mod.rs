@@ -15,7 +15,7 @@ use crate::{
     piv_batch::run_matlab_reporting,
     pivlab::{copy_geometry, job_id, JobDirectory, Settings, PIV_JOB},
     pivlab_config::{batch_roi, load_roi, write_preprocessing},
-    toolchain::{detect_mask_python, detect_python, hidden_command},
+    toolchain::hidden_command,
 };
 
 pub fn init<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -37,11 +37,7 @@ pub(super) fn run_python(
 pub(crate) fn run_python_script(
     directory: &Path, mut request: Value, geometry: Option<&Path>, script: &str, mut on_message: impl FnMut(&str),
 ) -> Result<(), String> {
-    let python = if geometry.is_some() {
-        detect_mask_python().ok_or("读取已应用的 ROI / Mask 需要工具链中的编辑环境。")?
-    } else {
-        detect_python().or_else(detect_mask_python).ok_or("未检测到可使用 NumPy 和 Pillow 的 Python。")?
-    };
+    let python = crate::builtin_python::executable()?;
     if let Some(geometry) = geometry {
         fs::copy(geometry, directory.join("roi_mask.mat")).map_err(|error| error.to_string())?;
     }

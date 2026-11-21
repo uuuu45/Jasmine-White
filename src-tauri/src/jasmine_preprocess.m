@@ -271,7 +271,8 @@ function [processed,rawFrame] = prepareFrame(index)
     end
     limits = [0; 1];
     if settings.Autolimit
-        limits = stretchlim(frame, [0.01 0.995]);
+        % PIVlab Analyze All uses the default 1% / 99% stretch for each input.
+        limits = stretchlim(frame);
     end
     processed = preproc.PIVlab_preproc(in=frame, roirect=roirect, clahe=settings.clahe_enable, ...
         clahesize=settings.clahe_size, highp=settings.enable_highpass, highpsize=settings.highp_size, ...
