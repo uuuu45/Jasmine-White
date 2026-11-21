@@ -11,7 +11,7 @@ use std::{
 
 use crate::experiment::{directory_exists, is_link};
 
-pub(crate) const FORMAT: &str = "staged-dat-v2:";
+pub(crate) const FORMAT: &str = "staged-dat-v3:";
 
 pub(crate) fn lock_job(directory: &Path, create: bool) -> Result<Option<File>, String> {
     let path = directory.join("run.lock");
@@ -105,7 +105,7 @@ impl Checkpoint {
         let path = self.directory.join("inputs.signature");
         match fs::read_to_string(&path) {
             Ok(actual) if actual == expected => Ok(()),
-            Ok(actual) if !actual.starts_with(FORMAT) => Err("此断点来自旧版逐对处理流程。请取消旧队列，再按整批分阶段流程重新运行。".into()),
+            Ok(actual) if !actual.starts_with(FORMAT) => Err("此断点使用旧版计算或导出规则。请取消旧任务并重新运行。".into()),
             Ok(_) => Err("原图、ROI / Mask 或分析参数已变化，无法继续此断点。".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let temporary = self.directory.join("inputs.signature.pending");

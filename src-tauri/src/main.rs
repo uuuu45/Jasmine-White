@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod archive;
+mod builtin_python;
 mod conditions;
 mod experiment;
 mod mask_editor;

@@ -111,11 +111,12 @@ fn finite(value: f64) -> f32 {
     if single.is_finite() { single } else { 0.0 }
 }
 
-fn write_frame(mut output: impl Write, grid: &Grid, vectors: &[f32], frame: usize, names: [&str; 2]) -> io::Result<()> {
+fn write_frame(mut output: impl Write, grid: &Grid, vectors: &[f32], derivative: Option<&[f32]>, frame: usize, names: [&str; 2]) -> io::Result<()> {
     let points = grid.x.len();
     let (u, rest) = vectors.split_at(points);
     let (v, rest) = rest.split_at(points);
     let (correlation, uncertainty) = rest.split_at(points);
+    let (derivative_u, derivative_v) = derivative.map_or((u, v), |values| values.split_at(points));
     let [a, b] = names.map(|name| name.replace(['\r', '\n'], " "));
     writeln!(output, "# Jasmine White, PIVlab-compatible Tecplot output")?;
     writeln!(output, "# FRAME: {frame}, filenames: A: {a} & B: {b}, conversion factor xy (px -> m): 1, conversion factor uv (px/frame -> m/s): 1")?;
@@ -127,8 +128,8 @@ fn write_frame(mut output: impl Write, grid: &Grid, vectors: &[f32], frame: usiz
         let ux0 = f64::from(u[index]);
         let vy0 = f64::from(v[index]);
         let invalid = !ux0.is_finite() || !vy0.is_finite();
-        let (ux, uy) = grid.gradient(u, index);
-        let (vx, vy) = grid.gradient(v, index);
+        let (ux, uy) = grid.gradient(derivative_u, index);
+        let (vx, vy) = grid.gradient(derivative_v, index);
         // PIVlab negates curl in image coordinates and uses zero for unavailable values.
         let vorticity = uy - vx;
         let divergence = ux + vy;
@@ -158,9 +159,15 @@ fn write_pair(job: &Path, path: &Path, grid: &Grid, frame: usize, names: [&str; 
         return Err(format!("第 {frame} 对矢量的 DAT 数据不完整。"));
     }
     let values = floats(&bytes);
+    let derivatives = match fs::read(job.join(format!("derivative-{frame:08}.bin"))) {
+        Ok(bytes) if bytes.len() == grid.x.len() * 8 => Some(floats(&bytes)),
+        Ok(_) => return Err(format!("第 {frame} 对矢量的导数数据不完整。")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("无法读取第 {frame} 对矢量的导数数据：{error}")),
+    };
     let pending = path.with_extension("writing");
     File::create(&pending)
-        .and_then(|file| write_frame(BufWriter::new(file), grid, &values, frame, names))
+        .and_then(|file| write_frame(BufWriter::new(file), grid, &values, derivatives.as_deref(), frame, names))
         .and_then(|()| fs::rename(pending, path))
         .map_err(|error| format!("第 {frame} 个 DAT 导出失败：{error}"))
 }

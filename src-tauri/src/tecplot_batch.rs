@@ -17,7 +17,7 @@ use crate::{
     pivlab::{job_id, JobDirectory, PIV_JOB},
     pivlab_calculation::effective_calculation,
     tecplot_config::{clean_path, effective_settings, experiment_profile, Ranges, RuntimeSettings},
-    toolchain::{detect_python, detect_tecplot, hidden_command},
+    toolchain::{detect_tecplot, hidden_command},
 };
 
 const PIV_MARKER: &str = ".jasmine-piv-export";
@@ -243,7 +243,7 @@ impl RenderTools {
     fn detect() -> Result<Self, String> {
         Ok(Self {
             exe: detect_tecplot().ok_or("未检测到 Tecplot 360，请安装 Tecplot 360 或将 tec360.exe 加入 PATH。")?,
-            python: detect_python().ok_or("未检测到可运行 Tecplot 出图的 Python 环境（需要 NumPy 和 Pillow）。")?,
+            python: crate::builtin_python::executable()?,
         })
     }
 }

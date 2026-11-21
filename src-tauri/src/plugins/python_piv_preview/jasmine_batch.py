@@ -22,7 +22,7 @@ from jasmine_vector_trial import (CorrelationField, correlation_field, correlati
 
 CHECKPOINT = Path('batch-checkpoint.json')
 GRID = Path('dat-grid.bin')
-CHECKPOINT_VERSION = 3
+CHECKPOINT_VERSION = 4
 WORK = {}
 
 
@@ -290,6 +290,9 @@ def save_result(index, field):
     uncertainty = np.zeros_like(field.u, dtype='<f4')
     atomic_write(f'dat-{index+1:08}.bin',
                  lambda handle: write_dat_arrays(handle, field.u, field.v, field.correlation, uncertainty))
+    if field.derivative is not None:
+        atomic_write(f'derivative-{index+1:08}.bin',
+                     lambda handle: write_dat_arrays(handle, *field.derivative))
     if index == 0:
         first = preprocessed_at(0)
         image_mask(first)

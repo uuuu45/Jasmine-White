@@ -97,6 +97,10 @@ if pauseStage('analysis',cursor.fft,false), return; end
 clear closePool
 if saveSession(1,'fftSession','01_fft_session.mat'), return; end
 
+autoPositions = [];
+if options.velocityAuto && cursor.final < pairCount && size(x,1) > 1
+    autoPositions = batchAutoPositions(request.destination,x,y,pairCount);
+end
 workers = 1;
 if cursor.final < pairCount && (velocityEnabled || imageEnabled)
     [pool,workers,message] = openProcessPool(request,pairCount-cursor.final);
@@ -151,12 +155,15 @@ writeJson(fullfile(request.destination,'summary.json'), ...
             paused = pauseStage(phase,completed,skipped);
             if paused, return; end
             last = min(first+chunkSize-1,pairCount);
-            results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers);
+            results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers,autoPositions);
             for index = first:last
                 if writesFinal
                     result = results{index-first+1};
                     writeBinary(pairPath('dat',index),[],{result.u,result.v,result.correlation,result.uncertainty});
                     writeBinary(pairPath('filtered-type',index),[],{result.filteredType});
+                    if options.interpolate
+                        writeBinary(pairPath('derivative',index),[],{result.derivativeU,result.derivativeV});
+                    end
                     if index == 1
                         previewFrame = readPrepared(1);
                         jasmine_trial_vectors(destination,previewFrame,converted,roi,x,y,result.u,result.v, ...
@@ -312,31 +319,42 @@ path = fullfile(destination,sprintf('fft-%08d.bin',pair));
 writeBinary(path,[],{u,v,type,peakU,peakV,quality,uncertainty});
 end
 
-function results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers)
+function positions = batchAutoPositions(destination,x,y,total)
+results = cell(4,total);
+for index = 1:total
+    path = fullfile(destination,sprintf('fft-%08d.bin',index));
+    [u,v] = readFftPair(path,size(x));
+    results(:,index) = {x;y;u;v};
+end
+stages = jasmine_vector_stages();
+positions = stages.autoPositions(results);
+end
+
+function results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers,autoPositions)
 count = last-first+1;
 results = cell(1,count);
 if workers == 1
     for offset = 1:count
-        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal);
+        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal,autoPositions);
     end
 else
     parfor (offset = 1:count, workers)
-        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal);
+        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal,autoPositions);
     end
 end
 end
 
-function result = validatePair(index,destination,x,y,options,useCorrelation,writesFinal)
+function result = validatePair(index,destination,x,y,options,useCorrelation,writesFinal,autoPositions)
 path = fullfile(destination,sprintf('fft-%08d.bin',index));
 [rawU,rawV,type,u2,v2,correlation,uncertainty] = readFftPair(path,size(x));
 stages = jasmine_vector_stages();
-[applyValidation,autoApplied,regionCleanup] = stages.validation(x,y,rawU,rawV,type,u2,v2,correlation,options);
-[u,v,status,filteredType] = applyValidation(useCorrelation);
+[applyValidation,autoApplied,regionCleanup] = stages.validation(x,y,rawU,rawV,type,u2,v2,correlation,options,autoPositions);
+[u,v,status,filteredType,derivativeU,derivativeV] = applyValidation(useCorrelation);
 clear regionCleanup applyValidation
 result = [];
 if writesFinal
     result = struct('u',u,'v',v,'correlation',correlation,'uncertainty',uncertainty, ...
-        'filteredType',filteredType,'counts',histcounts(status,-0.5:1:3.5));
+        'filteredType',filteredType,'derivativeU',derivativeU,'derivativeV',derivativeV,'counts',histcounts(status,-0.5:1:3.5));
     if index == 1
         result.rawU = rawU;
         result.rawV = rawV;

@@ -1,6 +1,6 @@
 # Jasmine White · 项目交接
 
-交接日期 2026-11-21。Jasmine White 是用于管理 PIV 实验的 Windows 桌面应用。当前版本号为 `3.0.0`，采用 Tauri 2、React、TypeScript 和 Rust。换电脑继续开发请先看[交接文档](交接文档.md)，本轮成果和后续工作见[当前任务](当前任务.md)。
+交接日期 2026-11-22。Jasmine White 是用于管理 PIV 实验的 Windows 桌面应用。当前版本号为 `3.0.3`，采用 Tauri 2、React、TypeScript 和 Rust。换电脑继续开发请先看[交接文档](交接文档.md)，本轮成果和后续工作见[当前任务](当前任务.md)。
 
 ## 当前可用功能
 
@@ -12,15 +12,15 @@
 | 运行工作站 | 支持仅 PIV 分析、仅 Tecplot 出图、PIV → Tecplot。工作站按工况检查输入与配置，并从可执行的阶段开始运行。使用 MATLAB 矢量计算时保存两份原生 PIVlab Session。 |
 | 图像转视频 | 可扫描 Raw 原图与 Tecplot 瞬态序列、抽帧、配置播放帧率并通过 FFmpeg 批量导出 H.264 MP4。 |
 | 实验归档 | 可扫描 DAT 和结果图，统计占用空间，预览清理计划。执行入口待接入。 |
-| 设置 | 支持主题切换、内置资源监控、Python 图像预处理和 Python PIV 矢量计算插件启停、重启软件及 Python、ROI / Mask 编辑环境、MATLAB、PIVlab、Tecplot 360 一键检测。 |
+| 设置 | 支持主题切换、内置资源监控、Python 图像预处理和 Python PIV 矢量计算插件启停、重启软件及 MATLAB、PIVlab、Tecplot 360 一键检测。 |
 
 应用提供 C「海军蓝 + 科技蓝」、D「暖灰 + 赤陶铜」、E「全深色 + 柔和琥珀」三套主题，默认 E。窗口基准为 1440×900，最小为 760×420，均为逻辑像素。启动时重新读取上次成功打开的实验目录。该目录已删除时，工况管理的目录输入框留空。未保存的表单草稿保留在应用会话内。
 
 ## PIVlab 预处理与工具链
 
-1. 在「设置 → 工具链」点击「一键检测」。「设置 → 插件管理」可独立启停「Python 图像预处理」和「Python PIV 矢量计算」。关闭某个插件，该阶段使用 MATLAB / PIVlab。Python 图像预处理默认启用。预览沿用图像预处理引擎。Python 路径需要装有 NumPy 和 Pillow 的环境。可在已有 Python 环境运行 `python -m pip install numpy pillow`，也可将 `JASMINE_PREVIEW_PYTHON` 指向该环境的 `python.exe`。使用 MATLAB 阶段需要 MATLAB、Image Processing Toolbox 和包含 `+preproc/PIVlab_preproc.m` 的 PIVlab。检测会查找系统安装记录、`PATH`、常见安装目录和 MATLAB Add-Ons。PIVlab 装在其他目录时，可设定 `PIVLAB_ROOT` 后重启应用。
+1. 在「设置 → 工具链」点击「一键检测」。「设置 → 插件管理」可独立启停「Python 图像预处理」和「Python PIV 矢量计算」。关闭某个插件，该阶段使用 MATLAB / PIVlab。Python 图像预处理默认启用。预览沿用图像预处理引擎。Python 处理使用应用内置的运行环境。使用 MATLAB 阶段需要 MATLAB、Image Processing Toolbox 和包含 `+preproc/PIVlab_preproc.m` 的 PIVlab。检测会查找系统安装记录、`PATH`、常见安装目录和 MATLAB Add-Ons。PIVlab 装在其他目录时，可设定 `PIVLAB_ROOT` 后重启应用。
 2. 在「工况管理」打开实验。在「参数配置 → PIVlab → 图像与预处理」选择工况，点击「生成预览」，查看该工况按文件名排序的前 10 张原图和处理后图。使用已保存的 ROI。平均背景和最小背景均使用当前工况的全部有效帧。隔组配对使用完整图像对，按奇偶帧分别计算背景。生成预览后可点击「背景图」查看对应的背景。页面切换时保留预览进度、所选帧和会话内编辑状态。
-3. 在「ROI 与 Mask」选择工况，直接在页面画布拖绘 ROI 或逐点绘制排除 Mask。支持坐标输入、顶点与边线编辑、显示与校核、撤销和重做。几何校验、栅格化与导出使用 `tools/PIV_mask_pro` 的 `88ba323` 版本实现。「应用配置」在实验的 `00_config/roi_mask_shared/` 保存编辑稿和原生 v7.3 `roi_mask.mat`。切换工况可在同尺寸原图上检查这套配置。首次应用前，可继续读入工况原有的 Mask Pro 工程或旧 `roi.mat`。保存编辑稿后，批处理仍使用最近一次应用的配置。
+3. 在「ROI 与 Mask」选择工况，直接在页面画布拖绘 ROI 或逐点绘制排除 Mask。支持坐标输入、顶点与边线编辑、显示与校核、撤销和重做。几何校验、栅格化与导出复用 `reference/PIV_mask_pro` 中 `88ba323` 的几何实现。「应用配置」在实验的 `00_config/roi_mask_shared/` 保存编辑稿和原生 v7.3 `roi_mask.mat`。切换工况可在同尺寸原图上检查这套配置。首次应用前，可继续读入工况原有的 Mask Pro 工程或旧 `roi.mat`。保存编辑稿后，批处理仍使用最近一次应用的配置。
 4. 「保存 MAT」生成实验的 `00_config/pivlab_preprocessing.mat`。预处理优先读取实验共享 ROI / Mask，并保留原图尺寸。共享配置的尺寸与工况原图不匹配时需检查，批处理不会自动缩放坐标。工作站启动任务时会最小化 MATLAB 桌面，可从任务栏打开查看。
 
 5. 「计算与校验」保存实验或工况级计算 MAT。「运行工作站 → PIV 批处理」读取已保存的预处理和计算配置，缺省时使用默认值。每工况图像数填 0 使用全部可配对图像。同一工况的整批图像按预处理、FFT、速度校核与插补、图像校核和 Tecplot DAT 导出的顺序执行。当前阶段完成后再进入下一阶段，阶段临时文件保存在工况的工作目录。每对图像生成一个包含 14 列像素单位数据的 `PIVlab_NNNN.dat`。首次导出使用工况的 `02_tecplot`（兼容旧目录名），已有数据时写入独立批次子目录。混用引擎时，临时文件无损传递预处理像素。
@@ -35,14 +35,13 @@
 
 ### ROI / Mask 编辑环境
 
-工具链可复用工作区 `tools/PIV_mask_pro` 的现有虚拟环境。几何和 MAT 导出服务随主 EXE 构建，换电脑时可单独设置 Python 运行环境。
+ROI / Mask 编辑界面、几何服务和 Python 运行时一起打进 Windows EXE。首次使用时，程序自动在茉莉白的本地应用数据目录解包。发布版可直接复制 EXE。
+
+从源码构建时，准备完整的 Windows x64 CPython 3.10.11 运行目录（含标准库、DLL 与 pip），复制到项目根目录下的 `runtime/mask-python/`，确保 `python.exe` 位于该目录顶层。若持有本机参考包，可使用其中 `reference/PIV_mask_pro/.python-runtime/3.10.11/tools/` 的内容。该构建输入需在每台构建机单独准备。再安装固定版本的依赖。
 
 ```powershell
-py -3.10 -m venv "$env:LOCALAPPDATA/JasmineWhiteMask/venv"
-& "$env:LOCALAPPDATA/JasmineWhiteMask/venv/Scripts/python.exe" -m pip install "scipy==1.15.3" "numpy==2.2.6" "Pillow==11.3.0" "h5py==3.15.1" "hdf5storage==0.2.2" "Shapely==2.1.2"
+& './runtime/mask-python/python.exe' -I -m pip install "scipy==1.15.3" "numpy==2.2.6" "Pillow==11.3.0" "h5py==3.15.1" "hdf5storage==0.2.2" "Shapely==2.1.2"
 ```
-
-也可将 `JASMINE_MASK_PYTHON` 指向已有编辑环境的 `python.exe`，启动应用后在「设置 → 工具链」检测。
 
 ## 图像转 MP4
 
@@ -63,10 +62,9 @@ Set-Location Jasmine-White
 
 ```powershell
 npm.cmd ci
-npm.cmd run tauri dev
 ```
 
-单独调整界面布局时可用 `npm.cmd run dev` 预览。目录选择、生成、扫描和清理由桌面进程提供，请在 Tauri 窗口验证这些操作。
+准备好上述内置运行环境后，在项目根目录执行 `npm.cmd run tauri dev`。单独调整界面布局时可用 `npm.cmd run dev` 预览。目录选择、生成、扫描和清理由桌面进程提供，请在 Tauri 窗口验证这些操作。
 
 ```powershell
 npm.cmd run lint
@@ -97,6 +95,10 @@ npm.cmd run tauri build -- --no-bundle -- --locked
 - 工况刷新只读，已识别的无图工况可进入筛选。清理采用「生成计划 → 用户确认 → 执行前复核」，只移除空目录。回归时应覆盖同时选中空工况与有数据工况，以及确认前有新文件进入的情况。
 - 已在 Windows x64 发布版验证实验目录生成、工况扫描、TIFF 预览、清理复核及窄窗布局。详细验证记录见 [已完成内容](已完成内容.md)。桌面开发热更新和多显示器混合 DPI 尚无实机验证记录。
 - 本地实验数据应放在仓库外，或放在已忽略的 `experiments/` 中。依赖、应用构建目录和扫描记录由 [`.gitignore`](.gitignore) 排除。
+
+## 3.0.3 测速与误差结论
+
+[查看本机配置、归一化涡量图与复测结论](docs/benchmarks/2026-11-22/结论.md)。
 
 ## 待完成与建议顺序
 

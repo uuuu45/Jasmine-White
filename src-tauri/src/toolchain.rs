@@ -11,8 +11,6 @@ pub struct Toolchain {
     pub matlab: Option<PathBuf>,
     pub pivlab: Option<PathBuf>,
     pub tecplot: Option<PathBuf>,
-    pub python: Option<PathBuf>,
-    pub mask_editor: Option<PathBuf>,
 }
 
 pub(crate) fn hidden_command(path: &Path) -> Command {
@@ -97,57 +95,6 @@ pub(crate) fn installed_exe(vendor: &str, exe: &str, registry: Vec<PathBuf>) -> 
     })
 }
 
-fn python_candidates(override_name: &str) -> Vec<PathBuf> {
-    let mut candidates: Vec<_> = env::var_os(override_name)
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        let root = PathBuf::from(local).join("JasmineWhitePreview");
-        candidates.extend([root.join("runtime/python.exe"), root.join("venv/Scripts/python.exe")]);
-    }
-    if let Some(path) = env::var_os("PATH") {
-        candidates.extend(env::split_paths(&path).map(|dir| dir.join("python.exe")));
-    }
-    for key in [r"HKCU\SOFTWARE\Python\PythonCore", r"HKLM\SOFTWARE\Python\PythonCore"] {
-        candidates.extend(registry_paths(key).into_iter().map(|path| path.join("python.exe")));
-    }
-    candidates
-}
-
-fn python_with(candidates: Vec<PathBuf>, imports: &str) -> Option<PathBuf> {
-    candidates.into_iter().find(|path| {
-        path.is_absolute()
-            && !path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
-            && path.is_file()
-            && hidden_command(path)
-                .args(["-I", "-B", "-c", imports])
-                .output()
-                .is_ok_and(|output| output.status.success())
-    })
-}
-
-pub(crate) fn detect_python() -> Option<PathBuf> {
-    python_with(python_candidates("JASMINE_PREVIEW_PYTHON"), "import numpy; from PIL import Image")
-}
-
-pub(crate) fn detect_mask_python() -> Option<PathBuf> {
-    let mut candidates = env::var_os("JASMINE_MASK_PYTHON").map(PathBuf::from).into_iter().collect::<Vec<_>>();
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("JasmineWhiteMask/venv/Scripts/python.exe"));
-    }
-    if let Ok(program) = env::current_exe() {
-        for ancestor in program.ancestors().skip(1) {
-            let root = ancestor.join("tools/PIV_mask_pro");
-            for version in ["3.10", "3.14"] {
-                candidates.push(root.join(format!(".venv-{version}/Scripts/python.exe")));
-            }
-        }
-    }
-    candidates.extend(python_candidates("JASMINE_PREVIEW_PYTHON"));
-    python_with(candidates, "import numpy, h5py, hdf5storage, shapely, scipy.ndimage; from PIL import Image")
-}
-
 pub(crate) fn detect_pivlab() -> Option<PathBuf> {
     let mut piv_roots: Vec<_> = env::var_os("PIVLAB_ROOT")
         .map(PathBuf::from)
@@ -191,8 +138,6 @@ fn detect() -> Toolchain {
     Toolchain {
         matlab: detect_matlab(),
         pivlab: detect_pivlab(),
-        python: detect_python(),
-        mask_editor: detect_mask_python(),
         tecplot: detect_tecplot(),
     }
 }
