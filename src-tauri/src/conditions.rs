@@ -101,18 +101,18 @@ fn child(root: &Path, name: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn extension(path: &Path) -> String {
+pub(crate) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
 }
 
-fn is_raw_image(extension: &str) -> bool {
+pub(crate) fn is_raw_image(extension: &str) -> bool {
     matches!(extension, "tif" | "tiff" | "png" | "jpg" | "jpeg" | "bmp")
 }
 
-fn scan_files(
+pub(crate) fn scan_files(
     root: &Path,
     skip_directory: impl Fn(&Path) -> bool,
     mut count: impl FnMut(&DirEntry),
@@ -266,11 +266,10 @@ fn inspect_case(case: &Path, name: String) -> Condition {
     row
 }
 
-fn scan(root: String) -> Result<ConditionsSnapshot, String> {
-    let root = experiment_root(&root)?;
+pub(crate) fn case_directories(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut cases = Vec::new();
     for entry in
-        fs::read_dir(&root).map_err(|error| format!("无法读取 {}：{error}", root.display()))?
+        fs::read_dir(root).map_err(|error| format!("无法读取 {}：{error}", root.display()))?
     {
         let entry = entry.map_err(|error| error.to_string())?;
         let file_name = entry.file_name();
@@ -283,9 +282,15 @@ fn scan(root: String) -> Result<ConditionsSnapshot, String> {
         {
             continue;
         }
-        cases.push(inspect_case(&path, name.to_owned()));
+        cases.push((name.to_owned(), path));
     }
-    cases.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    cases.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(cases)
+}
+
+fn scan(root: String) -> Result<ConditionsSnapshot, String> {
+    let root = experiment_root(&root)?;
+    let cases = case_directories(&root)?.into_iter().map(|(name, path)| inspect_case(&path, name)).collect();
     Ok(ConditionsSnapshot {
         name: root.file_name().map_or_else(
             || root.display().to_string(),

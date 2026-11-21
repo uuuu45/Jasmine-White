@@ -20,12 +20,10 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
   const cases = snapshot?.cases ?? []
   const current = cases.find(item => item.name === conditions.activeName) ?? cases[0]
   const scanError = !snapshot && conditions.message?.error ? conditions.message.text : ''
-  const previewUnavailable = toolchain.desktop && !previewEnabled
-    ? '请在设置 → 插件管理启用 Python 预处理预览。'
-    : toolchain.unavailable('python')
-  const trialUnavailable = trialEnabled
-    ? (toolchain.paths?.maskEditor ? '' : toolchain.unavailable('python'))
-    : toolchain.unavailable('matlab', 'pivlab')
+  const pythonUnavailable = toolchain.paths?.maskEditor ? '' : toolchain.unavailable('python')
+  const matlabUnavailable = toolchain.unavailable('matlab', 'pivlab')
+  const previewUnavailable = previewEnabled ? pythonUnavailable : matlabUnavailable
+  const trialUnavailable = previewUnavailable || (trialEnabled ? pythonUnavailable : matlabUnavailable)
   const tecMissing = toolchain.unavailable('tecplot')
   const [tool, setTool] = useState<typeof tools[number]>('PIVlab')
   const [tecplotOpened, setTecplotOpened] = useState(false)
@@ -33,10 +31,8 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
   const [roiOpened, setRoiOpened] = useState(false)
   const [calculationOpened, setCalculationOpened] = useState(false)
   const [geometryRevisions, setGeometryRevisions] = useState<Record<string, number>>({})
-  const appliedGeometryKey = JSON.stringify([root, current?.name])
-  function geometryApplied(experiment: string, name: string) {
-    const key = JSON.stringify([experiment, name])
-    setGeometryRevisions(previous => ({ ...previous, [key]: (previous[key] ?? 0) + 1 }))
+  function geometryApplied(experiment: string) {
+    setGeometryRevisions(previous => ({ ...previous, [experiment]: (previous[experiment] ?? 0) + 1 }))
   }
   function selectView(next: View) {
     if (next === 'ROI 与 Mask') setRoiOpened(true)
@@ -65,8 +61,8 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
       </div>}
       {calculationOpened && <div className="tab-content" hidden={view !== '计算与校验'}>
         <PivCalculation root={root} current={current} cases={cases} selectCase={conditions.setActiveName}
-          preprocessing={model.draft} geometryRevision={geometryRevisions[appliedGeometryKey] ?? 0}
-          unavailable={trialUnavailable || scanError} batchBusy={batchBusy} pythonTrial={trialEnabled}
+          preprocessing={model.draft} geometryRevision={geometryRevisions[root] ?? 0}
+          unavailable={trialUnavailable || scanError} batchBusy={batchBusy} pythonTrial={trialEnabled} pythonPreprocessing={previewEnabled}
           loading={Boolean(root && !snapshot && !scanError)} />
       </div>}
     </div>

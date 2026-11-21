@@ -16,7 +16,7 @@ use crate::{
     toolchain::{detect_matlab, detect_pivlab, hidden_command},
 };
 
-pub(crate) static MATLAB_JOB: Mutex<()> = Mutex::new(());
+pub(crate) static PIV_JOB: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -186,7 +186,7 @@ pub async fn batch_pivlab(
         .app_cache_dir()
         .map_err(|error| error.to_string())?;
     blocking(move || {
-        let _guard = MATLAB_JOB
+        let _guard = PIV_JOB
             .try_lock()
             .map_err(|_| "已有 PIVlab 任务正在运行。")?;
         let (configuration, settings) = batch_configuration(&root)?;

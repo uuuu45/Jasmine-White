@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     conditions::{blocking, image_names, raw_directory},
     mask_editor::native_geometry,
-    pivlab::{copy_geometry, job_id, run_matlab, JobDirectory, Settings, MATLAB_JOB},
+    piv_batch::prepare_with_python,
+    pivlab::{copy_geometry, job_id, run_matlab, JobDirectory, Settings, PIV_JOB},
     pivlab_config::{batch_roi, write_preprocessing, config_dir, decode_mat, read_mat_file, roi_dir, scalar, write_mat_file},
 };
 
@@ -38,13 +39,22 @@ impl Default for Calculation {
     }
 }
 
-pub(crate) fn effective_calculation(root: &str, case: &str) -> Result<Calculation, String> {
-    for directory in [roi_dir(root, case)?, config_dir(root)?] {
-        if let Some(bytes) = read_mat_file(&directory.join(CALCULATION))? {
-            return Calculation::decode(&bytes);
+#[derive(Serialize)]
+pub(crate) struct EffectiveCalculation {
+    source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    pub(crate) settings: Calculation,
+}
+
+pub(crate) fn effective_calculation(root: &str, case: &str) -> Result<EffectiveCalculation, String> {
+    for (directory, source) in [(roi_dir(root, case)?, "case"), (config_dir(root)?, "experiment")] {
+        let path = directory.join(CALCULATION);
+        if let Some(bytes) = read_mat_file(&path)? {
+            return Ok(EffectiveCalculation { source, path: Some(path), settings: Calculation::decode(&bytes)? });
         }
     }
-    Ok(Calculation::default())
+    Ok(EffectiveCalculation { source: "default", path: None, settings: Calculation::default() })
 }
 
 impl Calculation {
@@ -195,11 +205,11 @@ impl Trial {
 #[tauri::command]
 pub async fn trial_pivlab(
     app: tauri::AppHandle, root: String, case: String, pair: usize,
-    preprocessing: Settings, settings: Calculation,
+    preprocessing: Settings, settings: Calculation, python_preprocessing: Option<bool>,
 ) -> Result<Trial, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
-        let _guard = MATLAB_JOB.try_lock().map_err(|_| "已有 PIVlab 任务正在运行。")?;
+        let _guard = PIV_JOB.try_lock().map_err(|_| "已有 PIVlab 任务正在运行。")?;
         preprocessing.validate()?;
         settings.validate()?;
         let images = TrialImages::load(&root, &case, pair, &preprocessing)?;
@@ -209,12 +219,32 @@ pub async fn trial_pivlab(
         let job = JobDirectory::create(&cache, &format!("piv-trial-{}", job_id()?))?;
         copy_geometry(&job.0, roi.as_deref(), geometry.as_deref())?;
         write_preprocessing(&job.0, &preprocessing)?;
-        fs::write(job.0.join("jasmine_trial_vectors.m"), include_bytes!("jasmine_trial_vectors.m"))
-            .map_err(|error| error.to_string())?;
-        run_matlab(&job.0, &json!({
+        write_vector_scripts(&job.0)?;
+        let mut request = json!({
             "files": images.files, "destination": job.0, "hasRoi": roi.is_some(),
             "nativeGeometry": geometry.is_some(), "trial": settings, "firstFrame": images.start + 1,
-        }))?;
+        });
+        let prepared = if python_preprocessing == Some(true) {
+            let prepared = JobDirectory::create(&job.0, "prepared")?;
+            prepare_with_python(&prepared.0, &images.files, images.start, 2, &preprocessing, &root, &case,
+                geometry.as_deref(), |_| {})?;
+            Some(prepared)
+        } else { None };
+        if let Some(prepared) = &prepared {
+            request["prepared"] = json!(prepared.0);
+        }
+        run_matlab(&job.0, &request)?;
         Trial::read(&job.0, images.names)
     }).await
+}
+
+pub(crate) fn write_vector_scripts(directory: &Path) -> Result<(), String> {
+    for (name, script) in [
+        ("jasmine_trial_vectors.m", include_str!("jasmine_trial_vectors.m")),
+        ("jasmine_vector_field.m", include_str!("jasmine_vector_field.m")),
+        ("jasmine_vector_stages.m", include_str!("jasmine_vector_stages.m")),
+    ] {
+        fs::write(directory.join(name), script).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }

@@ -161,7 +161,7 @@ pub(crate) fn write_preprocessing(directory: &Path, settings: &Settings) -> Resu
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Roi {
-    rect: Option<[u32; 4]>,
+    pub(crate) rect: Option<[u32; 4]>,
     image_size: [u32; 2],
 }
 

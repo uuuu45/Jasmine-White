@@ -1,5 +1,6 @@
+import { invoke } from '@tauri-apps/api/core'
 import { useState } from 'react'
-import { CircleCheck, Images, Palette, Plus, Puzzle, Search, Wrench } from 'lucide-react'
+import { CircleCheck, Images, Palette, Plus, Puzzle, RotateCw, Search, Wrench } from 'lucide-react'
 import { Action, Actions, Choice, Field, Panel, Tabs, Toggle } from '../components'
 import type { PluginManager } from '../plugins/usePlugins'
 import { themes, type Theme } from '../themes'
@@ -7,22 +8,43 @@ import '../styles/plugin-settings.css'
 
 import { softwareLabels, type Software, type Toolchain } from './useToolchain'
 
+export const pluginRestartKey = 'jasmine-white:restart:plugins'
 const settings = ['背景设置', '插件管理', '工具链'] as const
 
-function PluginSettings({ plugins }: { plugins: PluginManager }) {
+function PluginSettings({ plugins, restartingBlocked }: { plugins: PluginManager; restartingBlocked: boolean }) {
+  const [restarting, setRestarting] = useState(false)
+  const [restartError, setRestartError] = useState('')
+  async function restart() {
+    if (restarting || restartingBlocked || !plugins.desktop) return
+    setRestartError('')
+    setRestarting(true)
+    try { localStorage.setItem(pluginRestartKey, '1') } catch { /* Restart remains available. */ }
+    try {
+      await invoke('restart_workstation')
+    } catch (error) {
+      try { localStorage.removeItem(pluginRestartKey) } catch { /* Keep the restart error visible. */ }
+      setRestartError(String(error))
+      setRestarting(false)
+    }
+  }
   const active = plugins.entries.filter(plugin => plugin.enabled).length
   return <section className="panel plugin-panel" aria-labelledby="plugin-heading">
     <header className="plugin-panel-header">
       <Puzzle size={22} aria-hidden="true" />
       <div>
         <h2 id="plugin-heading">插件管理</h2>
-        <p>启用或停用工作站扩展</p>
+
       </div>
       <span className="plugin-count" data-active={active > 0}>
         {active > 0 && <CircleCheck size={15} aria-hidden="true" />}已启用 {active} 个 / 共 {plugins.entries.length} 个
       </span>
+      <button className="button" type="button" disabled={!plugins.desktop || restarting || restartingBlocked}
+        title={restartingBlocked ? '有任务正在运行' : undefined} onClick={() => void restart()}>
+        <RotateCw size={16} aria-hidden="true" />{restarting ? '正在重启…' : '重启软件'}
+      </button>
     </header>
     <div className="plugin-list">
+      {restartError && <p className="piv-error" role="alert">{restartError}</p>}
       {plugins.entries.map(({ id, name, description, version, enabled, icon: Icon }) => <article key={id} className="plugin-card" data-active={enabled}>
         <span className="plugin-card-icon"><Icon size={27} strokeWidth={1.7} aria-hidden="true" /></span>
         <div className="plugin-card-body">
@@ -34,7 +56,7 @@ function PluginSettings({ plugins }: { plugins: PluginManager }) {
           </div>
         </div>
         <label className="plugin-switch" title={`${enabled ? '停用' : '启用'}${name}`}>
-          <input type="checkbox" role="switch" aria-label={`启用${name}`} checked={enabled} disabled={!plugins.desktop}
+          <input type="checkbox" role="switch" aria-label={`启用${name}`} checked={enabled} disabled={!plugins.desktop || restarting}
             onChange={event => plugins.toggle(id, event.target.checked)} />
           <span aria-hidden="true" />
         </label>
@@ -43,10 +65,10 @@ function PluginSettings({ plugins }: { plugins: PluginManager }) {
   </section>
 }
 
-export function Settings({ theme, applyTheme, plugins, toolchain }: {
-  theme: Theme; applyTheme: (value: Theme) => void; plugins: PluginManager; toolchain: Toolchain
+export function Settings({ theme, applyTheme, plugins, toolchain, restartingBlocked, openPlugins }: {
+  theme: Theme; applyTheme: (value: Theme) => void; plugins: PluginManager; toolchain: Toolchain; restartingBlocked: boolean; openPlugins: boolean
 }) {
-  const [tab, setTab] = useState<typeof settings[number]>(settings[0])
+  const [tab, setTab] = useState<typeof settings[number]>(openPlugins ? '插件管理' : '背景设置')
 
   return <>
     <div className="settings-tabs"><Tabs items={settings} value={tab} onChange={setTab} label="设置页面" /></div>
@@ -69,7 +91,7 @@ export function Settings({ theme, applyTheme, plugins, toolchain }: {
         </div>
       </Panel>
       <Actions hint="主题即时切换"><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button><Action primary>应用背景设置</Action></Actions>
-    </> : tab === '插件管理' ? <PluginSettings plugins={plugins} /> : <ToolchainSettings model={toolchain} />}
+    </> : tab === '插件管理' ? <PluginSettings plugins={plugins} restartingBlocked={restartingBlocked} /> : <ToolchainSettings model={toolchain} />}
   </>
 }
 

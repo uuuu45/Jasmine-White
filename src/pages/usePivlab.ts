@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import type { Condition } from './useConditions'
 import { previewPreprocessing, type PreviewFrame, type PreviewImage, type PreviewProgress } from '../plugins/python-preprocessing'
 
 export interface Preprocessing {
@@ -35,7 +34,7 @@ interface PreviewJob {
 
 const configurationKey = 'jasmine-white.pivlab.preprocessing.v1'
 interface Configuration { path: string; settings: Preprocessing }
-export function usePreprocessing(root: string, previewEnabled: boolean) {
+export function usePreprocessing(root: string, pythonPreview: boolean) {
   const [initial] = useState<Preprocessing>(() => {
     try {
       const stored = JSON.parse(localStorage.getItem(configurationKey) ?? '{}')
@@ -68,11 +67,11 @@ export function usePreprocessing(root: string, previewEnabled: boolean) {
   const running = useRef(false)
 
   async function preview(root: string, name: string) {
-    if (!previewEnabled || running.current) return
+    if (running.current) return
     running.current = true
     setJob({ root, name, settings: draft, frames: [], backgrounds: [], status: 'running', error: '', index: 0, view: 'raw' })
     try {
-      const result = await previewPreprocessing(root, name, draft, progress => {
+      const result = await previewPreprocessing(pythonPreview, root, name, draft, progress => {
         setJob(current => current?.status === 'running' && current.root === root && current.name === name
           ? { ...current, progress } : current)
       })
@@ -96,42 +95,3 @@ export function usePreprocessing(root: string, previewEnabled: boolean) {
   return { draft, configuration, configurationError, saving, setDraft, save, job, setJob, preview }
 }
 export type PreprocessingModel = ReturnType<typeof usePreprocessing>
-
-export function usePivCases(root: string) {
-  const [snapshot, setSnapshot] = useState<{ root: string; cases: Condition[]; error: string }>()
-  useEffect(() => {
-    if (!root || !isTauri()) return
-    let active = true
-    invoke<{ cases: Condition[] }>('scan_conditions', { root }).then(
-      result => { if (active) setSnapshot({ root, cases: result.cases, error: '' }) },
-      failure => { if (active) setSnapshot({ root, cases: [], error: String(failure) }) },
-    )
-    return () => { active = false }
-  }, [root])
-  return root && snapshot?.root === root ? snapshot : undefined
-}
-
-type Job = { name: string; status: '等待中' | '处理中' | '已完成' | '失败'; detail: string }
-export function usePivBatch() {
-  const [jobs, setJobs] = useState<Job[]>([])
-  const [busy, setBusy] = useState(false)
-  async function run(root: string, cases: string[]) {
-    if (!cases.length || busy) return
-    setBusy(true)
-    setJobs(cases.map(name => ({ name, status: '等待中', detail: '' })))
-    function update(name: string, status: Job['status'], detail = '') {
-      setJobs(previous => previous.map(job => job.name === name ? { name, status, detail } : job))
-    }
-    try {
-      for (const name of cases) {
-        update(name, '处理中')
-        try {
-          const result = await invoke<{ path: string; frames: number }>('batch_pivlab', { root, case: name })
-          update(name, '已完成', `${result.frames} 张 · ${result.path}`)
-        } catch (failure) { update(name, '失败', String(failure)) }
-      }
-    } finally { setBusy(false) }
-  }
-  return { jobs, busy, run }
-}
-export type PivBatchModel = ReturnType<typeof usePivBatch>

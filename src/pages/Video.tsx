@@ -63,7 +63,7 @@ function PathInput({ label, value, purpose, onChange, onError }: {
   </div>
 }
 
-export function Video({ root }: { root: string }) {
+export function Video({ root, onRunningChange }: { root: string; onRunningChange: (busy: boolean) => void }) {
   const [directory, setDirectory] = useState<string>()
   const [outputDir, setOutputDir] = useState<string>()
   const [encoder, setEncoder] = useState<string>()
@@ -148,6 +148,7 @@ export function Video({ root }: { root: string }) {
     pause.current = false
     setPausing(false)
     setRunning(true)
+    onRunningChange(true)
     setError('')
     function update(id: string, patch: Partial<Job>) {
       setJobs(previous => previous.map(item => item.id === id ? { ...item,...patch } : item))
@@ -171,6 +172,7 @@ export function Video({ root }: { root: string }) {
     } finally {
       runLock.current = false
       setRunning(false)
+      onRunningChange(false)
       setPausing(false)
     }
   }

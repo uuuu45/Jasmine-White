@@ -11,7 +11,7 @@ if request.nativeGeometry
     geometry = load(fullfile(request.destination, 'roi_mask.mat'), '-mat', 'roirect', 'expected_image_size');
     roirect = geometry.roirect;
     image_size = geometry.expected_image_size;
-    if isfield(request, 'trial')
+    if isfield(request, 'trial') || isfield(request, 'analysis')
         geometry = load(fullfile(request.destination, 'roi_mask.mat'), '-mat', 'masks_in_frame');
         if isfield(geometry, 'masks_in_frame') && ~isempty(geometry.masks_in_frame)
             maskPositions = geometry.masks_in_frame{1};
@@ -23,25 +23,167 @@ elseif request.hasRoi
     image_size = geometry.image_size;
 end
 files = request.files;
+batch = isfield(request, 'analysis');
+trial = isfield(request, 'trial');
+prepareOnly = isfield(request, 'prepareImages');
+preview = isfield(request, 'previewImages');
+prepared = isfield(request, 'prepared');
+checkpoint = (batch || prepareOnly) && isfield(request,'checkpoint') && request.checkpoint;
+pauseFile = '';
+if (prepareOnly || checkpoint) && isfield(request,'pauseFile'), pauseFile = request.pauseFile; end
+started = tic;
+progressFile = fullfile(request.destination, 'progress.ndjson');
+report = batch || prepareOnly || preview;
 count = numel(files);
 if settings.pairing_mode == 1
     count = 2 * floor(count / 2);
 end
 assert(count >= 2, 'JasmineWhite:Frames', 'PIVlab requires at least two images.');
 background = {[], []};
-if settings.background_mode ~= 0
+progressAt = -inf;
+if settings.background_mode ~= 0 && ~prepared
+    if prepareBackground(), return; end
+elseif batch && prepared && settings.background_mode ~= 0
+    background{1} = readPixelFile(fullfile(request.prepared,'background-0.pixels'));
+    background{2} = readPixelFile(fullfile(request.prepared,sprintf('background-%d.pixels',settings.pairing_mode)));
+elseif (batch || prepareOnly) && ~prepared
+    emit('background', 0, count, true);
+end
+if batch || trial
+    for index = 1:size(maskPositions,1)
+        maskPositions{index,2} = double(maskPositions{index,2});
+    end
+end
+if preview
+    frameCount = min(request.previewImages,numel(files));
+    emit('frames',0,frameCount);
+    for position = 1:frameCount
+        [processed,raw] = prepareFrame(position);
+        writePreview(raw,'raw',position);
+        writePreview(processed,'processed',position);
+        if toc(started) - progressAt >= 0.3 || position == frameCount
+            emit('frames',position,frameCount);
+            progressAt = toc(started);
+        end
+    end
+elseif prepareOnly
+    prepareSelected(request.destination,request.firstFrame,request.prepareImages);
+elseif batch
+    assert(request.analysisImages <= count, 'JasmineWhite:Frames', 'The selected image count exceeds the available paired frames.');
+    if prepared
+        preparedDirectory = request.prepared;
+    else
+        preparedDirectory = fullfile(request.destination,'prepared-matlab');
+        if ~isfolder(preparedDirectory)
+            [made,message] = mkdir(preparedDirectory);
+            assert(made,'JasmineWhite:Output','Unable to stage prepared frames: %s',message);
+        end
+        if prepareSelected(preparedDirectory,1,request.analysisImages), return; end
+    end
+    jasmine_batch_vectors(request, settings.pairing_mode, request.analysisImages, roirect, ...
+        maskPositions, @readBatchFrame, @emit, started, @pauseRequested, @publishPause, background);
+elseif trial
+    [A, rawA] = prepareFrame(request.firstFrame);
+    [B, rawB] = prepareFrame(request.firstFrame + 1);
+    converted = mask.convert_masks_to_binary(size(A), maskPositions);
+    [x,y,u,v,rawU,rawV,status,autoApplied] = jasmine_vector_field(A,B,{rawA,rawB},roirect,converted,request.trial);
+    jasmine_trial_vectors(request.destination,A,converted,roirect,x,y,u,v,rawU,rawV,status,autoApplied);
+else
+    fprintf('PIVlab preprocessing: %d frames.\n', count);
+    for index = 1:count
+        processed = prepareFrame(index);
+        writeTiff(processed, fullfile(request.destination, sprintf('%08d.tif',index)));
+        if mod(index, 50) == 0 || index == count
+            fprintf('Preprocessed %d/%d frames.\n', index, count);
+            drawnow limitrate
+        end
+    end
+end
+
+function paused = prepareSelected(directory,firstFrame,frameCount)
+    assert(firstFrame >= 1 && firstFrame+frameCount-1 <= numel(files), ...
+        'JasmineWhite:Frames', 'The requested frames are outside the source sequence.');
+    completed = 0;
+    if checkpoint
+        while completed < frameCount && isCompletePrepared(directory,firstFrame+completed)
+            completed = completed + 1;
+        end
+    end
+    emit('preprocess',completed,frameCount);
+    paused = pauseRequested();
+    if paused
+        publishPause('preprocess',completed,frameCount);
+        return
+    end
+    for position = completed+1:frameCount
+        index = firstFrame + position - 1;
+        if ~checkpoint || ~isCompletePrepared(directory,index)
+            writePrepared(prepareFrame(index),directory,index);
+        end
+        paused = pauseRequested();
+        if paused || toc(started) - progressAt >= 0.3 || position == frameCount
+            emit('preprocess',position,frameCount);
+            progressAt = toc(started);
+        end
+        if paused
+            publishPause('preprocess',position,frameCount);
+            return
+        end
+        paused = pauseRequested();
+        if paused
+            if position < frameCount, emit('preprocess',position,frameCount); end
+            publishPause('preprocess',position,frameCount);
+            return
+        end
+    end
+end
+
+function paused = prepareBackground()
     groups = 1 + (settings.pairing_mode == 1);
-    for group = 1:groups
+    groupSize = count / groups;
+    path = fullfile(request.destination,'background-checkpoint.mat');
+    group = 1;
+    position = 0;
+    aggregate = [];
+    frameClass = '';
+    if checkpoint && isfile(path)
+        state = load(path,'-mat');
+        group = state.group;
+        position = state.position;
+        aggregate = state.aggregate;
+        frameClass = state.frameClass;
+        background = state.background;
+    end
+    completed = (group - 1)*groupSize + position;
+    if report, emit('background', completed, count); end
+    paused = pauseRequested();
+    if paused
+        publishPause('background', completed, count);
+        return
+    end
+    while group <= groups
         indices = group:groups:count;
         fprintf('Background %d/%d: %d source frames.\n', group, groups, numel(indices));
-        first = readFrame(files{indices(1)});
-        aggregate = double(first);
-        for position = 2:numel(indices)
-            frame = double(readFrame(files{indices(position)}));
-            if settings.background_mode == 1
-                aggregate = aggregate + frame;
+        for position = position+1:numel(indices)
+            frame = readFrame(files{indices(position)});
+            if position == 1
+                frameClass = class(frame);
+                aggregate = double(frame);
+            elseif settings.background_mode == 1
+                aggregate = aggregate + double(frame);
             else
-                aggregate = min(aggregate, frame);
+                aggregate = min(aggregate, double(frame));
+            end
+            completed = (group - 1)*groupSize + position;
+            paused = pauseRequested();
+            if report && (paused || toc(started) - progressAt >= 0.3 || position == numel(indices))
+                emit('background', completed, count);
+                progressAt = toc(started);
+            end
+            if paused
+                if checkpoint, saveBackground(); end
+                publishPause('background', completed, count);
+                return
             end
             if mod(position, 100) == 0 || position == numel(indices)
                 fprintf('Background %d/%d: %d/%d frames read.\n', group, groups, position, numel(indices));
@@ -51,30 +193,81 @@ if settings.background_mode ~= 0
         if settings.background_mode == 1
             aggregate = aggregate / numel(indices);
         end
-        background{group} = cast(aggregate, 'like', first);
+        background{group} = cast(aggregate, frameClass);
+        if preview, writePreview(background{group},'background',group); end
+        group = group + 1;
+        position = 0;
     end
     if groups == 1, background{2} = background{1}; end
+    if checkpoint && ~isempty(aggregate)
+        aggregate = [];
+        frameClass = '';
+        saveBackground();
+    end
+
+    function saveBackground()
+        temp = [path '.tmp.mat'];
+        state = struct('group',group,'position',position,'aggregate',aggregate, ...
+            'frameClass',frameClass,'background',{background});
+        save(temp,'-struct','state','-v7.3');
+        publishFile(temp,path);
+    end
 end
-trial = isfield(request, 'trial');
-indices = 1:count;
-if trial
-    indices = request.firstFrame + [0 1];
-    frames = cell(1,2);
-    rawFrames = cell(1,2);
+
+function paused = pauseRequested()
+    paused = ~isempty(pauseFile) && isfile(pauseFile);
 end
-fprintf('PIVlab preprocessing: %d frames.\n', numel(indices));
-for index = indices
+
+function publishPause(phase, completed, total)
+    path = fullfile(request.destination,'paused.json');
+    temp = [path '.tmp'];
+    file = fopen(temp,'w');
+    assert(file >= 0, 'JasmineWhite:Output', 'Unable to write pause marker.');
+    closeFile = onCleanup(@() fclose(file));
+    marker = struct('phase',phase,'completed',completed,'total',total);
+    if batch
+        stride = 1 + (settings.pairing_mode == 1);
+        marker.totalPairs = floor((request.analysisImages - 2)/stride) + 1;
+        if ismember(phase,{'fftSession','session'})
+            marker.completedPairs = marker.totalPairs;
+        elseif ismember(phase,{'analysis','velocityValidation','imageValidation'})
+            marker.completedPairs = completed;
+        else
+            marker.completedPairs = 0;
+        end
+    end
+    contents = jsonencode(marker);
+    assert(fprintf(file,'%s',contents) == numel(contents), ...
+        'JasmineWhite:Output', 'Unable to write the complete pause marker.');
+    clear closeFile
+    publishFile(temp,path);
+end
+
+function publishFile(temp,path)
+    [ok,message] = movefile(temp,path,'f');
+    assert(ok, 'JasmineWhite:Output', 'Unable to publish %s: %s',path,message);
+end
+
+function [processed,rawFrame] = prepareFrame(index)
     raw = import.imread_wrapper(files{index}, 1, []);
     if size(raw,3) > 3, raw = raw(:,:,1:3); end
     frame = luminance(raw);
-    if trial, rawFrames{index - indices(1) + 1} = frame; end
-    bg = background{1 + mod(index - 1, 2)};
-    if ~isempty(bg)
-        frame = max(frame - bg, 0);
-    end
+    rawFrame = frame;
     if ~isempty(image_size)
         assert(isequal(size(frame, [1 2]), image_size), ...
             'JasmineWhite:ROI', 'ROI image size differs from source frame %d.',index);
+    end
+    if prepared
+        processed = readPrepared(index);
+        assert(isequal(size(frame),size(processed)), ...
+            'JasmineWhite:ImageSize', 'Prepared image size differs from source frame %d.',index);
+        return
+    end
+    bg = background{1 + mod(index - 1, 2)};
+    if ~isempty(bg)
+        assert(isequal(size(frame),size(bg)), ...
+            'JasmineWhite:ImageSize', 'Background size differs from source frame %d.',index);
+        frame = max(frame - bg, 0);
     end
     limits = [0; 1];
     if settings.Autolimit
@@ -84,18 +277,88 @@ for index = indices
         clahesize=settings.clahe_size, highp=settings.enable_highpass, highpsize=settings.highp_size, ...
         intenscap=0, wienerwurst=settings.wienerwurst, ...
         wienerwurstsize=settings.wienerwurstsize, minintens=limits(1), maxintens=limits(2));
-    if trial
-        frames{index - indices(1) + 1} = processed;
-        continue
-    end
-    writeTiff(processed, fullfile(request.destination, sprintf('%08d.tif',index)));
-    if mod(index, 50) == 0 || index == count
-        fprintf('Preprocessed %d/%d frames.\n', index, count);
-        drawnow limitrate
+end
+
+function writePrepared(frame,directory,index)
+    types = {'uint8','uint16','single','double'};
+    kind = find(strcmp(types,class(frame)));
+    assert(ismatrix(frame) && isscalar(kind), 'JasmineWhite:PixelType', 'Unsupported prepared pixel type.');
+    path = fullfile(directory,sprintf('%08d.pixels',index));
+    temp = [path '.tmp'];
+    file = fopen(temp, 'w','ieee-le');
+    assert(file >= 0, 'JasmineWhite:Output', 'Unable to open the prepared frame.');
+    closeFile = onCleanup(@() fclose(file));
+    assert(fwrite(file, [size(frame),kind], 'uint32') == 3, ...
+        'JasmineWhite:Output', 'Unable to write the prepared frame header.');
+    assert(fwrite(file,frame.',types{kind}) == numel(frame), ...
+        'JasmineWhite:Output', 'Unable to write the complete prepared frame.');
+    clear closeFile
+    publishFile(temp,path);
+end
+
+function complete = isCompletePrepared(directory,index)
+    path = fullfile(directory,sprintf('%08d.pixels',index));
+    entry = dir(path);
+    complete = false;
+    if isempty(entry) || entry.isdir || entry.bytes < 12, return; end
+    file = fopen(path, 'r','ieee-le');
+    if file < 0, return; end
+    closeFile = onCleanup(@() fclose(file));
+    header = fread(file,3,'uint32')';
+    bytesPerPixel = [1 2 4 8];
+    complete = numel(header) == 3 && all(header > 0) && header(3) <= numel(bytesPerPixel) ...
+        && entry.bytes == 12 + prod(header(1:2))*bytesPerPixel(header(3));
+end
+
+function frame = readPrepared(index)
+    frame = readPixelFile(fullfile(request.prepared,sprintf('%08d.pixels',index)));
+end
+
+function frame = readBatchFrame(index)
+    frame = readPixelFile(fullfile(preparedDirectory,sprintf('%08d.pixels',index)));
+    if ~isempty(image_size)
+        assert(isequal(size(frame),image_size), ...
+            'JasmineWhite:ROI', 'ROI image size differs from source frame %d.',index);
     end
 end
-if trial
-    jasmine_trial_vectors(request, frames, rawFrames, roirect, maskPositions);
+
+function frame = readPixelFile(path)
+    types = {'uint8','uint16','single','double'};
+    file = fopen(path, 'r','ieee-le');
+    assert(file >= 0, 'JasmineWhite:Input', 'Prepared pixels are missing: %s',path);
+    closeFile = onCleanup(@() fclose(file));
+    header = fread(file,3,'uint32')';
+    assert(numel(header) == 3 && all(header > 0) && header(3) <= numel(types), ...
+        'JasmineWhite:Input', 'Invalid prepared frame header.');
+    [pixels,length] = fread(file,prod(header(1:2)),['*' types{header(3)}]);
+    assert(length == prod(header(1:2)) && isempty(fread(file,1,'uint8')), ...
+        'JasmineWhite:Input', 'Incomplete prepared frame.');
+    frame = reshape(pixels,header(2),header(1)).';
+end
+
+function writePreview(frame,kind,index)
+    pixels = im2uint8(frame);
+    [height,width] = size(pixels);
+    histogram = imhist(pixels)';
+    histogram = histogram / max(1,max(histogram));
+    stem = fullfile(request.destination,sprintf('%s-%d',kind,index));
+    renderSize = min(1, 4096/max(width,height));
+    if renderSize < 1, pixels = imresize(pixels,renderSize); end
+    imwrite(pixels,[stem '.png']);
+    file = fopen([stem '.json'],'w');
+    assert(file >= 0, 'JasmineWhite:Output', 'Unable to write image preview metadata.');
+    closeFile = onCleanup(@() fclose(file));
+    fprintf(file,'%s',jsonencode(struct('width',width,'height',height,'histogram',histogram)));
+end
+
+function emit(phase, completed, total, skipped)
+    file = fopen(progressFile, 'a');
+    assert(file >= 0, 'JasmineWhite:Output', 'Unable to write progress.');
+    closeFile = onCleanup(@() fclose(file));
+    event = struct('phase',phase,'completed',completed,'total',total,'elapsedSeconds',toc(started));
+    if nargin == 4 && skipped, event.skipped = true; end
+    fprintf(file, '%s\n', jsonencode(event));
+    drawnow limitrate
 end
 end
 

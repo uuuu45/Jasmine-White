@@ -118,6 +118,14 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
     return run('正在读取工况…', () => scan(path, true))
   }
 
+  async function refreshPublished(root: string) {
+    if (!desktop || running.current || snapshot?.root !== root) return
+    try {
+      const updated = await invoke<Snapshot | null>('scan_conditions', { root, restoring: false })
+      if (updated && !running.current) setSnapshot(previous => previous === snapshot ? updated : previous)
+    } catch { /* Keep the prior listing available if this background refresh fails. */ }
+  }
+
   function browse() {
     return run('正在选择实验目录…', async () => {
       const root = await invoke<string | null>('choose_experiment_directory', { parent: path, pickingParent: false })
@@ -166,6 +174,6 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
 
   return {
     path, setPath, snapshot, selected, activeName, setActiveName, busy, message, plan, setPlan,
-    desktop, refresh, browse, changeSelection, requestCleanup, confirmCleanup,
+    desktop, refresh, refreshPublished, browse, changeSelection, requestCleanup, confirmCleanup,
   }
 }

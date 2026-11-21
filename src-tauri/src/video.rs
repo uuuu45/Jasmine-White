@@ -18,7 +18,7 @@ use crate::{
     toolchain::{hidden_command, installed_exe},
 };
 
-static EXPORT: Mutex<()> = Mutex::new(());
+pub(crate) static EXPORT: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Image, Play, Plus, Save, Scan, SlidersHorizontal, SquarePen, Trash2 } from 'lucide-react'
 import { Actions, Field, Panel, Toggle } from '../components'
@@ -11,33 +11,50 @@ interface Session {
   cursor: number
   saved?: Geometry
   applied?: Geometry
+  shared?: boolean
   orphanMat?: boolean
   size?: [number, number]
 }
-interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: boolean; orphanMat?: boolean; size?: [number, number]; url?: string }
+interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: boolean; shared?: boolean; orphanMat?: boolean; size?: [number, number]; url?: string }
+interface ExperimentCache { revision: number; sessions: Map<string, Session> }
 type Operation = 'load' | 'validate' | 'offset' | 'align' | 'parallel' | 'collinear' | 'review' | 'save' | 'apply'
 const initial: Session = { timeline: [emptyGeometry], cursor: 0 }
 
 export function PivRoi({ root, current, cases, selectCase, unavailable, batchBusy, onApplied }: {
   root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
-  unavailable: string; batchBusy: boolean; onApplied: (root: string, name: string) => void
+  unavailable: string; batchBusy: boolean; onApplied: (root: string) => void
 }) {
-  const cache = useRef(new Map<string, Session>())
+  const cache = useRef(new Map<string, ExperimentCache>())
+  const [, notifySharedChange] = useState(0)
   const key = JSON.stringify([root, current?.name, current?.sample])
+  const cached = cache.current.get(root)
+  const revision = cached?.revision ?? 0
+  const remember = useCallback((session: Session, sharedChange = false) => {
+    const entry = cache.current.get(root) ?? { revision: 0, sessions: new Map<string, Session>() }
+    if (!sharedChange && revision !== entry.revision) return
+    if (sharedChange) {
+      entry.sessions.clear()
+      entry.revision += 1
+    }
+    entry.sessions.set(key, session)
+    cache.current.set(root, entry)
+    if (sharedChange) notifySharedChange(previous => previous + 1)
+    return entry.revision
+  }, [root, key, revision])
   return <RoiWorkspace key={key} root={root} current={current} cases={cases} selectCase={selectCase}
-    unavailable={unavailable} batchBusy={batchBusy} onApplied={onApplied} remembered={cache.current.get(key)}
-    remember={session => cache.current.set(key, session)} />
+    unavailable={unavailable} batchBusy={batchBusy} onApplied={onApplied} remembered={cached?.sessions.get(key)}
+    revision={revision} remember={remember} />
 }
 
-function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy, onApplied, remembered, remember }: {
+function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy, onApplied, remembered, revision, remember }: {
   root: string; current?: Condition; cases: Condition[]; selectCase: (name: string) => void
-  unavailable: string; batchBusy: boolean; onApplied: (root: string, name: string) => void
-  remembered?: Session; remember: (session: Session) => void
+  unavailable: string; batchBusy: boolean; onApplied: (root: string) => void
+  remembered?: Session; revision: number; remember: (session: Session, sharedChange?: boolean) => number | undefined
 }) {
   const name = current?.name
   const sample = current?.sample
   const [session, setSession] = useState(remembered ?? initial)
-  const [loaded, setLoaded] = useState(Boolean(remembered))
+  const [loadedRevision, setLoadedRevision] = useState(remembered ? revision : undefined)
   const [frames, setFrames] = useState<string[]>(sample ? [sample] : [])
   const [frame, setFrame] = useState(0)
   const [picture, setPicture] = useState<{ file: string; image: CaseImage }>()
@@ -57,10 +74,16 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
   const file = frames[frame]
   const image = picture?.file === file ? picture?.image : undefined
   const geometry = session.timeline[session.cursor]
-  const mismatch = Boolean(image && session.size && (image.width !== session.size[0] || image.height !== session.size[1]))
+  const loaded = loadedRevision === revision
+  const mismatch = loaded && image && session.size && (image.width !== session.size[0] || image.height !== session.size[1])
+    ? `原图为 ${image.width} × ${image.height}，${session.shared ? '实验 ROI / Mask' : '工况参考图'}为 ${session.size.join(' × ')}。请选择同尺寸图像。` : ''
+  const showOverlay = loaded && !mismatch
   const canEdit = Boolean(image && !mismatch && loaded && !busy && !review && !unavailable)
   const ready = canEdit && !draft.length
   const selectedPolygon = geometry.polygons[selected]
+  const resetSelection = useCallback(() => {
+    setSelected(-1); setVertices([]); setEdges([]); setHidden([])
+  }, [])
 
   useEffect(() => {
     if (!root || !name || !sample || !isTauri()) return
@@ -86,21 +109,23 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
     invoke<GeometryResponse>('edit_mask_geometry', { root, case: name, sample, action: 'load', data: null }).then(
       result => {
         if (!active) return
-        setSession({ timeline: [result.geometry], cursor: 0,
-          saved: result.saved ? result.geometry : undefined, applied: result.applied ? result.geometry : undefined, orphanMat: result.orphanMat, size: result.size })
-        setLoaded(true)
+        const next = { timeline: [result.geometry], cursor: 0, shared: result.shared, orphanMat: result.orphanMat, size: result.size,
+          saved: result.saved ? result.geometry : undefined, applied: result.applied ? result.geometry : undefined }
+        if (remember(next) === undefined) return
+        setSession(next)
+        setLoadedRevision(revision)
+        resetSelection(); setDraft([]); setReview(''); setNotice('')
       },
       failure => { if (active) setError(String(failure)) },
     )
     return () => { active = false }
-  }, [root, name, sample, unavailable, loaded])
+  }, [root, name, sample, unavailable, loaded, revision, remember, resetSelection])
 
-  function updateSession(next: Session) {
+  function updateSession(next: Session, sharedChange = false) {
+    const storedRevision = remember(next, sharedChange)
+    if (storedRevision === undefined) return
     setSession(next)
-    remember(next)
-  }
-  function resetSelection() {
-    setSelected(-1); setVertices([]); setEdges([]); setHidden([])
+    setLoadedRevision(storedRevision)
   }
   function commit(next: Geometry) {
     if (JSON.stringify(geometry) === JSON.stringify(next)) return
@@ -111,7 +136,7 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
     setError('')
   }
   function history(delta: number) {
-    if (busy) return
+    if (!canEdit) return
     const cursor = session.cursor + delta
     if (cursor < 0 || cursor >= session.timeline.length) return
     updateSession({ ...session, cursor })
@@ -126,9 +151,12 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
         root, case: name, sample, action, data: { geometry: candidate, ...extra },
       })
       if (action === 'save' || action === 'apply') {
-        updateSession({ ...session, saved: geometry, applied: action === 'apply' ? geometry : session.applied, orphanMat: false })
-        if (action === 'apply') onApplied(root, name)
-        setNotice(action === 'apply' ? '已应用' : '已保存编辑稿')
+        const shared = result.shared ?? session.shared
+        updateSession({ ...session, saved: geometry, applied: action === 'apply' ? geometry : session.applied,
+          shared, orphanMat: action === 'apply' ? false : result.orphanMat ?? session.orphanMat,
+          size: result.size ?? session.size }, action === 'apply' || shared === true)
+        if (action === 'apply') onApplied(root)
+        setNotice(action === 'apply' ? '已应用到整个实验' : shared ? '已保存实验编辑稿' : '已保存工况编辑稿')
       } else if (action === 'review') setReview(result.url ?? '')
       else commit(result.geometry)
       success?.()
@@ -219,8 +247,8 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
   }
   function save(action: 'save' | 'apply') {
     if (!ready || (action === 'apply' && batchBusy)) return
-    const replaceExisting = Boolean(session.orphanMat)
-    if (replaceExisting && !window.confirm('当前工况已有单独的 roi_mask.mat。确认用本页工程替换原有配置？')) return
+    const replaceExisting = action === 'apply' && Boolean(session.shared && session.orphanMat)
+    if (replaceExisting && !window.confirm('实验已有独立的 roi_mask.mat。确认替换该实验配置？')) return
     void perform(action, geometry, { replaceExisting })
   }
   function toggleDisplay<K extends keyof typeof display>(key: K, value: typeof display[K]) {
@@ -264,7 +292,8 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
         remove={remove} undo={() => history(-1)} redo={() => history(1)} canUndo={session.cursor > 0}
         canRedo={session.cursor + 1 < session.timeline.length} change={change}
         offset={(edge,delta) => void perform('offset',geometry,{ selection: [edge], delta })}
-        shortcut={shortcut} expanded={expanded} setExpanded={setExpanded} fitWindow={() => toggleDisplay('fit',true)} save={save} busy={!loaded || Boolean(busy || unavailable || mismatch)} review={review} error={error} />
+        shortcut={shortcut} expanded={expanded} setExpanded={setExpanded} fitWindow={() => toggleDisplay('fit',true)} save={save}
+        busy={!loaded || Boolean(busy || unavailable || mismatch)} showOverlay={showOverlay} review={showOverlay ? review : ''} error={error} />
       <div className="mask-sidebar">
         <Panel title="ROI 设置" icon={Scan} className="mask-side-panel">
           <div className="mask-roi-fields">
@@ -294,17 +323,18 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
         </Panel>
       </div>
     </div>
-    {(error || unavailable || mismatch) && <p className="piv-error" role="alert">{error || unavailable || '此帧尺寸与工况参考图不同，请切回同尺寸原图再编辑。'}</p>}
+    {(error || unavailable || mismatch) && <p className="piv-error" role="alert">{mismatch || error || unavailable}</p>}
     <Actions className="mask-footer" hint={<span role="status">{busy ? '正在处理…' : notice ||
-      (geometry === session.applied ? '已应用' : geometry === session.saved ? '已保存编辑稿' : '')}</span>}>
+      (geometry === session.applied ? session.shared ? '已应用到整个实验' : '已应用到工况'
+        : geometry === session.saved ? session.shared ? '已保存实验编辑稿' : '已保存工况编辑稿' : '')}</span>}>
       <button type="button" className="button" disabled={!ready} onClick={() => {
         commit(session.saved ?? emptyGeometry)
         resetSelection()
       }}>还原参数</button>
       <button type="button" className="button" disabled={!ready} onClick={() => save('save')}
-        title="保存 piv_mask_project.json"><Save size={16} />保存编辑稿</button>
+        title={session.shared ? '保存实验 ROI / Mask 编辑稿' : '保存当前工况 ROI / Mask 编辑稿'}><Save size={16} />保存编辑稿</button>
       <button type="button" className="button primary" disabled={!ready || batchBusy} onClick={() => save('apply')}
-        title="写入当前工况的 roi_mask.mat"><Play size={15} />应用配置</button>
+        title="写入实验的 roi_mask.mat，应用到整个实验"><Play size={15} />应用配置</button>
     </Actions>
   </>
 }
