@@ -128,28 +128,52 @@ impl Job {
 }
 
 pub(crate) fn run_matlab(directory: &Path, request: &serde_json::Value) -> Result<(), String> {
-    let matlab = detect_matlab().ok_or("未检测到 MATLAB，请在设置的工具链页检查安装。")?;
-    let pivlab = detect_pivlab().ok_or("未检测到兼容的 PIVlab，请在设置的工具链页检查安装。")?;
+    run_matlab_worker(directory, request).map_err(|error| error.message)
+}
+
+pub(crate) struct MatlabFailure {
+    pub(crate) message: String,
+    code: Option<i32>,
+}
+
+impl MatlabFailure {
+    pub(crate) fn heap_corruption(&self) -> bool {
+        cfg!(windows) && self.code == Some(0xc000_0374_u32 as i32)
+    }
+}
+
+impl From<String> for MatlabFailure {
+    fn from(message: String) -> Self { Self { message, code: None } }
+}
+
+pub(crate) fn run_matlab_worker(directory: &Path, request: &serde_json::Value) -> Result<(), MatlabFailure> {
+    let matlab = detect_matlab().ok_or_else(|| "未检测到 MATLAB，请在设置的工具链页检查安装。".to_owned())?;
+    let pivlab = detect_pivlab().ok_or_else(|| "未检测到兼容的 PIVlab，请在设置的工具链页检查安装。".to_owned())?;
     fs::write(directory.join("request.json"), request.to_string())
         .map_err(|error| error.to_string())?;
-    fs::write(
-        directory.join("jasmine_preprocess.m"),
-        include_str!("jasmine_preprocess.m").trim_start_matches('\u{feff}'),
-    )
-    .map_err(|error| error.to_string())?;
+    for (name, source) in [
+        ("jasmine_preprocess.m", include_str!("jasmine_preprocess.m")),
+        ("jasmine_read_piv_pixels.m", include_str!("jasmine_read_piv_pixels.m")),
+    ] {
+        fs::write(directory.join(name), source.trim_start_matches('\u{feff}'))
+            .map_err(|error| error.to_string())?;
+    }
     let mut command = hidden_command(&matlab);
     command.current_dir(directory)
         .env("JASMINE_PIVLAB_ROOT", pivlab)
         .env("JASMINE_PIV_JOB", directory)
-        .args([
-            "-nosplash",
-            "-logfile",
-            "matlab.log",
+        .args(["-nosplash", "-logfile", "matlab.log"]);
+    let output = if request.get("analysis").is_some() {
+        #[cfg(windows)]
+        command.args(["-wait", "-noFigureWindows"]);
+        command.args(["-batch", "cd(getenv('JASMINE_PIV_JOB')); jasmine_preprocess"]).output()
+    } else {
+        command.args([
             "-r",
             r"try; cd(getenv('JASMINE_PIV_JOB')); jasmine_preprocess; exit(0); catch err; fprintf(2,'%s\n',getReport(err,'extended','hyperlinks','off')); exit(1); end",
         ]);
-    let output = matlab_desktop::output(&mut command)
-        .map_err(|error| format!("无法运行 MATLAB：{error}"))?;
+        matlab_desktop::output(&mut command)
+    }.map_err(|error| format!("无法运行 MATLAB：{error}"))?;
     if !output.status.success() {
         let log = fs::read_to_string(directory.join("matlab.log"))
             .unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned());
@@ -160,11 +184,10 @@ pub(crate) fn run_matlab(directory: &Path, request: &serde_json::Value) -> Resul
             .take(12)
             .collect();
         tail.reverse();
-        return Err(format!(
-            "PIVlab 处理失败（{}）\n{}",
-            output.status,
-            tail.join("\n")
-        ));
+        return Err(MatlabFailure {
+            message: format!("PIVlab 处理失败（{}）\n{}", output.status, tail.join("\n")),
+            code: output.status.code(),
+        });
     }
     Ok(())
 }

@@ -1,0 +1,161 @@
+#!MC 1410
+# 2D plotting style exported from instant_vorticity_moving_vectors_pixel.lpk.
+$!SetStyleBase Factory
+$!PlotType  = Cartesian2D
+$!FrameLayout
+  ShowHeader = No
+  HeaderColor = Red
+  XYPos
+    {
+    X = 1
+    Y = 0.25
+    }
+  Width = 9
+  Height = 8
+$!ActiveFieldMaps  =  [1]
+$!GlobalContour  1
+  Var = 'vorticity'
+  ColorMapName = 'Diverging - Blue/Red'
+  DefNumLevels = 13
+  Legend
+    {
+    Show = Yes
+    XYPos
+      {
+      X = 98.5
+      Y = 81.082
+      }
+    }
+  ColorCutoff
+    {
+    RangeMin = 0.0029977895275
+    RangeMax = 0.102951955043
+    }
+  ColorMapFilter
+    {
+    ColorMapDistribution = Continuous
+    ContinuousColor
+      {
+      CMin = -0.09
+      CMax = 0.09
+      }
+    }
+$!ContourLevels New
+  ContourGroup = 1
+  RawData
+13
+-0.09
+-0.075
+-0.06
+-0.045
+-0.03
+-0.015
+0
+0.015
+0.03
+0.045
+0.06
+0.075
+0.09
+$!GlobalTwoDVector
+  UVar = 'u'
+  VVar = 'v'
+  RelativeLength = 10
+$!Blanking
+  Value
+    {
+    Include = Yes
+    Constraint 1
+      {
+      Include = Yes
+      RelOp = GreaterThan
+      VarA = 'isNaN'
+      }
+    }
+$!FieldMap  [1]
+  Mesh
+    {
+    Color = Black
+    }
+  Contour
+    {
+    ContourType = Flood
+    Color = Black
+    UseLightingEffect = Yes
+    }
+  Vector
+    {
+    Color = Black
+    }
+  Scatter
+    {
+    Color = Black
+    }
+  Shade
+    {
+    Color = Custom2
+    }
+  EdgeLayer
+    {
+    Show = Yes
+    Color = Black
+    LineThickness = 0.1
+    }
+  Points
+    {
+    PointsToPlot = SurfaceNodes
+    }
+  Surfaces
+    {
+    SurfacesToPlot = KPlanes
+    IRange
+      {
+      Max = 1
+      }
+    }
+  VolumeMode
+    {
+    VolumeObjectsToPlot
+      {
+      ShowIsosurfaces = No
+      ShowSlices = No
+      ShowStreamtraces = No
+      }
+    }
+  Effects
+    {
+    LightingEffect = Gouraud
+    }
+$!TwoDAxis
+  XDetail
+    {
+    Var = 'x'
+    }
+  YDetail
+    {
+    Var = 'y'
+    }
+$!TwoDAxis
+  DepXToYRatio = 1
+$!TwoDAxis
+  XDetail
+    {
+    RangeMin = 228
+    RangeMax = 1797.3127597402597075
+    GRSpacing = 500
+    }
+$!TwoDAxis
+  YDetail
+    {
+    RangeMin = 16
+    RangeMax = 1448.1431999999999789
+    IsReversed = Yes
+    GRSpacing = 200
+    }
+$!FieldLayers
+  ShowMesh = No
+  ShowContour = Yes
+  ShowEdge = No
+$!StreamtraceLayers
+  Show = No
+$!SetStyleBase Config

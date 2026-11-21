@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { Suspense, useEffect, useState } from 'react'
 import { Aperture, Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
+import { version } from '../package.json'
 import { Conditions } from './pages/Conditions'
 import { useConditions } from './pages/useConditions'
 import { Experiment } from './pages/ExperimentPreparation'
@@ -117,7 +118,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
     <footer className="statusbar">
       <span><span className="status-dot" />就绪</span>
       <span title={experiment.activeExperiment?.root}>当前实验 <b>{experiment.activeExperiment?.date ?? '未选择'}</b></span>
-      <span className="status-end">Jasmine White <b>v2.0.0</b></span>
+      <span className="status-end">Jasmine White <b>v{version}</b></span>
     </footer>
   </div>
 }

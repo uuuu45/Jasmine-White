@@ -12,6 +12,7 @@ mod pivlab;
 mod pivlab_config;
 mod pivlab_calculation;
 mod plugins;
+mod tecplot_batch;
 mod tecplot_config;
 mod toolchain;
 mod video;
@@ -32,6 +33,8 @@ fn main() {
             tecplot_config::inspect_tecplot_paths,
             tecplot_config::load_tecplot_configuration,
             tecplot_config::save_tecplot_configuration,
+            tecplot_batch::inspect_workbench_cases,
+            tecplot_batch::run_tecplot_case,
             pivlab_config::load_piv_configuration,
             pivlab_config::save_piv_configuration,
             mask_editor::edit_mask_geometry,
@@ -40,6 +43,8 @@ fn main() {
             restart_workstation,
             piv_batch::pause_piv_batch,
             piv_batch::inspect_piv_batch,
+            piv_batch::recover_matlab_batches,
+            piv_batch::reset_piv_case,
             activate_workstation,
             plugins::python_preprocessing::preview_matlab_preprocessing,
             pivlab_calculation::load_piv_calculation,
@@ -57,6 +62,10 @@ fn main() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let Ok(_tecplot) = tecplot_batch::TECPLOT_JOB.try_lock() else {
+                    api.prevent_close();
+                    return;
+                };
                 if piv_checkpoint::pause_for_close().unwrap_or(false) {
                     api.prevent_close();
                     let window = window.clone();
@@ -74,6 +83,7 @@ fn main() {
 #[tauri::command]
 fn restart_workstation(app: tauri::AppHandle) -> Result<(), String> {
     let busy = "有任务正在运行，请等待完成后重启。";
+    let _tecplot = tecplot_batch::TECPLOT_JOB.try_lock().map_err(|_| busy)?;
     let _piv = pivlab::PIV_JOB.try_lock().map_err(|_| busy)?;
     let _video = video::EXPORT.try_lock().map_err(|_| busy)?;
     app.request_restart();

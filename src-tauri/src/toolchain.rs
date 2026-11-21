@@ -179,17 +179,21 @@ pub(crate) fn detect_matlab() -> Option<PathBuf> {
     )
 }
 
+pub(crate) fn detect_tecplot() -> Option<PathBuf> {
+    installed_exe(
+        "Tecplot",
+        "tec360.exe",
+        registry_paths(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\tec360.exe"),
+    )
+}
+
 fn detect() -> Toolchain {
     Toolchain {
         matlab: detect_matlab(),
         pivlab: detect_pivlab(),
         python: detect_python(),
         mask_editor: detect_mask_python(),
-        tecplot: installed_exe(
-            "Tecplot",
-            "tec360.exe",
-            registry_paths(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\tec360.exe"),
-        ),
+        tecplot: detect_tecplot(),
     }
 }
 

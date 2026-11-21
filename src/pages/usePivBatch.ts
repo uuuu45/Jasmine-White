@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { analyzeImages, pausePivBatch, supportsCheckpoint, type AnalysisPhase, type AnalysisProgress, type BatchConfiguration, type AnalysisResult, type PivEngine } from '../plugins/python-piv-preview'
+import { analyzeImages, pausePivBatch, recoverMatlabBatches, resetPivCase, supportsCheckpoint, type AnalysisPhase, type AnalysisProgress, type BatchConfiguration, type AnalysisResult, type PivEngine } from '../plugins/python-piv-preview'
 import type { Trial } from './CalculationCanvas'
+import { samplePhaseTiming, type PhaseTiming } from './pivBatchEta'
 import type { Preprocessing } from './usePivlab'
+import type { WorkbenchMode, WorkbenchStage } from './workbenchPlan'
+import { renderTecplotCase, type TecplotProgress, type TecplotResult } from './workbenchTecplot'
 
 export const phaseLabels = {
   read: '读取序列', background: '计算背景', preprocess: '图像预处理', analysis: 'PIV 矢量计算', fftSession: '保存 FFT Session',
@@ -16,58 +19,112 @@ export function stepPercent(step?: PhaseProgress) {
 
 export const jobLabels = { waiting: '等待中', running: '运行中', paused: '已暂停', done: '已完成', error: '失败', cancelled: '已取消' }
 type Input = { name: string; images: number }
+type RunInput = Input & { stage: WorkbenchStage; datPath?: string; datCount?: number }
 export type BatchJob = Input & {
   id: string
+  engine: PivEngine
   status: keyof typeof jobLabels
   started?: number
   elapsed?: number
   steps: Partial<Record<AnalysisPhase, PhaseProgress>>
+  phaseTiming?: Partial<Record<AnalysisPhase, PhaseTiming>>
   activePhase?: AnalysisPhase
+  mode?: WorkbenchMode
+  stage?: WorkbenchStage
+  datPath?: string
+  datCount?: number
+  tecplotProgress?: TecplotProgress
+  tecplot?: TecplotResult
   preview?: Trial
   result?: Omit<AnalysisResult, 'format'> & { format?: AnalysisResult['format'] }
+  sessions?: Partial<NonNullable<AnalysisResult['sessions']>>
   configuration?: BatchConfiguration
+  preprocessing: Preprocessing
+  preprocessingPath?: string
+  recovered?: boolean
   error?: string
   log: string[]
 }
 
-function recordProgress(job: BatchJob, { phase, completed, total, skipped }: AnalysisProgress): BatchJob {
+function timestamped(message: string) {
+  const timestamp = new Date().toLocaleString('sv-SE', { hour12: false })
+  return message.split(/\r?\n/).filter(Boolean).map(line => `[${timestamp}] ${line}`)
+}
+
+function recordProgress(job: BatchJob, { phase, completed, total, skipped, outputPath }: AnalysisProgress, receivedAt?: number): BatchJob {
   if (!Object.hasOwn(phaseLabels, phase)) return job
   // A resumed run can report earlier stages whose outputs are already on disk.
   const activePhase = !skipped && (!job.activePhase || phases.indexOf(phase) >= phases.indexOf(job.activePhase))
     ? phase : job.activePhase
-  const label = phaseLabels[phase]
+  const sessionKey = phase === 'fftSession' ? 'fft' : phase === 'session' ? 'imageValidation' : undefined
+  const addedSession = outputPath && sessionKey && job.sessions?.[sessionKey] !== outputPath
+  const step = job.steps[phase]
+  const finished = total > 0 && completed >= total
+  const wasFinished = step && step.total > 0 && step.completed >= step.total
+  const message = addedSession ? `${phaseLabels[phase]}：${outputPath}`
+    : skipped && !step ? `${phaseLabels[phase]}（跳过）`
+      : !skipped && finished && !wasFinished ? `${phaseLabels[phase]}（完成）`
+        : !skipped && activePhase === phase && !step ? `${phaseLabels[phase]}（开始）` : undefined
   return {
     ...job, activePhase,
     steps: { ...job.steps, [phase]: { completed, total, skipped } },
-    log: !skipped && activePhase === phase && !job.log.includes(label) ? [...job.log, label] : job.log,
+    phaseTiming: receivedAt === undefined ? job.phaseTiming : {
+      ...job.phaseTiming, [phase]: samplePhaseTiming(job.phaseTiming?.[phase], { completed, total, skipped }, receivedAt),
+    },
+    sessions: addedSession && sessionKey ? { ...job.sessions, [sessionKey]: outputPath } : job.sessions,
+    log: message ? [...job.log, ...timestamped(message)] : job.log,
   }
 }
 
-type Execution = { root: string; engine: PivEngine; preprocessing: Preprocessing; preprocessingPath?: string; jobs: BatchJob[] }
-type History = Record<string, Execution>
-const storageKey = 'jasmine-white.piv-batch.v1'
+type ExperimentJobs = { jobs: BatchJob[]; queue: string[] }
+type History = Record<string, ExperimentJobs>
+type LegacyExecution = Pick<BatchJob, 'engine' | 'preprocessing' | 'preprocessingPath'> & { jobs: BatchJob[] }
+const emptyHistory: ExperimentJobs = { jobs: [], queue: [] }
+const storageKey = 'jasmine-white.piv-batch.v2'
+const newRunId = () => crypto.randomUUID().replaceAll('-', '')
+
+function queueJobs({ jobs, queue }: ExperimentJobs) {
+  const byId = new Map(jobs.map(job => [job.id, job]))
+  return queue.map(id => byId.get(id)).filter((job): job is BatchJob => !!job && (job.status === 'waiting' || job.status === 'paused'))
+}
+
+function restoreJob(job: BatchJob): BatchJob {
+  const interrupted = job.status === 'running'
+  const saved = job.stage === 'tecplot' || supportsCheckpoint(job.engine)
+  const error = interrupted && job.stage === 'tecplot' ? '上次出图中断，可从 Tecplot 重新开始。'
+    : interrupted && !saved ? '上次运行已中断，此引擎组合需要重新运行本工况。' : job.error
+  return {
+    ...job, error,
+    status: interrupted ? saved ? 'paused' : 'error' : job.status,
+    started: interrupted ? undefined : job.started,
+    phaseTiming: undefined,
+    activePhase: job.activePhase && Object.hasOwn(phaseLabels, job.activePhase) ? job.activePhase : undefined,
+    steps: Object.fromEntries(Object.entries(job.steps ?? {}).filter(([phase]) => Object.hasOwn(phaseLabels, phase))),
+  }
+}
 
 function restore(): History {
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) ?? '{}') as History
-    return Object.fromEntries(Object.entries(saved).filter(([, execution]) => execution?.engine && supportsCheckpoint(execution.engine)
-      && execution.preprocessing && Array.isArray(execution.jobs)).map(([root, execution]) => [root, {
-        ...execution, jobs: execution.jobs.map(job => ({
-          ...job,
-          status: job.status === 'running' ? 'paused' : job.status,
-          started: job.status === 'running' ? undefined : job.started,
-          activePhase: job.activePhase && Object.hasOwn(phaseLabels, job.activePhase) ? job.activePhase : undefined,
-          steps: Object.fromEntries(Object.entries(job.steps ?? {}).filter(([phase]) => Object.hasOwn(phaseLabels, phase))),
-        })),
-      }]))
+    const stored = localStorage.getItem(storageKey)
+    if (stored) {
+      const saved = JSON.parse(stored) as History
+      return Object.fromEntries(Object.entries(saved).filter(([, entry]) => Array.isArray(entry?.jobs) && Array.isArray(entry.queue))
+        .map(([root, entry]) => [root, { jobs: entry.jobs.filter(job => job?.engine && job.preprocessing).map(restoreJob), queue: entry.queue }]))
+    }
+    const legacy = JSON.parse(localStorage.getItem('jasmine-white.piv-batch.v1') ?? '{}') as Record<string, LegacyExecution>
+    return Object.fromEntries(Object.entries(legacy).filter(([, entry]) => entry?.engine && entry.preprocessing && Array.isArray(entry.jobs))
+      .map(([root, entry]) => {
+        const jobs = entry.jobs.map(job => restoreJob({ ...job, engine: entry.engine,
+          preprocessing: job.preprocessing ?? entry.preprocessing, preprocessingPath: entry.preprocessingPath }))
+        return [root, { jobs, queue: jobs.filter(job => job.status === 'waiting' || job.status === 'paused').map(job => job.id) }]
+      }))
   } catch { return {} }
 }
 
 function persist(history: History) {
   try {
-    const saved = Object.fromEntries(Object.entries(history).filter(([, run]) => supportsCheckpoint(run.engine)
-      && run.jobs.some(job => ['waiting', 'running', 'paused'].includes(job.status)))
-      .map(([root, run]) => [root, { ...run, jobs: run.jobs.map(job => ({ ...job, preview: undefined })) }]))
+    const saved = Object.fromEntries(Object.entries(history)
+      .map(([root, entry]) => [root, { ...entry, jobs: entry.jobs.map(job => ({ ...job, preview: undefined, phaseTiming: undefined, log: job.log.slice(-200) })) }]))
     localStorage.setItem(storageKey, JSON.stringify(saved))
   } catch { /* The per-case checkpoint remains on disk. */ }
 }
@@ -80,10 +137,54 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
   const [cancelling, setCancelling] = useState(false)
   const [pausing, setPausing] = useState(false)
   const [pauseError, setPauseError] = useState('')
+  const [resetting, setResetting] = useState(false)
+  const resettingRef = useRef(false)
+  const [scan, setScan] = useState({ root: '', error: '' })
   const running = useRef(false)
   const cancel = useRef(false)
   const pause = useRef(false)
   const current = useRef<BatchJob | undefined>(undefined)
+
+  useEffect(() => {
+    if (!root || busy || resetting) return
+    let disposed = false
+    void recoverMatlabBatches(root).then(batches => {
+      if (disposed || running.current || resettingRef.current) return
+      if (batches.length) {
+        const known = stored.current[root] ?? emptyHistory
+        const jobs = [...known.jobs]
+        const queue = [...known.queue]
+        for (const { name, id, images, preprocessing, paused, progress, error } of batches) {
+          const index = jobs.findIndex(job => job.name === name)
+          const existing = jobs[index]
+          if (existing && (existing.stage === 'tecplot' || existing.id !== id
+            || !['error', 'paused', 'running'].includes(existing.status))) continue
+          const message = paused ? '已从磁盘恢复暂停断点。' : '上次 MATLAB 任务未完成，已从磁盘恢复断点。'
+          const initial: BatchJob = existing ?? { name, id, images, preprocessing, recovered: true, engine: { python: false, pythonPreprocessing: false },
+            status: paused ? 'paused' : 'error', error: paused ? undefined : error ?? message, steps: {},
+            log: timestamped(error ? `${message}\n${error}` : message) }
+          const resumed = progress.reduce((job, step) => {
+            const previous = job.steps[step.phase]
+            return !previous || previous.completed <= step.completed ? recordProgress(job, step) : job
+          }, initial)
+          const job = { ...resumed, elapsed: Math.max(initial.elapsed ?? 0, ...progress.map(step => step.elapsedSeconds)) }
+          if (existing) jobs[index] = job
+          else {
+            jobs.push(job)
+            if (paused) queue.push(id)
+          }
+        }
+        const updated = { ...stored.current, [root]: { jobs, queue } }
+        stored.current = updated
+        setHistory(updated)
+        persist(updated)
+      }
+      setScan({ root, error: '' })
+    }).catch(error => {
+      if (!disposed) setScan({ root, error: `无法扫描 MATLAB 断点：${String(error)}` })
+    })
+    return () => { disposed = true }
+  }, [root, busy, resetting])
 
   useEffect(() => {
     if (!busy) return
@@ -91,15 +192,15 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     return () => window.clearInterval(timer)
   }, [busy])
 
-  function save(key: string, change: (previous?: Execution) => Execution, durable = false) {
-    const updated = { ...stored.current, [key]: change(stored.current[key]) }
+  function save(key: string, change: (previous: ExperimentJobs) => ExperimentJobs, durable = false) {
+    const updated = { ...stored.current, [key]: change(stored.current[key] ?? emptyHistory) }
     stored.current = updated
     setHistory(updated)
     if (durable) persist(updated)
   }
 
-  async function execute(execution: Execution) {
-    if (running.current) return
+  async function execute(root: string, jobs: BatchJob[], matlabWorkers: number) {
+    if (running.current || resettingRef.current || !jobs.length) return
     running.current = true
     cancel.current = false
     pause.current = false
@@ -107,31 +208,46 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     setPausing(false)
     setPauseError('')
     setBusy(true)
-    const { root, engine, preprocessing } = execution
     let exported = false
-    save(root, () => execution, true)
-    function update(name: string, change: (job: BatchJob) => BatchJob, durable = false) {
-      save(root, previous => {
-        const run = previous ?? execution
-        return { ...run, jobs: run.jobs.map(job => job.name === name ? change(job) : job) }
-      }, durable)
+    function update(id: string, change: (job: BatchJob) => BatchJob, durable = false) {
+      save(root, previous => ({ ...previous, jobs: previous.jobs.map(job => job.id === id ? change(job) : job) }), durable)
     }
     try {
-      for (const job of execution.jobs) {
+      for (const job of jobs) {
         if (cancel.current || pause.current) break
-        if (job.status !== 'waiting' && job.status !== 'paused') continue
-        const { name, images, id } = job
+        const { name, images, id, engine, preprocessing } = job
         const started = Date.now()
         setNow(started)
         current.current = job
-        update(name, previous => ({ ...previous, started, status: 'running', error: undefined,
-          log: [...previous.log, job.status === 'paused' ? '继续计算' : images.toLocaleString() + ' 张图像'] }), true)
+        update(id, previous => ({ ...previous, started, status: 'running', error: undefined, phaseTiming: undefined,
+          log: [...previous.log, ...timestamped(job.stage === 'tecplot' ? '进入 Tecplot 出图阶段'
+            : job.status === 'waiting' ? images.toLocaleString() + ' 张图像' : '从已保存进度继续计算')] }), true)
         const elapsed = () => (job.elapsed ?? 0) + (Date.now() - started) / 1000
+        async function runTecplot(datPath: string, datCount: number) {
+          current.current = { ...job, stage: 'tecplot', datPath, datCount }
+          update(id, previous => ({ ...previous, stage: 'tecplot', datPath, datCount,
+            tecplotProgress: undefined }), true)
+          const result = await renderTecplotCase(root, name, datPath, event => {
+            update(id, previous => ({ ...previous, tecplotProgress: event,
+              log: event.message ? [...previous.log, ...timestamped(event.message)] : previous.log,
+            }))
+          })
+          exported = true
+          update(id, previous => ({ ...previous, started: undefined, status: 'done',
+            tecplot: result, elapsed: elapsed(),
+            log: [...previous.log, ...timestamped(`Tecplot 已导出 ${result.files.toLocaleString()} 个文件`)] }), true)
+        }
         try {
-          const result = await analyzeImages(engine, root, name, images, preprocessing, id, progress => {
-            update(name, previous => {
+          if (job.stage === 'tecplot') {
+            if (!job.datPath) throw new Error('缺少可供 Tecplot 使用的 DAT 目录。')
+            await runTecplot(job.datPath, job.datCount ?? 0)
+            continue
+          }
+          const result = await analyzeImages(engine, root, name, images, preprocessing, id, matlabWorkers, progress => {
+            update(id, previous => {
               if (previous.status !== 'running') return previous
               if (progress.phase === 'configuration') return { ...previous, configuration: progress.configuration }
+              if (progress.phase === 'notice') return { ...previous, log: [...previous.log, ...timestamped(progress.message)] }
               if (progress.phase === 'sample') {
                 const preview = progress.preview
                 const configuration = previous.configuration
@@ -145,33 +261,39 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
                   maskPresent: preview.masks.length > 0,
                 } } }
               }
-              return recordProgress(previous, progress)
-            })
+              return recordProgress(previous, progress, performance.now())
+            }, 'outputPath' in progress && Boolean(progress.outputPath) || progress.phase === 'notice')
           })
           if ('paused' in result) {
             pause.current = true
-            update(name, previous => ({ ...previous, started: undefined, status: 'paused', elapsed: elapsed(),
-              log: [...previous.log, '已保存断点'] }), true)
+            update(id, previous => ({ ...previous, started: undefined, status: 'paused', elapsed: elapsed(),
+              log: [...previous.log, ...timestamped('已保存断点')] }), true)
           } else {
             exported = true
-            update(name, previous => ({ ...previous, started: undefined, status: 'done', result, elapsed: elapsed(),
-              log: [...previous.log, '已导出 ' + result.pairs.toLocaleString() + ' 个 Tecplot DAT 文件'] }), true)
+            update(id, previous => ({ ...previous, result,
+              log: [...previous.log, ...timestamped('已导出 ' + result.pairs.toLocaleString() + ' 个 Tecplot DAT 文件')] }), true)
+            if (job.mode === 'chain') {
+              if (pause.current) {
+                update(id, previous => ({ ...previous, started: undefined, status: 'paused', elapsed: elapsed(),
+                  stage: 'tecplot', datPath: result.path, datCount: result.pairs }), true)
+              } else {
+                await runTecplot(result.path, result.pairs)
+              }
+            } else {
+              update(id, previous => ({ ...previous, started: undefined, status: 'done', elapsed: elapsed() }), true)
+            }
           }
         } catch (failure) {
           const error = String(failure)
-          const recoverable = supportsCheckpoint(engine) && (job.status === 'paused' || pause.current)
-          if (recoverable) pause.current = true
-          update(name, previous => ({ ...previous, started: undefined, status: recoverable ? 'paused' : 'error',
-            error, elapsed: elapsed(), log: [...previous.log, error] }), true)
-        }
-        current.current = undefined
+          update(id, previous => ({ ...previous, started: undefined, status: 'error',
+            error, elapsed: elapsed(), log: [...previous.log, ...timestamped(error)] }), true)
+        } finally { current.current = undefined }
       }
     } finally {
       if (cancel.current) {
-        save(root, previous => {
-          const run = previous ?? execution
-          return { ...run, jobs: run.jobs.map(job => job.status === 'waiting' ? { ...job, status: 'cancelled' } : job) }
-        }, true)
+        const activeIds = new Set(jobs.map(job => job.id))
+        save(root, previous => ({ queue: previous.queue.filter(id => !activeIds.has(id)), jobs: previous.jobs.map(job =>
+          activeIds.has(job.id) && job.status === 'waiting' ? { ...job, status: 'cancelled' } : job) }), true)
       }
       current.current = undefined
       running.current = false
@@ -182,16 +304,39 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     }
   }
 
-  function run(cases: Input[], preprocessing: Preprocessing, engine: PivEngine, preprocessingPath?: string) {
-    if (!root || !cases.length) return
-    return execute({ root, engine, preprocessing, preprocessingPath, jobs: cases.map(item => ({
-      ...item, id: crypto.randomUUID().replaceAll('-', ''), status: 'waiting', steps: {}, log: [],
-    })) })
+  function run(cases: RunInput[], mode: WorkbenchMode, preprocessing: Preprocessing, engine: PivEngine, matlabWorkers: number, preprocessingPath?: string) {
+    if (!root || running.current || resettingRef.current || !cases.length) return
+    const known = new Map(stored.current[root]?.jobs.map(job => [job.name, job]))
+    const jobs = cases.flatMap<BatchJob>(item => {
+      const previous = known.get(item.name)
+      if (previous?.status === 'running') return []
+      if (item.stage === 'piv' && previous?.stage !== 'tecplot') {
+        if (previous?.status === 'done' && mode === 'piv') return []
+        if (previous?.status === 'waiting' || previous?.status === 'paused') {
+          return [{ ...previous, mode, stage: 'piv' }]
+        }
+        if (previous?.status === 'error') {
+          if (supportsCheckpoint(previous.engine)) return [{ ...previous, mode, stage: 'piv' }]
+          return [{ ...item, mode, images: previous.images, engine: previous.engine, preprocessing: previous.preprocessing,
+            preprocessingPath: previous.preprocessingPath, id: newRunId(), status: 'waiting', steps: {}, log: [] }]
+        }
+      }
+      const priorResult = item.stage === 'tecplot' && item.datPath === previous?.result?.path ? previous?.result : undefined
+      return [{ ...item, mode, engine, preprocessing, preprocessingPath, id: newRunId(), result: priorResult,
+        status: 'waiting', steps: {}, log: [] }]
+    })
+    if (!jobs.length) return
+    const names = new Set(jobs.map(job => job.name))
+    save(root, previous => ({
+      jobs: [...previous.jobs.filter(job => !names.has(job.name)), ...jobs],
+      queue: [...jobs.map(job => job.id), ...queueJobs(previous).filter(job => !names.has(job.name)).map(job => job.id)],
+    }), true)
+    return execute(root, jobs, matlabWorkers)
   }
 
   async function pauseCurrent() {
     const active = current.current
-    if (!active || pause.current) return
+    if (!active || active.stage === 'tecplot' || !supportsCheckpoint(active.engine) || pause.current) return
     pause.current = true
     setPauseError('')
     setPausing(true)
@@ -205,22 +350,41 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     }
   }
 
-  function resume() {
-    const execution = stored.current[root]
-    if (execution && supportsCheckpoint(execution.engine)) return execute(execution)
+  function resume(matlabWorkers: number, mode: WorkbenchMode) {
+    return execute(root, queueJobs(stored.current[root] ?? emptyHistory).filter(job => (job.mode ?? 'piv') === mode), matlabWorkers)
   }
 
-  function cancelRemaining() {
-    if (running.current) {
-      cancel.current = true
-      setCancelling(true)
-    } else if (stored.current[root]) {
-      save(root, previous => ({ ...previous!, jobs: previous!.jobs.map(job =>
-        job.status === 'paused' || job.status === 'waiting' ? { ...job, status: 'cancelled' } : job) }), true)
+  async function reset(name: string) {
+    if (!root || running.current || resettingRef.current) return
+    resettingRef.current = true
+    setResetting(true)
+    try {
+      await resetPivCase(root, name)
+      save(root, previous => ({
+        queue: previous.queue.filter(id => !previous.jobs.some(job => job.id === id && job.name === name)),
+        jobs: previous.jobs.filter(job => job.name !== name),
+      }), true)
+      void refreshPublished(root)
+    } finally {
+      resettingRef.current = false
+      setResetting(false)
     }
   }
 
-  return { execution: history[root], busy, now, run, pauseCurrent, pausing, pauseError, resume, cancelling, cancelRemaining }
+  function cancelRemaining() {
+    if (resettingRef.current) return
+    if (running.current) {
+      cancel.current = true
+      setCancelling(true)
+    } else if (!running.current && stored.current[root]) {
+      save(root, previous => ({ queue: [], jobs: previous.jobs.map(job =>
+        previous.queue.includes(job.id) && (job.status === 'paused' || job.status === 'waiting') ? { ...job, status: 'cancelled' } : job) }), true)
+    }
+  }
+
+  const records = history[root] ?? emptyHistory
+  return { jobs: records.jobs, pendingJobs: queueJobs(records), busy, now, run, pauseCurrent, pausing, pauseError, resume, reset, resetting, cancelling, cancelRemaining,
+    recovering: Boolean(root && scan.root !== root), recoveryError: scan.root === root ? scan.error : '' }
 }
 
 export type PivBatchModel = ReturnType<typeof usePivBatch>

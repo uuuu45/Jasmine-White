@@ -1,5 +1,7 @@
 function paused = jasmine_save_sessions(request,roi,maskPositions,imageSize,x,y,pairCount,stride,background,shouldPause,emit,stage)
 sessionDir = fullfile(request.destination,'session');
+outputDir = sessionDir;
+if isfield(request,'sessionOutput'), outputDir = request.sessionOutput; end
 names = {'01_fft_session.mat','02_image_validation_session.mat'};
 phase = 'session';
 selected = 1:2;
@@ -7,13 +9,14 @@ if nargin == 12
     selected = stage;
     if stage == 1, phase = 'fftSession'; end
 end
-published = cellfun(@(name) isfile(fullfile(sessionDir,name)),names);
+published = cellfun(@(name) isfile(fullfile(outputDir,name)),names);
 emit(phase,nnz(published(selected)),numel(selected));
 paused = false;
 if all(published(selected)), return; end
 paused = shouldPause();
 if paused, return; end
 makeDirectory(sessionDir);
+makeDirectory(outputDir);
 
 % Native startup writes its settings in the working directory.
 guiDir = fullfile(request.destination,'session-ui');
@@ -97,7 +100,7 @@ for stage = selected
     gui.put('jasmine_stage',stage);
     gui.put('resultslist',cell(15,pairCount));
 
-    destination = fullfile(sessionDir,names{stage});
+    destination = fullfile(outputDir,names{stage});
     pending = fullfile(sessionDir,[names{stage} '.pending.mat']);
     if ~isfile(pending)
         template = fullfile(sessionDir,[names{stage} '.template.mat']);
