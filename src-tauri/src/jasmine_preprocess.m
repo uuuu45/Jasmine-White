@@ -44,8 +44,8 @@ progressAt = -inf;
 if settings.background_mode ~= 0 && ~prepared
     if prepareBackground(), return; end
 elseif batch && prepared && settings.background_mode ~= 0
-    background{1} = readPixelFile(fullfile(request.prepared,'background-0.pixels'));
-    background{2} = readPixelFile(fullfile(request.prepared,sprintf('background-%d.pixels',settings.pairing_mode)));
+    background{1} = jasmine_read_piv_pixels(fullfile(request.prepared,'background-0.pixels'));
+    background{2} = jasmine_read_piv_pixels(fullfile(request.prepared,sprintf('background-%d.pixels',settings.pairing_mode)));
 elseif (batch || prepareOnly) && ~prepared
     emit('background', 0, count, true);
 end
@@ -81,7 +81,7 @@ elseif batch
         if prepareSelected(preparedDirectory,1,request.analysisImages), return; end
     end
     jasmine_batch_vectors(request, settings.pairing_mode, request.analysisImages, roirect, ...
-        maskPositions, @readBatchFrame, @emit, started, @pauseRequested, @publishPause, background);
+        maskPositions, preparedDirectory, image_size, @emit, started, @pauseRequested, @publishPause, background);
 elseif trial
     [A, rawA] = prepareFrame(request.firstFrame);
     [B, rawB] = prepareFrame(request.firstFrame + 1);
@@ -311,29 +311,7 @@ function complete = isCompletePrepared(directory,index)
 end
 
 function frame = readPrepared(index)
-    frame = readPixelFile(fullfile(request.prepared,sprintf('%08d.pixels',index)));
-end
-
-function frame = readBatchFrame(index)
-    frame = readPixelFile(fullfile(preparedDirectory,sprintf('%08d.pixels',index)));
-    if ~isempty(image_size)
-        assert(isequal(size(frame),image_size), ...
-            'JasmineWhite:ROI', 'ROI image size differs from source frame %d.',index);
-    end
-end
-
-function frame = readPixelFile(path)
-    types = {'uint8','uint16','single','double'};
-    file = fopen(path, 'r','ieee-le');
-    assert(file >= 0, 'JasmineWhite:Input', 'Prepared pixels are missing: %s',path);
-    closeFile = onCleanup(@() fclose(file));
-    header = fread(file,3,'uint32')';
-    assert(numel(header) == 3 && all(header > 0) && header(3) <= numel(types), ...
-        'JasmineWhite:Input', 'Invalid prepared frame header.');
-    [pixels,length] = fread(file,prod(header(1:2)),['*' types{header(3)}]);
-    assert(length == prod(header(1:2)) && isempty(fread(file,1,'uint8')), ...
-        'JasmineWhite:Input', 'Incomplete prepared frame.');
-    frame = reshape(pixels,header(2),header(1)).';
+    frame = jasmine_read_piv_pixels(fullfile(request.prepared,sprintf('%08d.pixels',index)));
 end
 
 function writePreview(frame,kind,index)
@@ -351,12 +329,13 @@ function writePreview(frame,kind,index)
     fprintf(file,'%s',jsonencode(struct('width',width,'height',height,'histogram',histogram)));
 end
 
-function emit(phase, completed, total, skipped)
-    file = fopen(progressFile, 'a');
+function emit(phase, completed, total, skipped, message)
+    file = fopen(progressFile, 'a', 'n', 'UTF-8');
     assert(file >= 0, 'JasmineWhite:Output', 'Unable to write progress.');
     closeFile = onCleanup(@() fclose(file));
     event = struct('phase',phase,'completed',completed,'total',total,'elapsedSeconds',toc(started));
-    if nargin == 4 && skipped, event.skipped = true; end
+    if nargin >= 4 && skipped, event.skipped = true; end
+    if nargin == 5, event.message = message; end
     fprintf(file, '%s\n', jsonencode(event));
     drawnow limitrate
 end

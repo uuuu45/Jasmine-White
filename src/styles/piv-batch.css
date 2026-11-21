@@ -70,6 +70,8 @@
 .piv-run-engines dt { color: var(--muted); font-size: 12px; }
 .piv-run-engines dd { font-weight: 650; overflow-wrap: anywhere; }
 
+.piv-run-limits { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px 16px; }
+
 .field.piv-run-limit {
   grid-template-columns: auto 67px;
   align-items: center;
@@ -171,6 +173,15 @@
 .piv-run-list td:last-child { border-radius: 0 5px 5px 0; }
 .piv-run-case { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; }
 .piv-run-case input { flex: none; }
+.piv-run-case-name { display: grid; min-width: 0; justify-items: start; }
+.piv-run-case-name > * { max-width: 100%; }
+.piv-run-case-name small {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+.piv-run-settings-heading select { min-height: 32px; padding-block: 3px; font-size: 13px; }
 
 .piv-run-case-link, .piv-run-status-link {
   min-width: 0;
@@ -219,6 +230,7 @@
 .piv-run-timing { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; margin: 4px 0; }
 .piv-run-timing > strong { font-size: 31px; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .piv-run-timing > span, .piv-run-timing time { font-size: 13px; color: var(--muted); }
+.piv-run-eta { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .piv-run-timing time { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .piv-run-progress {

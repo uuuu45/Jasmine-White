@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 use tauri::WebviewWindow;
@@ -10,13 +11,14 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::{
     conditions::blocking,
-    experiment::directory_exists,
+    experiment::{directory_exists, is_link},
     pivlab::{job_id, JobDirectory},
     pivlab_config::{config_dir, roi_dir},
 };
 
 const PROFILE: &str = "tecplot.json";
 const MAX_JSON_SIZE: u64 = 64 * 1024;
+const TEMPLATE_EXTENSIONS: &[&str] = &["lpk", "lay", "tpl", "sty"];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +46,7 @@ pub async fn choose_tecplot_path(window: WebviewWindow, kind: PathKind, current:
         }
         let picked = match kind {
             PathKind::Input | PathKind::Output => picker.blocking_pick_folder(),
-            PathKind::Template => picker.add_filter("Tecplot 模板", &["lpk", "lay", "tpl"]).blocking_pick_file(),
+            PathKind::Template => picker.add_filter("Tecplot 模板", TEMPLATE_EXTENSIONS).blocking_pick_file(),
             PathKind::Calibration => picker.add_filter("校准 JSON", &["json"]).blocking_pick_file(),
         };
         picked.map(|entry| entry.into_path().map(|path| path.display().to_string())
@@ -52,13 +54,25 @@ pub async fn choose_tecplot_path(window: WebviewWindow, kind: PathKind, current:
     }).await
 }
 
-fn clean_path(value: &str) -> &Path {
+pub(crate) fn clean_path(value: &str) -> &Path {
     Path::new(value.trim().trim_matches('"').trim())
 }
 
 fn file_with_extension(path: &Path, allowed: &[&str]) -> bool {
-    path.is_absolute() && path.is_file() && path.extension().and_then(|ext| ext.to_str())
+    path.is_absolute() && fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        && path.extension().and_then(|ext| ext.to_str())
         .is_some_and(|ext| allowed.iter().any(|option| ext.eq_ignore_ascii_case(option)))
+}
+
+fn valid_template(path: &Path) -> bool {
+    if !file_with_extension(path, TEMPLATE_EXTENSIONS) {
+        return false;
+    }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lpk")) {
+        let mut magic = [0; 4];
+        return fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && &magic == b"#!PK";
+    }
+    true
 }
 
 fn read_json(path: &Path) -> Result<Option<Value>, String> {
@@ -67,7 +81,7 @@ fn read_json(path: &Path) -> Result<Option<Value>, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    if !meta.is_file() || meta.len() > MAX_JSON_SIZE {
+    if !meta.is_file() || is_link(&meta) || meta.len() > MAX_JSON_SIZE {
         return Err(format!("无法读取 JSON 文件：{}", path.display()));
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
@@ -118,16 +132,18 @@ pub async fn inspect_tecplot_paths(
         let mut issues = Vec::new();
         for (value, label) in [(input, "DAT 输入目录"), (output, "输出目录")] {
             let path = clean_path(&value);
-            if !path.is_absolute() || !path.is_dir() {
+            if !path.as_os_str().is_empty() && (!path.is_absolute() || !path.is_dir()) {
                 issues.push(format!("请选择有效的{label}。"));
             }
         }
         for (label, path) in templates {
-            if !file_with_extension(clean_path(&path), &["lpk", "lay", "tpl"]) {
+            let path = clean_path(&path);
+            if !path.as_os_str().is_empty() && !valid_template(path) {
                 issues.push(format!("请选择有效的{label}。"));
             }
         }
-        let calibration = calibration.and_then(|path| match read_calibration(clean_path(&path)) {
+        let calibration = calibration.filter(|path| !clean_path(path).as_os_str().is_empty())
+            .and_then(|path| match read_calibration(clean_path(&path)) {
             Ok(info) => Some(info),
             Err(error) => { issues.push(error); None }
         });
@@ -142,6 +158,226 @@ fn profile_directory(root: &str, case: Option<&str>) -> Result<PathBuf, String> 
     }
 }
 
+fn read_profile(directory: &Path) -> Result<Option<Value>, String> {
+    if !directory_exists(directory)? {
+        return Ok(None);
+    }
+    read_json(&directory.join(PROFILE))
+}
+
+pub(crate) fn experiment_profile(root: &Path) -> Result<Option<Value>, String> {
+    read_profile(&root.join("00_config"))
+}
+
+const PRODUCTS: [&str; 4] = ["speed", "u", "v", "vorticity"];
+pub(crate) type Ranges = BTreeMap<String, [f64; 2]>;
+
+fn default_ranges(units: &str) -> Ranges {
+    let (speed, vorticity) = if units == "pixel" { (12.0, 0.09) } else { (600.0, 300.0) };
+    PRODUCTS.into_iter().zip([[0.0, speed], [-speed, speed], [-speed, speed], [-vorticity, vorticity]])
+        .map(|(name, range)| (name.to_owned(), range)).collect()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RuntimeSettings {
+    version: u32,
+    template: String,
+    instant_templates: BTreeMap<String, String>,
+    calibration: String,
+    mode: String,
+    products: Vec<String>,
+    units: String,
+    normal_png: bool,
+    high_png: bool,
+    width: u32,
+    high_width: u32,
+    scale_mode: String,
+    figure_layout: String,
+    range_mode: String,
+    #[serde(skip_deserializing)]
+    ranges: Ranges,
+    #[serde(skip_deserializing)]
+    overlay: String,
+    pub(crate) limit: usize,
+    chunk_size: usize,
+    timeout_seconds: u64,
+    parallel_workers: usize,
+    save_lpk: bool,
+    #[serde(skip)]
+    pub(crate) shared_ranges: Option<Ranges>,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            template: String::new(),
+            instant_templates: BTreeMap::new(),
+            calibration: String::new(),
+            mode: "instant_four".into(),
+            products: vec!["speed".into(), "vorticity".into()],
+            units: "pixel".into(),
+            normal_png: true,
+            high_png: true,
+            width: 1920,
+            high_width: 3840,
+            scale_mode: "per_case".into(),
+            figure_layout: "independent".into(),
+            range_mode: "auto_robust".into(),
+            ranges: Ranges::new(),
+            overlay: "none".into(),
+            limit: 0,
+            chunk_size: 25,
+            timeout_seconds: 600,
+            parallel_workers: 0,
+            save_lpk: false,
+            shared_ranges: None,
+        }
+    }
+}
+
+fn settings_value(value: Option<&Value>) -> Result<serde_json::Map<String, Value>, String> {
+    match value {
+        None => Ok(serde_json::Map::new()),
+        Some(value) => value.as_object().cloned().ok_or("Tecplot 配置格式无效。".into()),
+    }
+}
+
+fn configured_ranges(value: Option<&Value>, units: &str) -> Result<Ranges, String> {
+    let mut ranges = default_ranges(units);
+    if let Some(value) = value {
+        let configured = value.as_object().ok_or("Tecplot 色标设置格式无效。")?;
+        for product in PRODUCTS {
+            if let Some(range) = configured.get(product) {
+                // A blank control can be persisted for an inactive product or automatic range.
+                // Keep it invalid for active manual controls until the operator provides a value.
+                let range = serde_json::from_value(range.clone()).unwrap_or([0.0, 0.0]);
+                ranges.insert(product.to_owned(), range);
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+fn runtime_profile(value: Option<&Value>) -> Result<RuntimeSettings, String> {
+    let mut settings = settings_value(value)?;
+    // Disabled controls in saved profiles may be blank. Active widths are validated below.
+    for (enabled, width) in [("normalPng", "width"), ("highPng", "highWidth")] {
+        if settings.get(enabled) == Some(&Value::Bool(false)) {
+            settings.remove(width);
+        }
+    }
+    let settings: RuntimeSettings = serde_json::from_value(Value::Object(settings))
+        .map_err(|error| format!("Tecplot 配置无效：{error}"))?;
+    if settings.version != 1 {
+        return Err("Tecplot 配置版本不受支持。".into());
+    }
+    Ok(settings)
+}
+
+pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Result<RuntimeSettings, String> {
+    let case_profile = read_profile(case)?;
+    let mut merged = settings_value(experiment)?;
+    merged.extend(settings_value(case_profile.as_ref())?);
+    let merged = Value::Object(merged);
+    let mut settings = runtime_profile(Some(&merged))?;
+    let same_experiment_units = experiment.is_some_and(|profile| {
+        profile.get("mode").and_then(Value::as_str).unwrap_or("instant_four") == settings.mode
+            && profile.get("units").and_then(Value::as_str).unwrap_or("pixel") == settings.units
+    });
+    let kind = if settings.mode == "mean_four" { "mean" } else { "instant" };
+    let range_key = format!("{kind}:{}", settings.units);
+    let experiment_ranges = experiment.and_then(|profile| {
+        if same_experiment_units {
+            profile.get("ranges")
+        } else {
+            profile.get("rangeProfiles").and_then(|profiles| profiles.get(&range_key))
+        }
+    });
+    let case_ranges = case_profile.as_ref().and_then(|profile| profile.get("ranges"));
+    settings.ranges = configured_ranges(case_ranges.or(experiment_ranges), &settings.units)?;
+    if settings.mode == "instant_four" && settings.scale_mode == "shared" {
+        settings.shared_ranges = Some(configured_ranges(experiment_ranges, &settings.units)?);
+    }
+    settings.validate()?;
+    Ok(settings)
+}
+
+impl RuntimeSettings {
+    pub(crate) fn physical(&self) -> bool {
+        self.units == "physical"
+    }
+
+    pub(crate) fn require_calibration(&self) -> Result<(), String> {
+        if self.calibration.is_empty() {
+            return Err("像素 DAT 需选择 PIVlab 校准 JSON，才能按物理单位出图。".into());
+        }
+        Ok(())
+    }
+
+    fn validate(&mut self) -> Result<(), String> {
+        let instant = self.mode == "instant_four";
+        if !matches!(self.mode.as_str(), "instant_four" | "mean_four")
+            || !matches!(self.units.as_str(), "pixel" | "physical")
+            || !matches!(self.figure_layout.as_str(), "independent" | "combined" | "both")
+            || !matches!(self.scale_mode.as_str(), "shared" | "per_case")
+            || !matches!(self.range_mode.as_str(), "manual" | "auto_robust" | "auto_full")
+        {
+            return Err("Tecplot 出图模式、单位、排版或色标设置无效。".into());
+        }
+        if !instant && !self.physical() {
+            return Err("时均出图需要选择物理单位。".into());
+        }
+        if instant && (self.products.is_empty() || self.products.iter().enumerate().any(|(index, product)|
+            !PRODUCTS.contains(&product.as_str()) || self.products[..index].contains(product)))
+        {
+            return Err("请选择有效且不重复的瞬态出图变量。".into());
+        }
+        if !(self.normal_png || self.high_png || self.save_lpk)
+            || (self.normal_png && !(1..=8000).contains(&self.width))
+            || (self.high_png && !(1..=8000).contains(&self.high_width))
+            || self.chunk_size == 0 || self.timeout_seconds == 0 || self.parallel_workers > 32
+        {
+            return Err("请检查 Tecplot 输出格式、图像宽度、分块、超时和并发参数。".into());
+        }
+        if !instant && self.figure_layout != "independent" {
+            if (self.normal_png && self.width < 640) || (self.high_png && self.high_width < 640) {
+                return Err("时均组合图宽度至少为 640 px。".into());
+            }
+            if self.figure_layout == "combined" && !self.normal_png && !self.high_png {
+                return Err("时均组合图需要启用至少一种 PNG 输出。".into());
+            }
+        }
+        let selected = if instant { self.products.iter().map(String::as_str).collect() } else { PRODUCTS.to_vec() };
+        if instant || self.range_mode == "manual" {
+            let ranges = self.shared_ranges.as_ref().unwrap_or(&self.ranges);
+            if selected.iter().any(|key| ranges.get(*key).is_none_or(|[low, high]|
+                !(low.is_finite() && high.is_finite() && low < high)))
+            {
+                return Err("所选变量的 Tecplot 色标下限必须小于上限。".into());
+            }
+        }
+        self.template = clean_path(&self.template).display().to_string();
+        self.calibration = clean_path(&self.calibration).display().to_string();
+        for product in &selected {
+            let override_path = instant.then(|| self.instant_templates.get_mut(*product)).flatten();
+            if let Some(path) = override_path {
+                *path = clean_path(path).display().to_string();
+            }
+            let path = self.instant_templates.get(*product).filter(|path| instant && !path.is_empty())
+                .unwrap_or(&self.template);
+            if !path.is_empty() && !valid_template(Path::new(path)) {
+                return Err(format!("Tecplot 模板不可读取：{path}"));
+            }
+        }
+        if self.physical() && !self.calibration.is_empty() {
+            read_calibration(Path::new(&self.calibration))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct Profile {
     path: PathBuf,
@@ -151,8 +387,8 @@ pub struct Profile {
 #[tauri::command]
 pub async fn load_tecplot_configuration(root: String, case: Option<String>) -> Result<Option<Profile>, String> {
     blocking(move || {
-        let path = profile_directory(&root, case.as_deref())?.join(PROFILE);
-        Ok(read_json(&path)?.map(|settings| Profile { path, settings }))
+        let directory = profile_directory(&root, case.as_deref())?;
+        Ok(read_profile(&directory)?.map(|settings| Profile { path: directory.join(PROFILE), settings }))
     }).await
 }
 

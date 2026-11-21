@@ -10,7 +10,10 @@
 .tecplot-path-controls .button { padding-inline: 0; color: var(--muted); }
 .tecplot-group { display: grid; gap: 10px; min-width: 0; }
 .tecplot-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
-.tecplot-products, .tecplot-radio { margin: 0; min-width: 0; border: 0; padding: 0; }
+.tecplot-products, .tecplot-radio, .tecplot-range { margin: 0; min-width: 0; border: 0; padding: 0; }
+.tecplot-range { border-top: 1px solid var(--line); }
+.tecplot-range legend { padding: 0 8px 0 0; }
+.tecplot-range > .field span { color: var(--muted); font-size: 12px; }
 .tecplot-products {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   padding-top: 4px;
@@ -70,7 +73,8 @@
 .tecplot-calibration h3, .tecplot-summary h3 { font-size: 13px; margin: 0; }
 .tecplot-summary h3 { margin-bottom: 10px; }
 .tecplot-panel small { color: var(--muted); }
-.tecplot-calibration .info, .tecplot-units, .tecplot-summary .info { margin: 0; }
+.tecplot-calibration .info, .tecplot-units, .tecplot-summary .info, .tecplot-location { margin: 0; }
+.tecplot-location dd { color: var(--text); }
 .tecplot-calibration .info { gap: 4px; }
 .tecplot-calibration .info div { padding-bottom: 3px; }
 .tecplot-panel .info dt { flex-shrink: 0; }

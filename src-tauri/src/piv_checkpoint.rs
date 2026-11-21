@@ -9,7 +9,24 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::experiment::directory_exists;
+use crate::experiment::{directory_exists, is_link};
+
+pub(crate) const FORMAT: &str = "staged-dat-v2:";
+
+pub(crate) fn lock_job(directory: &Path, create: bool) -> Result<Option<File>, String> {
+    let path = directory.join("run.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() || is_link(&metadata) => return Err("任务锁路径异常。".into()),
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    let lock = OpenOptions::new().read(true).write(true).create(create).truncate(false)
+        .open(path).map_err(|error| error.to_string())?;
+    lock.try_lock().map_err(|_| "该断点已由另一个工作站打开。")?;
+    Ok(Some(lock))
+}
 
 struct Control {
     id: String,
@@ -58,9 +75,7 @@ impl Checkpoint {
         if !directory_exists(&directory)? {
             fs::create_dir(&directory).map_err(|error| error.to_string())?;
         }
-        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(directory.join("run.lock")).map_err(|error| error.to_string())?;
-        lock.try_lock().map_err(|_| "该断点已由另一个工作站打开。")?;
+        let lock = lock_job(&directory, true)?.ok_or("无法获取任务锁。")?;
         let checkpoint = Self { directory, id: id.into(), _lock: lock };
         clear_pause(&checkpoint.directory)?;
         let mut control = CONTROL.lock().map_err(|error| error.to_string())?;
@@ -86,7 +101,6 @@ impl Checkpoint {
         if let Some(geometry) = geometry {
             fs::read(geometry).map_err(|error| error.to_string())?.hash(&mut signature);
         }
-        const FORMAT: &str = "staged-dat-v2:";
         let expected = format!("{FORMAT}{:016x}", signature.finish());
         let path = self.directory.join("inputs.signature");
         match fs::read_to_string(&path) {

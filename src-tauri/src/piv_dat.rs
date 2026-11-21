@@ -10,6 +10,54 @@ use crate::experiment::{directory_exists, is_link};
 const VARIABLES: &str = r#"VARIABLES = "x", "y", "u", "v", "isNaN", "vorticity", "magnitude", "divergence", "Q_criterion", "shear_rate", "simple_strain", "vector_direction", "correlation_map", "uncertainty_map""#;
 const MARKER: &str = ".jasmine-piv-export";
 
+pub(crate) fn reset_files(stage: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>, String> {
+    if !directory_exists(stage)? { return Ok(Vec::new()); }
+    let mut folders = vec![stage.to_path_buf()];
+    for entry in fs::read_dir(stage).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.file_name().to_str().and_then(|name| name.strip_prefix("PIVlab_"))
+            .is_some_and(|id| crate::piv_checkpoint::validate_id(id).is_ok()) && directory_exists(&entry.path())?
+        {
+            folders.push(entry.path());
+        }
+    }
+    let mut targets = Vec::new();
+    for folder in folders {
+        let marker = folder.join(MARKER);
+        let metadata = match fs::symlink_metadata(&marker) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if !metadata.is_file() || is_link(&metadata) || metadata.len() != 32 {
+            return Err(format!("无法核实 DAT 批次归属：{}", folder.display()));
+        }
+        let id = fs::read_to_string(&marker).map_err(|error| error.to_string())?;
+        crate::piv_checkpoint::validate_id(&id)?;
+        if folder != stage && folder.file_name().is_none_or(|name| name != format!("PIVlab_{id}").as_str()) {
+            return Err(format!("DAT 批次标记和目录不一致：{}", folder.display()));
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            let index = name.strip_prefix("PIVlab_").and_then(|name| name.strip_suffix(".dat"))
+                .and_then(|digits| digits.parse::<usize>().ok());
+            if index.is_some_and(|index| index > 0 && name == frame_file(index)) {
+                let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+                if !metadata.is_file() || is_link(&metadata) {
+                    return Err(format!("拒绝清理异常的 DAT 路径：{}", entry.path().display()));
+                }
+                files.push(entry.path());
+            }
+        }
+        files.push(marker);
+        targets.push((folder, files));
+    }
+    Ok(targets)
+}
+
 struct Grid {
     columns: usize,
     rows: usize,

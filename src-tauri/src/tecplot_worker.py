@@ -1,0 +1,621 @@
+"""Drive Tecplot 360 batch exports from Jasmine's saved PIVlab DAT files."""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+# Product labels, masks, and equal-frame means follow the Gradio exporter.
+PRODUCTS = {
+    'speed': ('01_速度流线', 'magnitude', 'speed and streamlines'),
+    'u': ('02_U速度', 'u', 'U velocity'),
+    'v': ('03_V速度', 'v', 'V velocity'),
+    'vorticity': ('04_涡量', 'vorticity', 'vorticity'),
+}
+DEFAULTS = {'speed': (0, 600), 'u': (-600, 600), 'v': (-600, 600), 'vorticity': (-300, 300)}
+PIXEL_DEFAULTS = {'speed': (0, 12), 'u': (-12, 12), 'v': (-12, 12), 'vorticity': (-.09, .09)}
+REQUIRED = {'x', 'y', 'u', 'v', 'isNaN', 'magnitude', 'vorticity'}
+GRADIENTS = {'vorticity', 'divergence', 'shear_rate', 'simple_strain'}
+STYLE = Path(__file__).with_name('tecplot_vorticity_pixel.sty')
+
+
+@dataclass
+class Frame:
+    names: tuple
+    shape: tuple
+    data: np.ndarray
+
+    def column(self, name):
+        return self.data[:, self.names.index(name)]
+
+    @property
+    def coordinates(self):
+        return self.data[:, [self.names.index('x'), self.names.index('y')]]
+
+    @property
+    def valid(self):
+        return (self.column('isNaN') == 0) & np.isfinite(self.column('u')) & np.isfinite(self.column('v'))
+
+    def write(self, path, units):
+        exported = np.where(np.isfinite(self.data), self.data, 0)
+        exported[:, self.names.index('isNaN')] = ~self.valid | ~np.isfinite(self.column('vorticity'))
+        coordinate, velocity, gradient = ('px', 'px/frame', '1/frame') if units == 'pixel' else ('mm', 'mm/s', '1/s')
+        units_by_column = dict.fromkeys(GRADIENTS, gradient)
+        units_by_column.update(x=coordinate, y=coordinate, u=velocity, v=velocity, magnitude=velocity,
+                               uncertainty_map=velocity, Q_criterion=f'{gradient}^2')
+        with path.open('w', encoding='ascii') as stream:
+            stream.write(f'# BATCH_UNITS: {coordinate} {velocity}\n')
+            stream.write('# ' + ' '.join(f'{name} [{units_by_column.get(name, "-")}]' for name in self.names) + '\n')
+            stream.write('VARIABLES = ' + ', '.join(f'"{name}"' for name in self.names) + '\n')
+            stream.write(f'ZONE I={self.shape[1]}, J={self.shape[0]}, K=1, F=POINT\n')
+            np.savetxt(stream, exported, fmt='%.15g')
+
+
+def progress(phase, completed, total, message=None):
+    event = dict(phase=phase, completed=completed, total=total)
+    if message:
+        event['message'] = message
+    print(json.dumps(event), flush=True)
+
+
+def read_frame(path, units, calibration):
+    with path.open(encoding='utf-8-sig') as stream:
+        header = []
+        for _ in range(100):
+            line = stream.readline()
+            if not line:
+                break
+            if re.match(r'^\s*ZONE\b', line, re.I):
+                break
+            header.append(line)
+        else:
+            line = ''
+        zone = line
+        header = ''.join(header)
+        variables = re.search(r'^\s*VARIABLES\s*=\s*([^\r\n]+)', header, re.I | re.M)
+        names = tuple(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', variables[1])) if variables else ()
+        if not REQUIRED.issubset(names) or len(set(names)) != len(names):
+            raise ValueError(f'{path.name} 缺少必需的 PIVlab 变量或变量重复。')
+        dims = [re.search(rf'\b{axis}\s*=\s*(\d+)', zone, re.I) for axis in 'IJK']
+        if (not re.search(r'\b(?:F|DATAPACKING)\s*=\s*POINT\b', zone, re.I)
+                or not dims[0] or not dims[1] or (dims[2] and int(dims[2][1]) != 1)):
+            raise ValueError(f'{path.name} 必须包含一个二维 POINT 网格。')
+        shape = (int(dims[1][1]), int(dims[0][1]))
+        data = np.loadtxt(stream, ndmin=2)
+    frame = Frame(names, shape, data)
+    if min(shape) < 2 or data.shape != (math.prod(shape), len(names)) or np.isinf(data).any():
+        raise ValueError(f'{path.name} 的网格尺寸或数据列无效。')
+    if not np.isfinite(frame.coordinates).all() or np.any(np.ptp(frame.coordinates, axis=0) <= 0):
+        raise ValueError(f'{path.name} 的网格坐标无效。')
+    if not frame.valid.any():
+        raise ValueError(f'{path.name} 没有可用的速度矢量。')
+
+    raw = all(re.search(rf'\b{name}\s*\[{unit}\]', header) for name, unit in
+              (('x', 'px'), ('y', 'px'), ('u', 'px/frame'), ('v', 'px/frame')))
+    si = all(re.search(rf'\b{name}\s*\[{unit}\]', header) for name, unit in
+             (('x', 'm'), ('y', 'm'), ('u', 'm/s'), ('v', 'm/s')))
+    if units == 'pixel':
+        if not raw:
+            raise ValueError(f'{path.name} 缺少未校准的像素单位，无法按像素导出。')
+        return frame
+    if raw:
+        if calibration is None:
+            raise ValueError(f'{path.name} 使用像素数据，请先选择包含 mm_per_px 和 interval_ms 的校准 JSON。')
+        spatial, seconds = calibration
+        velocity, gradient = spatial / seconds, 1 / seconds
+    elif si:
+        spatial = velocity = 1000
+        gradient = 1
+    elif '# BATCH_UNITS: mm mm/s' in header:
+        return frame
+    else:
+        raise ValueError(f'{path.name} 的坐标和速度单位无法识别。')
+    factors = dict.fromkeys(GRADIENTS, gradient)
+    factors.update(x=spatial, y=spatial, u=velocity, v=velocity, magnitude=velocity,
+                   uncertainty_map=velocity, Q_criterion=gradient**2)
+    for index, name in enumerate(names):
+        data[:, index] *= factors.get(name, 1)
+    if np.isinf(data).any():
+        raise ValueError(f'{path.name} 校准后数值溢出。')
+    return frame
+
+
+def read_calibration(path):
+    if not path:
+        return None
+    value = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    spatial, interval = (value.get(key) for key in ('mm_per_px', 'interval_ms'))
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (spatial, interval)):
+        raise ValueError('校准 JSON 的 mm_per_px 和 interval_ms 必须是正数。')
+    return spatial, interval / 1000
+
+
+def read_mean(sources, first, units, calibration, phase):
+    reference = first.coordinates
+    totals = np.zeros_like(first.data)
+    counts = np.zeros_like(totals, dtype=np.int64)
+    for index, source in enumerate(sources, 1):
+        frame = first if index == 1 else read_frame(source, units, calibration)
+        if (frame.names != first.names or frame.shape != first.shape
+                or not np.allclose(frame.coordinates, reference, rtol=1e-10, atol=1e-10)):
+            raise ValueError(f'{source.name} 的变量或网格与第一帧不同，无法求时均。')
+        valid = frame.valid[:, None] & np.isfinite(frame.data)
+        totals += np.where(valid, frame.data, 0)
+        counts += valid
+        progress(phase, index, len(sources))
+    x, y = (reference[:, idx].reshape(first.shape) for idx in range(2))
+    xs, ys = x[0, :], y[:, 0]
+    if not np.allclose(x, xs[None, :]) or not np.allclose(y, ys[:, None]) or any(
+        not (np.all(np.diff(axis) > 0) or np.all(np.diff(axis) < 0)) for axis in (xs, ys)
+    ):
+        raise ValueError('时均涡量需要严格单调的矩形网格。')
+    data = np.divide(totals, counts, out=np.full_like(totals, np.nan), where=counts > 0)
+    result = Frame(first.names, first.shape, data)
+    result.column('x')[:] = reference[:, 0]
+    result.column('y')[:] = reference[:, 1]
+    u, v = (result.column(name).reshape(first.shape) for name in ('u', 'v'))
+    omega = np.gradient(v, xs, axis=1) - np.gradient(u, ys, axis=0)
+    valid = np.isfinite(u) & np.isfinite(v) & np.isfinite(omega)
+    if not valid.any():
+        raise ValueError('时均场中没有可计算涡量的有效网格。')
+    result.column('isNaN')[:] = (~valid).ravel()
+    result.column('vorticity')[:] = omega.ravel()
+    result.column('magnitude')[:] = np.hypot(u, v).ravel()
+    if 'vector_direction' in result.names:
+        result.column('vector_direction')[:] = np.rad2deg(np.arctan2(v, u)).ravel()
+    return result
+
+
+def sample_mean(sources, first, units, calibration):
+    count = max(1, math.ceil(len(sources) * .05))
+    # A stable random sample makes repeated exports of the same ordered input reproducible.
+    positions = sorted(random.Random(0).sample(range(len(sources)), count))
+    sample = [sources[index] for index in positions]
+    progress('sample', 0, count, f'抽样 {count}/{len(sources)} 帧计算时均色标。')
+    initial = first if positions[0] == 0 else read_frame(sample[0], units, calibration)
+    return read_mean(sample, initial, units, calibration, 'sample')
+
+
+def get_ranges(settings, shared, products, units, sample=None):
+    ranges = dict(settings.get('ranges') or {})
+    ranges.update(shared or {})
+    defaults = PIXEL_DEFAULTS if units == 'pixel' else DEFAULTS
+    auto = settings.get('rangeMode') if sample is not None else 'manual'
+    result = {}
+    for product in products:
+        if auto != 'manual':
+            values = np.abs(sample.column(PRODUCTS[product][1])[sample.valid])
+            upper = float(np.quantile(values, .99) if auto == 'auto_robust' else values.max())
+            if upper > 0:
+                power = 10.0**math.floor(math.log10(upper))
+                upper = next(factor * power for factor in (1, 2, 2.5, 4, 5, 8, 10) if upper / power <= factor + 1e-12)
+            else:
+                upper = 1
+            result[product] = (0 if product == 'speed' else -upper, upper)
+            continue
+        low, high = ranges.get(product, defaults[product])
+        if low in ('', None) and high in ('', None):
+            low, high = defaults[product]
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in (low, high)) or low >= high:
+            raise ValueError(f'{PRODUCTS[product][0]} 的色标范围无效。')
+        result[product] = (low, high)
+    return result
+
+
+def plot_commands(frame, product, limits, units, mean):
+    _, variable, title = PRODUCTS[product]
+    low, high = limits
+    coordinate = 'px' if units == 'pixel' else 'mm'
+    velocity = 'px/frame' if units == 'pixel' else 'mm/s'
+    legend = ('1/frame' if units == 'pixel' else '1/s') if product == 'vorticity' else velocity
+    var_num = lambda name: frame.names.index(name) + 1
+    reference = frame.coordinates
+    xmin, ymin = reference.min(axis=0)
+    xmax, ymax = reference.max(axis=0)
+    commands = [
+        # Tecplot rejects PICK CLEAR when no text is selected.
+        '$!ATTACHTEXT TEXT="__existing_title_cleanup__"',
+        '$!PICK ADDALL SELECTTEXT=YES', '$!PICK CLEAR',
+        '$!STREAMTRACE DELETEALL', '$!ACTIVEFIELDMAPS = [1]',
+        '$!FIELDLAYERS SHOWCONTOUR=YES SHOWVECTOR=NO SHOWSCATTER=NO',
+        '$!GLOBALTWODVECTOR REFVECTOR {SHOW=NO}', '$!GLOBALSCATTER REFSCATSYMBOL {SHOW=NO}',
+        f'$!BLANKING VALUE {{INCLUDE=YES CONSTRAINT 1 {{INCLUDE=YES RELOP=GREATERTHAN VARA={var_num("isNaN")} VALUECUTOFF=0.5}}}}',
+        f'$!GLOBALCONTOUR 1 VAR={var_num(variable)}',
+        f'$!GLOBALCONTOUR 1 LEGEND {{SHOW=YES HEADER {{USECUSTOMTEXT=YES CUSTOMTEXT="{legend}"}}}}',
+        '$!GLOBALCONTOUR 1 COLORCUTOFF {INCLUDEMIN=NO INCLUDEMAX=NO}',
+        '$!CONTOURLEVELS NEW', '  CONTOURGROUP=1', '  RAWDATA', '13',
+        *(f'{value:.15g}' for value in np.linspace(low, high, 13)),
+        '$!TWODAXIS VIEWPORTPOSITION {X1=14 X2=80 Y1=12 Y2=88}',
+        '$!TWODAXIS DEPXTOYRATIO=1',
+    ]
+    for axis, start, end in (('X', xmin, xmax), ('Y', ymin, ymax)):
+        name = axis.lower()
+        reversed_axis = ' ISREVERSED=YES' if axis == 'Y' else ''
+        commands.append(f'$!TWODAXIS {axis}DETAIL {{VARNUM={var_num(name)} RANGEMIN={start:.15g} RANGEMAX={end:.15g}{reversed_axis} TITLE {{TITLEMODE=USETEXT TEXT="{name} ({coordinate})"}}}}')
+    commands.append('$!VIEW FIT')
+    if product == 'speed':
+        commands.extend([
+            f'$!GLOBALTWODVECTOR UVAR={var_num("u")} VVAR={var_num("v")}',
+            '$!STREAMTRACELAYERS SHOW=YES',
+        ])
+        for x in np.linspace(xmin, xmax, 9)[1:-1]:
+            for y in np.linspace(ymin, ymax, 8)[1:-1]:
+                commands.append(f'$!STREAMTRACE ADD STREAMTYPE=TWODLINE DIRECTION=BOTH STARTPOS {{X={x:.15g} Y={y:.15g}}}')
+    else:
+        commands.append('$!STREAMTRACELAYERS SHOW=NO')
+    label = ('Mean' if mean else 'Instantaneous') + ' ' + title
+    commands.extend(['$!ATTACHTEXT', '  ANCHORPOS {X=12 Y=96}', f'  TEXT="{label}"',
+                     f'$!GLOBALCONTOUR 1 COLORMAPFILTER {{COLORMAPDISTRIBUTION=CONTINUOUS CONTINUOUSCOLOR {{CMIN={low:.15g} CMAX={high:.15g}}}}}'])
+    return commands
+
+
+class NativeError(RuntimeError):
+    pass
+
+
+class LicenseError(NativeError):
+    pass
+
+
+def run_native(exe, stage, commands, timeout):
+    macro = stage / 'export.mcr'
+    macro.write_text('\n'.join(['#!MC 1410', "$!VARSET |ROOT| = '|MACROFILEPATH|'",
+                                *commands, '$!QUIT', '']), encoding='mbcs' if os.name == 'nt' else 'utf-8')
+    try:
+        result = subprocess.run([str(exe), '-b', '-p', str(macro)], cwd=stage, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors='replace', timeout=timeout,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired as error:
+        raise NativeError(f'Tecplot 单批运行超过 {timeout} 秒。') from error
+    log = stage / 'batch.log'
+    details = result.stdout + ('\n' + log.read_text(encoding='utf-8', errors='replace') if log.is_file() else '')
+    failure = re.search(r'^\s*ERROR\s*:\s*([^\n]*(?:\n(?!\s*(?:ACTION|WARNING|ERROR):|\s*$)[^\n]*)*)', details, re.I | re.M)
+    license_failure = re.search(r'(?:license|licence|flexnet)[^\n]{0,180}(?:fail|unavailable|denied|maximum|exceeded|checkout)|'
+                                r'(?:fail|unable|cannot)[^\n]{0,120}(?:license|licence)', details, re.I)
+    if license_failure:
+        raise LicenseError('Tecplot 许可证不可用。' + license_failure[0])
+    if result.returncode or failure:
+        diagnostic = ' '.join(failure[1].split()) if failure else (details.strip() or f'退出代码 {result.returncode}')
+        raise NativeError(f'Tecplot 批处理失败。{diagnostic[:1600]}')
+
+
+def read_dataset(name, replace=False):
+    commands = [f'$!READDATASET \'"|ROOT|/{name}"\'']
+    if replace:
+        commands.extend(['  READDATAOPTION=REPLACE', '  RESETSTYLE=NO'])
+    return commands
+
+
+def save_layout(name):
+    return ['$!COMPATIBILITY USENAMESFORVARIABLEASSIGNMENTS=TRUE',
+            f'$!SAVELAYOUT "|ROOT|/{name}"', '  INCLUDEDATA=YES']
+
+
+def verify_lpk(path):
+    try:
+        with path.open('rb') as stream:
+            if stream.read(4) == b'#!PK':
+                return
+    except OSError:
+        pass
+    raise NativeError(f'Tecplot 未生成有效的 LPK 文件：{path.name}')
+
+
+def build_seed(exe, output, first, source, units, limits, timeout):
+    with tempfile.TemporaryDirectory(prefix='jasmine_tec_seed_') as temporary:
+        stage = Path(temporary)
+        first.write(stage / 'seed.dat', units)
+        shutil.copyfile(STYLE, stage / 'seed.sty')
+        commands = [*read_dataset('seed.dat'), '$!READSTYLESHEET "|ROOT|/seed.sty"',
+                    '  INCLUDEFRAMESIZEANDPOSITION=YES',
+                    *plot_commands(first, 'vorticity', limits, units, False), *save_layout('seed.lpk')]
+        run_native(exe, stage, commands, timeout)
+        verify_lpk(stage / 'seed.lpk')
+        template = output / 'template' / f'{source.stem}_vorticity_{units}.lpk'
+        template.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(stage / 'seed.lpk', template)
+    return template
+
+
+def template_commands(stage, source, index, dataset):
+    suffix = source.suffix.lower()
+    with source.open('rb') as stream:
+        package = stream.read(4) == b'#!PK'
+    if package:
+        name = f'template_{index}.lpk'
+        shutil.copyfile(source, stage / name)
+        return [f'$!OPENLAYOUT "|ROOT|/{name}"', *read_dataset(dataset, replace=True)]
+    if suffix == '.lay':
+        # The original directory is the base for relative layout data references.
+        return [f'$!OPENLAYOUT "{source.resolve().as_posix()}"', *read_dataset(dataset, replace=True)]
+    if suffix in ('.tpl', '.sty'):
+        name = f'template_{index}.sty'
+        shutil.copyfile(source, stage / name)
+        return [*read_dataset(dataset), f'$!READSTYLESHEET "|ROOT|/{name}"',
+                '  INCLUDEFRAMESIZEANDPOSITION=YES']
+    raise ValueError(f'{source.name} 不是有效的 Tecplot 模板。')
+
+
+def export_png(name, width):
+    return ['$!EXPORTSETUP EXPORTFORMAT=PNG', f'$!EXPORTSETUP IMAGEWIDTH={width}',
+            f'$!EXPORTSETUP EXPORTFNAME="|ROOT|/{name}"', '$!EXPORT EXPORTREGION=CURRENTFRAME']
+
+
+def publish_png(source, destination, width):
+    try:
+        with Image.open(source) as image:
+            if image.format != 'PNG' or image.width != width:
+                raise ValueError(f'需要 {width} px PNG')
+            image.verify()
+    except (OSError, ValueError) as error:
+        raise NativeError(f'Tecplot 未生成有效的 PNG 文件：{source.name}。{error}') from error
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+
+
+def render_chunk(exe, sources, output, templates, ranges, qualities, save_lpk, mean,
+                 units, calibration, layout, panels, timeout):
+    with tempfile.TemporaryDirectory(prefix='jasmine_tec_batch_') as temporary:
+        stage = Path(temporary)
+        frames = []
+        for index, (source, prepared) in enumerate(sources):
+            frame = prepared if prepared is not None else read_frame(source, units, calibration)
+            dataset = f'frame_{index:05d}.dat'
+            frame.write(stage / dataset, units)
+            frames.append((source, frame, dataset))
+        commands = []
+        pngs, lpks = [], []
+        for product_index, (product, template) in enumerate(templates.items()):
+            folder = output / PRODUCTS[product][0]
+            for i, (source, frame, dataset) in enumerate(frames):
+                if i == 0:
+                    commands.extend(template_commands(stage, template, product_index, dataset))
+                else:
+                    commands.extend(read_dataset(dataset, replace=True))
+                commands.extend(plot_commands(frame, product, ranges[product], units, mean))
+                commands.append('$!REDRAWALL')
+                stem = f'mean_{product}' if mean else source.stem
+                native_stem = f'p{product_index}_{i:05d}'
+                for tag, width in qualities:
+                    filename = f'{native_stem}_{tag}.png'
+                    public = layout != 'combined'
+                    render_width = width if public else tile_width(width)
+                    target_root = folder if public else panels / product
+                    target = target_root / f'{tag}_{width}px' / (stem + '.png')
+                    commands.extend(export_png(filename, render_width))
+                    pngs.append((filename, target, render_width))
+                if save_lpk:
+                    filename = native_stem + '.lpk'
+                    commands.extend(save_layout(filename))
+                    lpks.append((filename, folder / 'lpk' / (stem + '.lpk')))
+        run_native(exe, stage, commands, timeout)
+        for filename, target, width in pngs:
+            publish_png(stage / filename, target, width)
+        for filename, target in lpks:
+            verify_lpk(stage / filename)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(stage / filename, target)
+        return len(lpks) + (len(pngs) if layout != 'combined' else 0)
+
+
+def image_gap(width):
+    return max(8, round(width * .012))
+
+
+def tile_width(width):
+    return (width - 3 * image_gap(width)) // 2
+
+
+def compose_four(paths, destination, width):
+    gap = image_gap(width)
+    tile = tile_width(width)
+    with Image.open(paths[0]) as image:
+        height = round(image.height * tile / image.width)
+    canvas = Image.new('RGB', (width, 2 * height + 3 * gap), 'white')
+    font_path = Path('C:/Windows/Fonts/arial.ttf')
+    font = ImageFont.truetype(str(font_path), max(12, round(width * .014))) if font_path.is_file() else ImageFont.load_default()
+    draw = ImageDraw.Draw(canvas)
+    for index, source in enumerate(paths):
+        with Image.open(source) as panel:
+            image = panel.convert('RGB')
+        image.thumbnail((tile, height), Image.Resampling.LANCZOS)
+        x = gap + (index % 2) * (tile + gap)
+        y = gap + (index // 2) * (height + gap)
+        canvas.paste(image, (x, y))
+        draw.text((x + round(tile * .02), y + round(height * .02)), f'({chr(97 + index)})', fill='black', font=font)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(destination, format='PNG')
+
+
+def worker_count(requested):
+    cores = os.cpu_count() or 1
+    if requested:
+        return min(requested, cores)
+    available = 8 * 1024**3
+    if os.name == 'nt':
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
+                (field, ctypes.c_ulonglong) for field in
+                ('total', 'available', 'page_total', 'page_available', 'virtual_total', 'virtual_available', 'extended')
+            ]
+
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            available = status.available
+    return max(1, min(8, cores // 2, available // (3 * 1024**3)))
+
+
+def integer(settings, key, default, minimum=1, maximum=None):
+    value = settings.get(key, default)
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        raise ValueError(f'无效的 Tecplot 设置 {key}。')
+    return value
+
+
+def first_valid(sources, units, calibration):
+    errors = []
+    for index, source in enumerate(sources):
+        try:
+            return index, read_frame(source, units, calibration)
+        except (OSError, ValueError) as error:
+            if len(errors) < 3:
+                errors.append(f'{source.name}：{error}')
+            progress('template', index + 1, len(sources), f'跳过无效 DAT {source.name}：{error}')
+    raise ValueError('未找到有效的 PIVlab DAT。' + '；'.join(errors))
+
+
+def render_all(chunks, workers, render, product_count):
+    queued = list(chunks)
+    total = sum(len(chunk) for chunk in queued) * product_count
+    images = completed = 0
+    fallback = []
+    progress('render', completed, total)
+    with ThreadPoolExecutor(max_workers=min(workers, len(queued))) as pool:
+        futures = {pool.submit(render, chunk): chunk for chunk in queued}
+        for future in as_completed(futures):
+            chunk = futures[future]
+            try:
+                images += future.result()
+            except LicenseError:
+                if workers == 1:
+                    raise
+                fallback.append(chunk)
+                continue
+            except Exception:
+                for pending in futures:
+                    pending.cancel()
+                raise
+            completed += len(chunk) * product_count
+            progress('render', completed, total)
+    if fallback:
+        progress('render', completed, total, '并发许可证不足，按顺序重试未完成批次。')
+    for chunk in fallback:
+        images += render(chunk)
+        completed += len(chunk) * product_count
+        progress('render', completed, total)
+    return images
+
+
+def execute(request):
+    settings = request['settings']
+    output = Path(request['output']).absolute()
+    exe = Path(request['exe'])
+    sources = [Path(path) for path in request['sources']]
+    units = settings.get('units', 'physical')
+    if units not in ('pixel', 'physical'):
+        raise ValueError('未知的 Tecplot 单位。')
+    mode = settings.get('mode', 'instant_four')
+    if mode not in ('instant_four', 'mean_four'):
+        raise ValueError('未知的 Tecplot 导出模式。')
+    mean = mode == 'mean_four'
+    layout = settings.get('figureLayout', 'independent') if mean else 'independent'
+    if layout not in ('independent', 'combined', 'both'):
+        raise ValueError('未知的时均图排版。')
+    selected = set(PRODUCTS if mean else settings.get('products', ['speed', 'vorticity']))
+    if not selected or selected.difference(PRODUCTS):
+        raise ValueError('请至少选择一种有效的 Tecplot 变量。')
+    products = [product for product in PRODUCTS if product in selected]
+    limit = integer(settings, 'limit', 0, 0)
+    if limit:
+        sources = sources[:limit]
+    if not sources or not exe.is_file():
+        raise ValueError('Tecplot 导出需要有效的 DAT 输入和 tec360.exe。')
+    if len(set(source.stem.casefold() for source in sources)) != len(sources):
+        raise ValueError('DAT 帧名重复，无法安全发布 Tecplot 结果。')
+
+    timeout = integer(settings, 'timeoutSeconds', 600)
+    chunk_size = integer(settings, 'chunkSize', 25)
+    workers = worker_count(integer(settings, 'parallelWorkers', 0, 0, 32))
+    qualities = []
+    for toggle, tag, key, default in (('normalPng', 'png', 'width', 1920), ('highPng', 'png_high', 'highWidth', 3840)):
+        if settings.get(toggle, toggle == 'normalPng'):
+            qualities.append((tag, integer(settings, key, default, maximum=8000)))
+    save_lpk = bool(settings.get('saveLpk', False))
+    if not qualities and not save_lpk:
+        raise ValueError('请至少选择一个 Tecplot 输出格式。')
+    if layout != 'independent' and any(width < 640 for _, width in qualities):
+        raise ValueError('组合 PNG 宽度至少为 640 px。')
+    if layout == 'combined' and not qualities:
+        raise ValueError('四图组合需要开启一种 PNG 输出格式。')
+
+    calibration = read_calibration(settings.get('calibration')) if units == 'physical' else None
+    progress('template', 0, len(sources), '查找第一帧有效的 PIVlab DAT 并生成模板。')
+    offset, first = first_valid(sources, units, calibration)
+    sources = sources[offset:]
+    shared = request.get('sharedRanges') if not mean and settings.get('scaleMode') == 'shared' else None
+    ranges = {} if mean else get_ranges(settings, shared, products, units)
+    default = PIXEL_DEFAULTS if units == 'pixel' else DEFAULTS
+    if mean and settings.get('rangeMode', 'manual') == 'manual':
+        ranges = get_ranges(settings, None, products, units)
+    template = build_seed(exe, output, first, sources[0], units,
+                          ranges.get('vorticity', default['vorticity']), timeout)
+    progress('template', offset + 1, offset + 1)
+
+    range_sample = None
+    if mean:
+        range_mode = settings.get('rangeMode', 'manual')
+        if range_mode not in ('auto_robust', 'auto_full', 'manual'):
+            raise ValueError('未知的时均色标方式。')
+        if range_mode != 'manual' and len(sources) > 1:
+            range_sample = sample_mean(sources, first, units, calibration)
+        progress('prepare', 0, len(sources), '读取时均速度场。')
+        averaged = read_mean(sources, first, units, calibration, 'prepare')
+        if range_mode != 'manual' and range_sample is None:
+            range_sample = averaged
+        frames = [(sources[0], averaged)]
+    else:
+        frames = [(sources[0], first), *((path, None) for path in sources[1:])]
+    if range_sample is not None:
+        ranges = get_ranges(settings, None, products, units, range_sample)
+    common = settings.get('template')
+    overrides = {} if mean else settings.get('instantTemplates') or {}
+    templates = {product: Path(overrides.get(product) or common or template) for product in products}
+    if any(not path.is_file() for path in templates.values()):
+        missing = next(path for path in templates.values() if not path.is_file())
+        raise ValueError(f'Tecplot 模板不存在：{missing}')
+    chunks = [frames[start:start + chunk_size] for start in range(0, len(frames), chunk_size)]
+
+    with tempfile.TemporaryDirectory(prefix='jasmine_tec_panels_') as temporary:
+        panels = Path(temporary)
+
+        def render(chunk):
+            return render_chunk(exe, chunk, output, templates, ranges, qualities, save_lpk, mean,
+                                units, calibration, layout, panels, timeout)
+
+        files = render_all(chunks, workers, render, len(products))
+        if layout in ('combined', 'both'):
+            for tag, width in qualities:
+                quality = f'{tag}_{width}px'
+                roots = [output / PRODUCTS[product][0] if layout == 'both' else panels / product for product in products]
+                images = [root / quality / f'mean_{product}.png' for root, product in zip(roots, products)]
+                compose_four(images, output / '00_四图组合' / quality / 'mean_four.png', width)
+                files += 1
+    progress('done', len(frames) * len(products), len(frames) * len(products))
+    return dict(path=str(output), files=files, template=str(template))
+
+
+if __name__ == '__main__':
+    try:
+        request = Path(sys.argv[1])
+        result = execute(json.loads(request.read_text(encoding='utf-8-sig')))
+        pending = request.with_name('result.json.tmp')
+        pending.write_text(json.dumps(result, indent=2), encoding='utf-8')
+        pending.replace(request.with_name('result.json'))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

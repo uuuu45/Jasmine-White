@@ -1,0 +1,478 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tauri::ipc::Channel;
+
+use crate::{
+    conditions::{blocking, case_directories, experiment_root, extension},
+    experiment::{directory_exists, is_link, stage_name, RESULTS_STAGE},
+    piv_batch::{configuration, dat_stage},
+    piv_checkpoint::validate_id,
+    pivlab::{job_id, JobDirectory, PIV_JOB},
+    pivlab_calculation::effective_calculation,
+    tecplot_config::{clean_path, effective_settings, experiment_profile, Ranges, RuntimeSettings},
+    toolchain::{detect_python, detect_tecplot, hidden_command},
+};
+
+const PIV_MARKER: &str = ".jasmine-piv-export";
+const WORKER: &str = "tecplot_worker.py";
+const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
+const REQUIRED_VARIABLES: [&str; 7] = ["x", "y", "u", "v", "isNaN", "vorticity", "magnitude"];
+pub(crate) static TECPLOT_JOB: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DatUnits {
+    Pixel,
+    Si,
+    Millimetres,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DatHeader {
+    units: DatUnits,
+    variables: Vec<String>,
+    cols: usize,
+    rows: usize,
+}
+
+struct DatBatch {
+    path: PathBuf,
+    files: Vec<PathBuf>,
+    header: DatHeader,
+}
+
+fn parameter_factor(header: &str, label: &str) -> Option<f64> {
+    let (_, field) = header.split_once(label)?;
+    field.split(|ch: char| ch.is_whitespace() || ch == ',').find(|text| !text.is_empty())?
+        .parse::<f64>().ok().filter(|factor| factor.is_finite() && *factor > 0.0)
+}
+
+fn dat_units(header: &str) -> Result<DatUnits, String> {
+    if header.lines().any(|line| line.trim() == "# BATCH_UNITS: mm mm/s") {
+        return Ok(DatUnits::Millimetres);
+    }
+    let text = header.lines().filter(|line| !line.trim_start().starts_with("# Original "))
+        .collect::<Vec<_>>().join("\n").to_ascii_lowercase();
+    let xy = parameter_factor(&text, "conversion factor xy (px -> m):");
+    let uv = parameter_factor(&text, "conversion factor uv (px/frame -> m/s):");
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    match (xy, uv) {
+        (Some(1.0), Some(1.0)) if ["x[px]", "y[px]", "u[px/frame]", "v[px/frame]"]
+            .iter().all(|tag| compact.contains(tag)) => Ok(DatUnits::Pixel),
+        (Some(xy), Some(uv)) if (xy != 1.0 || uv != 1.0) && ["x[m]", "y[m]", "u[m/s]", "v[m/s]"]
+            .iter().all(|tag| compact.contains(tag)) => Ok(DatUnits::Si),
+        _ => Err("缺少明确的 PIVlab DAT 单位或校准因子。".into()),
+    }
+}
+
+fn dat_header(path: &Path) -> Result<DatHeader, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let mut lines = BufReader::new(file.take(64 * 1024)).lines();
+    let mut preamble = String::new();
+    let mut variables = None;
+    for line in lines.by_ref().take(100) {
+        let line = line.map_err(|error| error.to_string())?;
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        let word = trimmed.split(|ch: char| ch.is_whitespace() || ch == '=').next().unwrap_or("");
+        if word.eq_ignore_ascii_case("VARIABLES") {
+            let names = trimmed.split('"').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
+            if !REQUIRED_VARIABLES.iter().all(|name| names.iter().any(|candidate| candidate == name))
+                || names.iter().enumerate().any(|(index, name)| names[..index].contains(name)) || variables.is_some()
+            {
+                return Err("变量表缺少 PIVlab 矢量字段或含有重复变量。".into());
+            }
+            variables = Some(names);
+        }
+        if word.eq_ignore_ascii_case("ZONE") {
+            let variables = variables.ok_or("DAT 中缺少 VARIABLES 变量声明。")?;
+            let fields = trimmed.split('"').step_by(2).collect::<Vec<_>>().join(" ")
+                .to_ascii_uppercase().replace(['=', ','], " ");
+            let fields = fields.split_ascii_whitespace().collect::<Vec<_>>();
+            let value = |name| fields.windows(2).find(|field| field[0] == name).map(|field| field[1]);
+            let dimension = |name| value(name).and_then(|value| value.parse::<usize>().ok()).filter(|&n| n >= 2);
+            let (cols, rows) = dimension("I").zip(dimension("J")).ok_or("缺少 DAT 二维网格尺寸 I 和 J。")?;
+            if value("F").or_else(|| value("DATAPACKING")) != Some("POINT")
+                || value("K").is_some_and(|value| value.parse::<usize>().ok() != Some(1))
+            {
+                return Err("DAT 需使用二维 POINT 网格。".into());
+            }
+            let first = lines.map_while(Result::ok).find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .ok_or("DAT 网格没有数据行。")?;
+            let fields = first.split('#').next().unwrap_or("").split_ascii_whitespace().collect::<Vec<_>>();
+            if fields.len() != variables.len() || fields.iter().any(|value| value.parse::<f64>().map_or(true, f64::is_infinite)) {
+                return Err("DAT 首行的数据列数或数值无效。".into());
+            }
+            return Ok(DatHeader { units: dat_units(&preamble)?, variables, cols, rows });
+        }
+        preamble.push_str(trimmed);
+        preamble.push('\n');
+    }
+    Err("DAT 中缺少 ZONE 网格声明。".into())
+}
+
+fn validate_header(path: &Path) -> Result<DatHeader, String> {
+    dat_header(path).map_err(|error| format!("DAT {}：{error}", path.display()))
+}
+
+fn nested_id(path: &Path) -> Option<&str> {
+    let id = path.file_name()?.to_str()?.strip_prefix("PIVlab_")?;
+    validate_id(id).ok()?;
+    Some(id)
+}
+
+fn marker(folder: &Path) -> Result<Option<SystemTime>, String> {
+    let path = folder.join(PIV_MARKER);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_file() || is_link(&metadata) || metadata.len() != 32 {
+        return Err(format!("无法验证 DAT 批次发布标记：{}", path.display()));
+    }
+    let id = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    validate_id(&id)?;
+    if nested_id(folder).is_some_and(|nested| nested != id) {
+        return Err(format!("DAT 发布标记与批次目录不一致：{}", folder.display()));
+    }
+    Ok(Some(metadata.modified().unwrap_or(UNIX_EPOCH)))
+}
+
+fn frame_number(path: &Path) -> Option<usize> {
+    let digits = path.file_stem()?.to_str()?.strip_prefix("PIVlab_")?;
+    let number = digits.parse::<usize>().ok()?;
+    (number > 0 && digits == format!("{number:04}")).then_some(number)
+}
+
+fn dat_files(folder: &Path, managed: bool) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|error| format!("无法读取 DAT 目录 {}：{error}", folder.display()))? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if extension(&path) != "dat" || path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            || (managed && frame_number(&path).is_none())
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || is_link(&metadata) || metadata.len() == 0 {
+            return Err(format!("DAT 文件为空、为链接或不可读取：{}", path.display()));
+        }
+        files.push(path);
+    }
+    files.sort_unstable_by(|left, right| frame_number(left).cmp(&frame_number(right)).then_with(|| left.cmp(right)));
+    Ok(files)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
+}
+
+fn choose_dat(stage: &Path, requested: Option<&str>) -> Result<DatBatch, String> {
+    if !directory_exists(stage)? {
+        return Err(format!("此工况尚未导出 DAT：{}", stage.display()));
+    }
+    let stage = dunce::canonicalize(stage).map_err(|error| error.to_string())?;
+    if let Some(requested) = requested {
+        let path = clean_path(requested);
+        if same_path(path, &stage) {
+            return read_batch(&stage, marker(&stage)?.is_some());
+        }
+        if !path.parent().is_some_and(|parent| same_path(parent, &stage)) || nested_id(path).is_none()
+            || !directory_exists(path)? || marker(path)?.is_none()
+        {
+            return Err("指定的 DAT 目录必须为本工况的 Tecplot 阶段或其已发布批次。".into());
+        }
+        return read_batch(path, true);
+    }
+
+    let mut published = Vec::new();
+    for entry in fs::read_dir(&stage).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if nested_id(&path).is_some() && directory_exists(&path)? {
+            if let Some(time) = marker(&path)? {
+                published.push((time, path));
+            }
+        }
+    }
+    if let Some(time) = marker(&stage)? {
+        published.push((time, stage.clone()));
+    }
+    if let Some((_, path)) = published.into_iter().max() {
+        return read_batch(&path, true);
+    }
+    read_batch(&stage, false)
+}
+
+fn read_batch(folder: &Path, managed: bool) -> Result<DatBatch, String> {
+    let mut files = dat_files(folder, managed)?;
+    if files.is_empty() {
+        return Err(format!("此工况没有已完成的 DAT：{}", folder.display()));
+    }
+    if managed && files.iter().enumerate().any(|(index, path)| frame_number(path) != Some(index + 1)) {
+        return Err(format!("已发布的 DAT 批次帧号不连续：{}", folder.display()));
+    }
+    let mut first_error = None;
+    let (first, header) = files.iter().enumerate().find_map(|(index, path)| match validate_header(path) {
+        Ok(header) => Some((index, header)),
+        Err(error) => {
+            first_error.get_or_insert(error);
+            None
+        }
+    }).ok_or_else(|| first_error.unwrap_or_else(|| "此工况没有有效的 DAT。".into()))?;
+    files.drain(..first);
+    for index in [files.len() / 2, files.len() - 1] {
+        if index > 0 && validate_header(&files[index])? != header {
+            return Err("DAT 批次的样本文件使用了不同的网格、变量或单位。".into());
+        }
+    }
+    Ok(DatBatch { path: folder.to_path_buf(), files, header })
+}
+
+struct RenderTools {
+    exe: PathBuf,
+    python: PathBuf,
+}
+
+impl RenderTools {
+    fn detect() -> Result<Self, String> {
+        Ok(Self {
+            exe: detect_tecplot().ok_or("未检测到 Tecplot 360，请安装 Tecplot 360 或将 tec360.exe 加入 PATH。")?,
+            python: detect_python().ok_or("未检测到可运行 Tecplot 出图的 Python 环境（需要 NumPy 和 Pillow）。")?,
+        })
+    }
+}
+
+fn check_units(settings: &RuntimeSettings, batch: Option<&DatBatch>) -> Result<(), String> {
+    let units = batch.map_or(DatUnits::Pixel, |batch| batch.header.units);
+    match (settings.physical(), units) {
+        (true, DatUnits::Pixel) => settings.require_calibration(),
+        (false, DatUnits::Si | DatUnits::Millimetres) => Err("该 DAT 已校准为物理单位，请选择物理单位出图。".into()),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaseReadiness {
+    name: String,
+    dat_path: Option<PathBuf>,
+    dat_count: usize,
+    dat_issue: Option<String>,
+    tecplot_issue: Option<String>,
+    piv_issue: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_workbench_cases(root: String, cases: Vec<String>) -> Result<Vec<CaseReadiness>, String> {
+    blocking(move || {
+        let directory = experiment_root(&root)?;
+        if cases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let visible: std::collections::HashMap<_, _> = case_directories(&directory)?.into_iter().collect();
+        let tools = RenderTools::detect();
+        let experiment = experiment_profile(&directory);
+        Ok(cases.into_iter().map(|name| {
+            let Some(case) = visible.get(&name) else {
+                let issue = "工况目录已不存在或不属于当前实验。".to_owned();
+                return CaseReadiness { name, dat_path: None, dat_count: 0, dat_issue: Some(issue.clone()),
+                    tecplot_issue: Some(issue.clone()), piv_issue: Some(issue) };
+            };
+            let dat = dat_stage(case).and_then(|stage| choose_dat(&stage, None));
+            let settings = tools.as_ref().map_err(String::clone)
+                .and_then(|_| result_stage(case))
+                .and_then(|_| experiment.as_ref().map_err(String::clone))
+                .and_then(|experiment| effective_settings(case, experiment.as_ref()))
+                .and_then(|settings| check_units(&settings, dat.as_ref().ok()));
+            let piv_issue = if dat.is_err() {
+                let calculation = effective_calculation(&root, &name);
+                let issues = configuration(&root, &name, calculation.as_ref().map_err(String::as_str));
+                issues["issues"].as_array().and_then(|issues| issues.first()).and_then(|issue| issue.as_str()).map(str::to_owned)
+            } else {
+                None
+            };
+            CaseReadiness {
+                name,
+                dat_path: dat.as_ref().ok().map(|batch| batch.path.clone()),
+                dat_count: dat.as_ref().map_or(0, |batch| batch.files.len()),
+                dat_issue: dat.err(),
+                tecplot_issue: settings.err(),
+                piv_issue,
+            }
+        }).collect())
+    }).await
+}
+
+fn result_stage(case: &Path) -> Result<PathBuf, String> {
+    Ok(case.join(stage_name(case, RESULTS_STAGE.0, RESULTS_STAGE.1)?))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderRequest<'a> {
+    sources: &'a [PathBuf],
+    output: &'a Path,
+    exe: &'a Path,
+    settings: &'a RuntimeSettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_ranges: Option<&'a Ranges>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RenderProgress {
+    phase: String,
+    completed: usize,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RenderResult {
+    path: PathBuf,
+    files: usize,
+    template: PathBuf,
+}
+
+fn last_error(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(8192);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let stderr = String::from_utf8_lossy(&bytes);
+    let error = stderr.lines().rev().find(|line| !line.trim().is_empty())?.trim();
+    Some(error.to_owned())
+}
+
+fn invoke_worker(tools: &RenderTools, root: &Path, request: &RenderRequest<'_>, progress: &Channel<RenderProgress>) -> Result<RenderResult, String> {
+    let io_error = |error| format!("Tecplot 出图任务文件读写失败：{error}");
+    fs::write(root.join(WORKER), include_bytes!("tecplot_worker.py")).map_err(io_error)?;
+    fs::write(root.join(VORTICITY_STYLE), include_bytes!("tecplot_vorticity_pixel.sty")).map_err(io_error)?;
+    let request_file = root.join("request.json");
+    fs::write(&request_file, serde_json::to_vec(request).map_err(|error| error.to_string())?).map_err(io_error)?;
+    let stderr_path = root.join("stderr.log");
+    let stderr = File::create(&stderr_path).map_err(io_error)?;
+    let mut child = hidden_command(&tools.python)
+        .args(["-I", "-B", "-u", "-X", "utf8"])
+        .arg(root.join(WORKER)).arg(request_file)
+        .current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr)
+        .spawn().map_err(|error| format!("无法启动 Tecplot 出图程序：{error}"))?;
+    let mut worker_error = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => {
+                    if let Ok(event) = serde_json::from_str::<RenderProgress>(&line) {
+                        if event.phase == "error" {
+                            worker_error.clone_from(&event.message);
+                        }
+                        let _ = progress.send(event);
+                    }
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    worker_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let status = child.wait().map_err(|error| format!("无法等待 Tecplot 出图程序：{error}"))?;
+    if !status.success() {
+        let error = worker_error.or_else(|| last_error(&stderr_path)).unwrap_or_else(|| status.to_string());
+        return Err(format!("Tecplot 出图失败：{error}"));
+    }
+    let data = fs::read(root.join("result.json")).map_err(io_error)?;
+    serde_json::from_slice(&data).map_err(|error| format!("Tecplot 出图结果无效：{error}"))
+}
+
+#[tauri::command]
+pub(crate) async fn run_tecplot_case(
+    root: String, case: String, dat_path: Option<String>, on_progress: Channel<RenderProgress>,
+) -> Result<RenderResult, String> {
+    blocking(move || {
+        let _job = TECPLOT_JOB.try_lock().map_err(|_| "已有 Tecplot 出图任务正在运行。")?;
+        // Keep the PIV reset and publish paths away from the files being rendered.
+        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待正在运行的 PIV 批处理完成，再开始 Tecplot 出图。")?;
+        let directory = experiment_root(&root)?;
+        let (_, folder) = case_directories(&directory)?.into_iter().find(|(name, _)| *name == case)
+            .ok_or("工况目录已不存在或不属于当前实验。")?;
+        let settings = effective_settings(&folder, experiment_profile(&directory)?.as_ref())?;
+        let dat = choose_dat(&dat_stage(&folder)?, dat_path.as_deref())?;
+        check_units(&settings, Some(&dat))?;
+        let limit = if settings.limit == 0 { dat.files.len() } else { settings.limit.min(dat.files.len()) };
+        let sources = &dat.files[..limit];
+        let _ = on_progress.send(RenderProgress { phase: "prepare".into(), completed: 0, total: limit, message: None });
+        for path in sources.iter().skip(1) {
+            if validate_header(path)? != dat.header {
+                return Err(format!("DAT 文件的网格、变量或单位与批次不一致：{}", path.display()));
+            }
+        }
+
+        let tools = RenderTools::detect()?;
+        let results = result_stage(&folder)?;
+        if !directory_exists(&results)? {
+            fs::create_dir(&results).map_err(|error| format!("无法创建 Tecplot 结果目录 {}：{error}", results.display()))?;
+        }
+        let id = job_id()?;
+        let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
+        let output = scratch.0.join("output");
+        let request = RenderRequest { sources, output: &output, exe: &tools.exe, settings: &settings,
+            shared_ranges: settings.shared_ranges.as_ref() };
+        let rendered = invoke_worker(&tools, &scratch.0, &request, &on_progress)?;
+        let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
+        if rendered.files == 0 || rendered.path != output || !directory_exists(&output)?
+            || !fs::symlink_metadata(&rendered.template).is_ok_and(|meta| meta.is_file() && !is_link(&meta) && meta.len() > 0)
+            || !dunce::canonicalize(&rendered.template).is_ok_and(|canonical| canonical == rendered.template)
+        {
+            return Err("Tecplot 出图结果不完整，无法发布。".into());
+        }
+        let target = results.join(format!("Tecplot_{id}"));
+        fs::rename(&output, &target).map_err(|error| format!("Tecplot 出图结果发布失败：{error}"))?;
+        let _ = on_progress.send(RenderProgress { phase: "publish".into(), completed: limit, total: limit, message: None });
+        Ok(RenderResult { template: target.join(template), path: target, files: rendered.files })
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: &str = concat!(
+        "# conversion factor xy (px -> m): 1, conversion factor uv (px/frame -> m/s): 1\n",
+        "# x [px] y [px] u [px/frame] v [px/frame]\n",
+        "VARIABLES = \"x\", \"y\", \"u\", \"v\", \"isNaN\", \"vorticity\", \"magnitude\"\n",
+        "ZONE I=2, J=2, K=1, F=POINT\n",
+        "0 0 0 0 0 0 0\n1 0 0 0 0 0 0\n0 1 0 0 0 0 0\n1 1 0 0 0 0 0\n",
+    );
+
+    #[test]
+    fn explicitly_selected_publish_uses_only_its_own_dat_files() -> Result<(), String> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let stage = fixture.0.join("02_tecplot");
+        let id = "0123456789abcdef0123456789abcdef";
+        let published = stage.join(format!("PIVlab_{id}"));
+        fs::create_dir_all(&published).map_err(|error| error.to_string())?;
+        for path in [stage.join("old.dat"), published.join("PIVlab_0001.dat")] {
+            fs::write(path, FRAME).map_err(|error| error.to_string())?;
+        }
+        let selected = published.to_str().ok_or("invalid test path")?;
+        assert!(choose_dat(&stage, Some(selected)).is_err());
+        fs::write(published.join(PIV_MARKER), id).map_err(|error| error.to_string())?;
+        let batch = choose_dat(&stage, Some(selected))?;
+        assert_eq!(batch.files, [published.join("PIVlab_0001.dat")]);
+        assert_eq!(batch.header.units, DatUnits::Pixel);
+        assert_eq!(choose_dat(&stage, None)?.path, published);
+        assert!(choose_dat(&stage, fixture.0.to_str()).is_err());
+        fs::write(published.join("PIVlab_0003.dat"), FRAME).map_err(|error| error.to_string())?;
+        assert!(choose_dat(&stage, Some(selected)).is_err());
+        Ok(())
+    }
+}

@@ -54,9 +54,11 @@ export type AnalysisProgress = {
   total: number
   elapsedSeconds: number
   skipped?: boolean
+  outputPath?: string
 }
 
 export type BatchEvent = AnalysisProgress | { phase: 'sample'; preview?: Trial } | { phase: 'configuration'; configuration: BatchConfiguration }
+  | { phase: 'notice'; message: string }
 
 export type AnalysisResult = {
   /** Directory containing one Tecplot DAT file for each processed image pair. */
@@ -69,13 +71,33 @@ export type AnalysisResult = {
   elapsedSeconds: number
 }
 
+export type RecoveredBatch = {
+  name: string
+  id: string
+  images: number
+  preprocessing: Preprocessing
+  paused: boolean
+  error: string | null
+  progress: AnalysisProgress[]
+}
+
+export function recoverMatlabBatches(root: string) {
+  return invoke<RecoveredBatch[]>('recover_matlab_batches', { root })
+}
+
+export function resetPivCase(root: string, name: string) {
+  return invoke<void>('reset_piv_case', { root, case: name })
+}
+
 export function analyzeImages(
-  engine: PivEngine, root: string, name: string, images: number, preprocessing: Preprocessing, runId: string, report: (event: BatchEvent) => void,
+  engine: PivEngine, root: string, name: string, images: number, preprocessing: Preprocessing, runId: string,
+  matlabWorkers: number, report: (event: BatchEvent) => void,
 ) {
   const onProgress = new Channel<BatchEvent>()
   onProgress.onmessage = report
   const command = engine.python ? 'plugin:' + pythonPivPreview.id + '|analyze' : 'analyze_pivlab_batch'
-  return invoke<AnalysisResult | { paused: true }>(command, { root, case: name, images, preprocessing, pythonPreprocessing: engine.pythonPreprocessing, runId, onProgress })
+  return invoke<AnalysisResult | { paused: true }>(command, { root, case: name, images, preprocessing, pythonPreprocessing: engine.pythonPreprocessing,
+    runId, onProgress, ...(engine.python ? {} : { matlabWorkers }) })
 }
 
 export function pausePivBatch(runId: string) {
