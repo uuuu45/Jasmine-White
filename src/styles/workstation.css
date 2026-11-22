@@ -137,7 +137,22 @@ small { color: var(--muted); font-size: 12px; }
 }
 .sidebar-foot .status-dot { background: var(--nav-accent); }
 
+.workspace-background {
+  grid-area: 2 / 2 / 3 / 3;
+  align-self: end;
+  justify-self: end;
+  width: min(43%, 450px);
+  height: min(58%, 420px);
+  margin-inline-end: clamp(12px, 3.5vw, 54px);
+  margin-block-end: 58px;
+  object-fit: contain;
+  object-position: right bottom;
+  pointer-events: none;
+  user-select: none;
+}
+
 .workspace {
+  grid-area: 2 / 2 / 3 / 3;
   min-width: 0;
   overflow: auto;
   display: flex;
@@ -147,6 +162,8 @@ small { color: var(--muted); font-size: 12px; }
   scroll-padding-block-end: 76px;
 }
 .workspace > * { flex: 0 0 auto; }
+.workspace[data-portrait] { z-index: 1; }
+.workspace[data-portrait] :where(.panel) { background-color: color-mix(in srgb, var(--panel) 70%, transparent); }
 .page-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .page-icon { width: 44px; height: 44px; color: var(--accent); background: var(--accent-wash); border: 1px solid var(--line); }
 .page-heading h1 { font-size: 25px; font-weight: 650; line-height: 1.28; }
@@ -376,7 +393,35 @@ td { padding: 0; }
 .swatch i:first-child { background: var(--swatch-a); }
 .swatch i:nth-child(2) { background: var(--swatch-b); }
 .swatch i:last-child { background: var(--swatch-c); }
-.gallery-empty { display: grid; justify-items: center; align-content: center; gap: 8px; min-height: 124px; border: 1px dashed var(--line); border-radius: 6px; background: var(--well); }
+.background-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 156px));
+  gap: 12px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.background-option {
+  position: relative;
+  display: grid;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--well);
+  cursor: pointer;
+}
+.background-option:has(:checked) { border-color: var(--accent); }
+.background-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.background-option input { position: absolute; opacity: 0; }
+.background-option img { display: block; width: 100%; object-fit: contain; object-position: center bottom; }
+.background-option span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; padding: 4px 9px; background: var(--panel); }
+.background-option svg { color: var(--accent); }
+.background-gallery:disabled { opacity: .6; }
+.background-gallery:disabled .background-option { cursor: not-allowed; }
+.background-opacity { max-width: 324px; }
+.background-opacity span { display: flex; justify-content: space-between; gap: 12px; }
+.background-opacity input { width: 100%; margin-inline: 0; }
 
 @media (max-width: 1120px) {
   :root { --sidebar-width: 180px; --page-padding: 18px; }

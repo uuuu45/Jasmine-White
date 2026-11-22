@@ -19,6 +19,7 @@ import { usePlugins } from './plugins/usePlugins'
 import { pythonPivPreview } from './plugins/python-piv-preview'
 import { pythonPreprocessing } from './plugins/python-preprocessing'
 import { themes, type Theme } from './themes'
+import { readWorkspaceBackground, saveWorkspaceBackground, workspacePortraits, type WorkspaceBackground } from './workspaceBackground'
 
 const modules = [
   { id: 'experiment', label: '实验准备', description: '配置实验目录与工况生成参数', icon: FlaskConical },
@@ -46,6 +47,9 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
     if (restorePlugins) void invoke('activate_workstation').catch(() => {})
   }, [restorePlugins])
   const [theme, setTheme] = useState<Theme>('E')
+  const [background, setBackground] = useState(readWorkspaceBackground)
+  const showBackground = background.enabled && background.opacity > 0
+  const portrait = workspacePortraits.find(option => option.id === background.portrait) ?? workspacePortraits[0]
   const experiment = useExperimentPreparation()
   const plugins = usePlugins()
   const toolchain = useToolchain()
@@ -61,6 +65,11 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
   function applyTheme(next: Theme) {
     document.documentElement.dataset.theme = next
     setTheme(next)
+  }
+
+  function changeBackground(next: WorkspaceBackground) {
+    setBackground(next)
+    saveWorkspaceBackground(next)
   }
 
   function navigate(item: Module) {
@@ -102,7 +111,11 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       </label>
     </header>
 
-    {modules.filter(item => visited.has(item.id)).map(item => <main className="workspace" key={item.id} hidden={item.id !== current.id}>
+    {showBackground && <img className="workspace-background" src={portrait.image} alt="" draggable={false}
+      style={{ opacity: background.opacity / 100 }} />}
+
+    {modules.filter(item => visited.has(item.id)).map(item => <main className="workspace" key={item.id}
+      hidden={item.id !== current.id} data-portrait={showBackground || undefined}>
       <div className="page-heading">
         <span className="page-icon"><item.icon size={23} strokeWidth={1.65} aria-hidden="true" /></span>
         <div><h1>{item.label}</h1><p>{item.description}</p></div>
@@ -113,7 +126,8 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
       {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
       {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} />}
-      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
+      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} background={background} changeBackground={changeBackground}
+        plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
     </main>)}
 
     <footer className="statusbar">

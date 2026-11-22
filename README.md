@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.4`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.5.0`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -12,7 +12,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | 运行工作站 | 支持仅 PIV 分析、仅 Tecplot 出图、PIV → Tecplot。工作站按工况检查输入与配置，并从可执行的阶段开始运行。使用 MATLAB 矢量计算时保存两份原生 PIVlab Session。 |
 | 图像转视频 | 可扫描 Raw 原图与 Tecplot 瞬态序列、抽帧、配置播放帧率并通过 FFmpeg 批量导出 H.264 MP4。 |
 | 实验归档 | 可扫描 DAT 和结果图，按预处理 → 矢量计算显示已有 DAT 批次的运行引擎，统计占用空间及预览清理计划。 |
-| 设置 | 支持主题切换、内置资源监控、Python 图像预处理和 Python PIV 矢量计算插件启停、重启软件及 MATLAB、PIVlab、Tecplot 360 一键检测。 |
+| 设置 | 支持主题切换、工作区人物背景、内置资源监控、Python 图像预处理和 Python PIV 矢量计算插件启停、重启软件及 MATLAB、PIVlab、Tecplot 360 一键检测。 |
 
 「归档清理」用不同颜色和图标区分 Python、MATLAB 及两种混合流程。混合标签从左到右表示预处理引擎和矢量计算引擎。旧批次缺少来源记录时，相应阶段显示为未知。
 
@@ -132,5 +132,7 @@ npm.cmd run tauri build -- --no-bundle -- --locked
 Windows 应用与 NSIS 安装程序使用用户选定的青色重绘图标。鼠族角色造型来自用户提供的《环世界》参考图，重绘加入了白茉莉胸针和流线。[PNG 图稿](src-tauri/icons/icon.png) · [Windows ICO](src-tauri/icons/icon.ico)
 
 界面侧栏的品牌标志取自胸针上的白茉莉花。[透明 PNG](src/assets/jasmine-flower.png)
+
+「设置 → 背景设置 → 背景图库」可选白茉莉和卷轴两张人物图。默认以 38% 不透明度显示白茉莉，图片固定在工作区右下角。开关、人物与不透明度即时生效，软件重启后恢复上次选择。
 
 归档页的蛇形图标来自 Microsoft，调整了图标尺寸和颜色，按 CC BY 4.0 使用。[VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
