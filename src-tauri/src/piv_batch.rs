@@ -13,7 +13,7 @@ use crate::{
     conditions::{blocking, case_directories, experiment_root, image_names, raw_directory},
     experiment::{directory_exists, is_link, stage_name, STAGES, TECPLOT_STAGE},
     mask_editor::native_geometry,
-    pivlab::{copy_geometry, job_id, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
+    pivlab::{copy_geometry, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
     piv_checkpoint::{self, Checkpoint},
     piv_dat::{self, Engine, RunEngines},
     pivlab_calculation::{effective_calculation, write_vector_scripts, EffectiveCalculation, Trial},
@@ -433,10 +433,7 @@ pub(crate) async fn analyze_pivlab_batch(
         if !directory_exists(&stage)? {
             fs::create_dir(&stage).map_err(|error| format!("无法创建 PIVlab 目录：{error}"))?;
         }
-        let id = match run_id {
-            Some(id) => { piv_checkpoint::validate_id(&id)?; id }
-            None => job_id()?,
-        };
+        let id = piv_checkpoint::batch_id(run_id)?;
         let output = dat_stage(folder)?;
         let (checkpoint, temporary) = if python_preprocessing == Some(true) {
             (None, Some(JobDirectory::create(&stage, &format!(".matlab-piv-{id}"))?))
@@ -646,6 +643,7 @@ pub(crate) fn prepare_with_matlab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pivlab::job_id;
 
     #[test]
     fn reads_existing_matlab_scientific_notation_summary() -> Result<(), String> {

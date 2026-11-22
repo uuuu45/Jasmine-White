@@ -42,6 +42,10 @@ type Settings = {
   timeoutSeconds: Numeric
   parallelWorkers: Numeric
   saveLpk: boolean
+  vorticitySmoothing: boolean
+  vorticitySmoothingStrength: Numeric
+  vorticityWideDifference: boolean
+  vorticityDifferenceStep: Numeric
 }
 type Profile = { path: string; settings: Partial<Settings> }
 type Calibration = {
@@ -67,6 +71,8 @@ const defaults: Settings = {
   scaleMode: 'per_case', figureLayout: 'independent', rangeMode: 'auto_robust', instantRangeMode: 'auto_robust', overlay: 'none',
   ranges: defaultRanges['instant:pixel'],
   limit: 0, chunkSize: 25, timeoutSeconds: 600, parallelWorkers: 0, saveLpk: false,
+  vorticitySmoothing: false, vorticitySmoothingStrength: 0.2,
+  vorticityWideDifference: false, vorticityDifferenceStep: 2,
 }
 
 function rangeView(settings: Pick<Settings, 'mode' | 'units'>): RangeView {
@@ -163,11 +169,11 @@ function PathInput({ id, label, value, kind, placeholder, onChange, onError }: {
   </div>
 }
 
-function NumberInput({ label, value, onChange, min, max, disabled, contextualLabel }: {
-  label: string; value: Numeric; onChange: (value: Numeric) => void; min?: number; max?: number; disabled?: boolean; contextualLabel?: string
+function NumberInput({ label, value, onChange, min, max, step, disabled, contextualLabel }: {
+  label: string; value: Numeric; onChange: (value: Numeric) => void; min?: number; max?: number; step?: number; disabled?: boolean; contextualLabel?: string
 }) {
   return <label className="field"><span>{label}</span>
-    <input type="number" value={value} min={min} max={max} step={min === undefined ? 'any' : 1}
+    <input type="number" value={value} min={min} max={max} step={step ?? (min === undefined ? 'any' : 1)}
       aria-label={contextualLabel}
       disabled={disabled} onChange={event => onChange(event.target.value === '' ? '' : event.target.valueAsNumber)} />
   </label>
@@ -205,6 +211,13 @@ function RangeModeOptions() {
 }
 
 function validate(settings: Settings) {
+  const strength = settings.vorticitySmoothingStrength
+  if (settings.vorticitySmoothing && (typeof strength !== 'number' || !(strength >= 0.01 && strength <= 1))) {
+    return '二维速度平滑强度请输入 0.01–1。'
+  }
+  if (settings.vorticityWideDifference && !positiveInteger(settings.vorticityDifferenceStep, 1, 8)) {
+    return '涡量差分半径请输入 1–8 的整数。'
+  }
   if (settings.mode === 'instant_four' && !settings.products.length) return '至少选择一种瞬态出图变量。'
   if (!settings.normalPng && !settings.highPng && !settings.saveLpk) return '至少选择一种输出格式。'
   const combined = settings.mode === 'mean_four' && settings.figureLayout !== 'independent'
@@ -502,6 +515,24 @@ export function TecplotParameters({ root, cases, unavailable }: {
         </div>}
 
         {tab === '批次与高级设置' && <>
+          <fieldset className="tecplot-range tecplot-pair">
+            <legend>涡量后处理</legend>
+            <div className="tecplot-group">
+              <Toggle checked={draft.vorticitySmoothing} onChange={vorticitySmoothing => update({ vorticitySmoothing })}>
+                二维速度平滑
+              </Toggle>
+              <NumberInput label="平滑强度" value={draft.vorticitySmoothingStrength} min={0.01} max={1} step={0.01}
+                disabled={!draft.vorticitySmoothing} onChange={vorticitySmoothingStrength => update({ vorticitySmoothingStrength })} />
+            </div>
+            <div className="tecplot-group">
+              <Toggle checked={draft.vorticityWideDifference} onChange={vorticityWideDifference => update({ vorticityWideDifference })}>
+                自定义涡量差分半径
+              </Toggle>
+              <NumberInput label="单侧半径（网格数）" value={draft.vorticityDifferenceStep} min={1} max={8}
+                disabled={!draft.vorticityWideDifference} onChange={vorticityDifferenceStep => update({ vorticityDifferenceStep })} />
+            </div>
+          </fieldset>
+          <small>使用已有 DAT。两项同时启用时，先平滑速度，再计算涡量。</small>
           <div className="tecplot-pair">
             <NumberInput label="DAT 帧数上限（0 为全部）" value={draft.limit} min={0} onChange={limit => update({ limit })} />
             <NumberInput label="每批 DAT 帧数" value={draft.chunkSize} min={1} onChange={chunkSize => update({ chunkSize })} />

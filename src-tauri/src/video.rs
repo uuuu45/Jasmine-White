@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::{
     conditions::{blocking, experiment_root},
-    experiment::is_link,
+    experiment::{is_link, publish_export},
     pivlab::{job_id, JobDirectory},
     toolchain::{hidden_command, installed_exe},
 };
@@ -122,6 +122,53 @@ fn label(folder: &Path, source: Source) -> String {
     folder.components().enumerate().filter(|(index, item)| {
         !(*index == 1 && source.stage(&item.as_os_str().to_string_lossy()))
     }).map(|(_, item)| item.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" / ")
+}
+
+fn video_file_name(folder: &Path, source: Source) -> String {
+    let prefix = match source { Source::Raw => "raw", Source::Tecplot => "tecplot" };
+    let parts = folder.components().enumerate().filter_map(|(index, item)| {
+        let part = item.as_os_str().to_str()?;
+        if index == 1 && source.stage(part) {
+            return None;
+        }
+        if source == Source::Tecplot && index > 1 {
+            if part.starts_with("Tecplot_") {
+                return None;
+            }
+            if let Some((group, _)) = part.split_once('_') {
+                match group {
+                    "00" => return Some("combined"),
+                    "01" => return Some("speed_streamlines"),
+                    "02" => return Some("u_velocity"),
+                    "03" => return Some("v_velocity"),
+                    "04" => return Some("vorticity"),
+                    _ => {}
+                }
+            }
+            return Some(part.strip_prefix("png_high_").or_else(|| part.strip_prefix("png_")).unwrap_or(part));
+        }
+        Some(part)
+    }).collect::<Vec<_>>().join("_");
+    let mut name = parts.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>().join("_").to_ascii_lowercase();
+    name.truncate(100);
+    let name = name.trim_end_matches('_');
+    let name = if name.is_empty() { "sequence" } else { name };
+    format!("{prefix}_{name}.mp4")
+}
+
+fn publish_video(pending: &Path, output: &Path, filename: &str) -> Result<PathBuf, String> {
+    let stem = filename.strip_suffix(".mp4").ok_or("无效的 MP4 文件名。")?;
+    for number in 1..=u32::MAX {
+        let path = if number == 1 { output.join(filename) } else { output.join(format!("{stem}_{number:02}.mp4")) };
+        match publish_export(pending, &path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("无法保存 MP4：{error}")),
+        }
+    }
+    Err("MP4 输出编号已用完。".into())
 }
 
 #[tauri::command]
@@ -319,12 +366,47 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
         if fingerprint(&after)? != request.fingerprint {
             return Err("导出期间图片序列发生变化，请重新扫描。".into());
         }
-        let basename: String = label(relative, request.source).chars()
-            .map(|character| if "<>:\"/\\|?*".contains(character) || character.is_control() { '_' } else { character })
-            .take(100).collect();
-        let basename = basename.trim().trim_end_matches('.');
-        let path = output.join(format!("{basename}-{id}.mp4"));
-        fs::rename(&pending,&path).map_err(|error| format!("无法保存 MP4：{error}"))?;
+        let path = publish_video(&pending, &output, &video_file_name(relative, request.source))?;
         Ok(Output { path, frames: frames.len(), seconds: frames.len() as f64 / request.fps })
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_video_keeps_existing_export() -> Result<(), String> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let pending = fixture.0.join("pending.mp4");
+        let original = fixture.0.join("raw_case.mp4");
+        fs::write(&pending, b"new").map_err(|error| error.to_string())?;
+        fs::write(&original, b"old").map_err(|error| error.to_string())?;
+        let result = publish_video(&pending, &fixture.0, "raw_case.mp4")?;
+        assert_eq!(result, fixture.0.join("raw_case_02.mp4"));
+        assert_eq!(fs::read(original).unwrap(), b"old");
+        assert_eq!(fs::read(result).unwrap(), b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn video_names_keep_case_plot_and_resolution() {
+        let raw = Path::new("工况 D090_gain_v010_r01/00_raw/相机 A");
+        assert_eq!(video_file_name(raw, Source::Raw), "raw_d090_gain_v010_r01_a.mp4");
+        for batch in ["Tecplot_123-456", "Tecplot_01"] {
+            let plot = PathBuf::from("D090_GAIN_V010_R01/03_result").join(batch)
+                .join("04_vorticity/png_high_3840px");
+            assert_eq!(video_file_name(&plot, Source::Tecplot),
+                "tecplot_d090_gain_v010_r01_vorticity_3840px.mp4");
+        }
+    }
+
+    #[test]
+    fn video_names_cover_non_ascii_and_long_sequences() {
+        let non_ascii = Path::new("实验组/00_raw/图像序列");
+        assert_eq!(video_file_name(non_ascii, Source::Raw), "raw_sequence.mp4");
+        let folder = PathBuf::from("A".repeat(120)).join("00_raw");
+        assert_eq!(video_file_name(&folder, Source::Raw),
+            format!("raw_{}.mp4", "a".repeat(100)));
+    }
 }

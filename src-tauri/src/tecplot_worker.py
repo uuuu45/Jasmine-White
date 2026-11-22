@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
+from functools import lru_cache
 from dataclasses import dataclass
 import json
 import math
@@ -20,14 +21,15 @@ from PIL import Image, ImageDraw, ImageFont
 
 # Product labels, masks, and equal-frame means follow the Gradio exporter.
 PRODUCTS = {
-    'speed': ('01_速度流线', 'magnitude', 'speed and streamlines'),
-    'u': ('02_U速度', 'u', 'U velocity'),
-    'v': ('03_V速度', 'v', 'V velocity'),
-    'vorticity': ('04_涡量', 'vorticity', 'vorticity'),
+    'speed': ('01_speed_streamlines', 'magnitude', 'speed and streamlines'),
+    'u': ('02_u_velocity', 'u', 'U velocity'),
+    'v': ('03_v_velocity', 'v', 'V velocity'),
+    'vorticity': ('04_vorticity', 'vorticity', 'vorticity'),
 }
 DEFAULTS = {'speed': (0, 600), 'u': (-600, 600), 'v': (-600, 600), 'vorticity': (-300, 300)}
 PIXEL_DEFAULTS = {'speed': (0, 12), 'u': (-12, 12), 'v': (-12, 12), 'vorticity': (-.09, .09)}
 REQUIRED = {'x', 'y', 'u', 'v', 'isNaN', 'magnitude', 'vorticity'}
+VORTICITY_MASK = 'vorticityIsNaN'
 GRADIENTS = {'vorticity', 'divergence', 'shear_rate', 'simple_strain'}
 STYLE = Path(__file__).with_name('tecplot_vorticity_pixel.sty')
 
@@ -51,7 +53,10 @@ class Frame:
 
     def write(self, path, units):
         exported = np.where(np.isfinite(self.data), self.data, 0)
-        exported[:, self.names.index('isNaN')] = ~self.valid | ~np.isfinite(self.column('vorticity'))
+        blanked = ~self.valid
+        if VORTICITY_MASK not in self.names:
+            blanked |= ~np.isfinite(self.column('vorticity'))
+        exported[:, self.names.index('isNaN')] = blanked
         coordinate, velocity, gradient = ('px', 'px/frame', '1/frame') if units == 'pixel' else ('mm', 'mm/s', '1/s')
         units_by_column = dict.fromkeys(GRADIENTS, gradient)
         units_by_column.update(x=coordinate, y=coordinate, u=velocity, v=velocity, magnitude=velocity,
@@ -145,7 +150,90 @@ def read_calibration(path):
     return spatial, interval / 1000
 
 
-def read_mean(sources, first, units, calibration, phase):
+def spring_fill(velocity, valid):
+    # PIVlab inpaint_nans(..., 4) minimizes the sum of squared differences
+    # along horizontal and vertical springs with the measured velocities fixed.
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    if valid.all():
+        return velocity
+    rows, cols = np.nonzero(~valid)
+    n = len(rows)
+    labels = np.full(valid.shape, -1, dtype=np.intp)
+    labels[rows, cols] = np.arange(n)
+    rhs = np.zeros((n, 2))
+    degree = np.zeros(n)
+    edges = []
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        r, c = rows + dy, cols + dx
+        inside = (r >= 0) & (r < valid.shape[0]) & (c >= 0) & (c < valid.shape[1])
+        origin = np.flatnonzero(inside)
+        r, c = r[inside], c[inside]
+        degree[origin] += 1
+        neighbor = labels[r, c]
+        known = neighbor < 0
+        rhs[origin[known]] += velocity[r[known], c[known]]
+        edges.append((origin[~known], neighbor[~known]))
+    indices = np.arange(n)
+    i = np.concatenate([indices, *(left for left, _ in edges)])
+    j = np.concatenate([indices, *(right for _, right in edges)])
+    matrix = coo_matrix((np.concatenate([degree, -np.ones(len(i) - n)]), (i, j)), shape=(n, n)).tocsc()
+    filled = velocity.copy()
+    filled[rows, cols] = spsolve(matrix, rhs).reshape(n, 2)
+    return filled
+
+
+@lru_cache(maxsize=4)
+def smoothing_response(shape, strength):
+    # Fixed-strength Garcia smoothn on a complete grid, as used by PIVlab.
+    y, x = (2 * np.cos(np.pi * np.arange(n) / n) - 2 for n in shape)
+    return 1 / (1 + strength * (y[:, None] + x[None, :]) ** 2)
+
+
+def recompute_vorticity(frame, strength, step, mean=False):
+    from scipy.ndimage import minimum_filter1d
+
+    x, y = (frame.column(name).reshape(frame.shape) for name in ('x', 'y'))
+    xs, ys = x[0], y[:, 0]
+    if (not np.allclose(x, xs[None, :]) or not np.allclose(y, ys[:, None])
+            or any(not (np.all(np.diff(axis) > 0) or np.all(np.diff(axis) < 0)) for axis in (xs, ys))):
+        raise ValueError('涡量后处理需要严格单调的矩形网格。')
+    if min(frame.shape) <= 2 * step:
+        raise ValueError(f'涡量差分半径 {step} 个网格超出当前 DAT 的网格尺寸。')
+    valid = frame.valid.reshape(frame.shape)
+    velocity = np.stack([frame.column(name).reshape(frame.shape) for name in ('u', 'v')], axis=-1)
+    if strength is not None:
+        from scipy.fft import dctn, idctn
+
+        filled = spring_fill(velocity, valid)
+        response = smoothing_response(frame.shape, strength)[..., None]
+        velocity = idctn(dctn(filled, axes=(0, 1), norm='ortho') * response, axes=(0, 1), norm='ortho')
+
+    # Only evaluate stencils fully inside the valid domain. Keep the original
+    # velocity mask for the speed and component plots.
+    width = 2 * step + 1
+    stencil = (minimum_filter1d(valid, width, axis=0, mode='constant')
+               & minimum_filter1d(valid, width, axis=1, mode='constant'))
+    if not stencil.any():
+        raise ValueError(f'差分半径 {step} 个网格在当前有效 ROI / Mask 内没有完整的差分模板。')
+    middle = slice(step, -step)
+    uy = (velocity[2 * step:, middle, 0] - velocity[:-2 * step, middle, 0]) / (ys[2 * step:] - ys[:-2 * step])[:, None]
+    vx = (velocity[middle, 2 * step:, 1] - velocity[middle, :-2 * step, 1]) / (xs[2 * step:] - xs[:-2 * step])[None, :]
+    omega = np.full(frame.shape, np.nan)
+    curl = vx - uy
+    omega[middle, middle] = np.where(stencil[middle, middle], curl if mean else -curl, np.nan)
+    frame.column('vorticity')[:] = omega.ravel()
+    blanked = ~np.isfinite(omega.ravel())
+    if VORTICITY_MASK in frame.names:
+        frame.column(VORTICITY_MASK)[:] = blanked
+    else:
+        frame.data = np.column_stack((frame.data, blanked))
+        frame.names += (VORTICITY_MASK,)
+    return frame
+
+
+def read_mean(sources, first, units, calibration, phase, postprocess=None):
     reference = first.coordinates
     totals = np.zeros_like(first.data)
     counts = np.zeros_like(totals, dtype=np.int64)
@@ -170,7 +258,9 @@ def read_mean(sources, first, units, calibration, phase):
     result.column('y')[:] = reference[:, 1]
     u, v = (result.column(name).reshape(first.shape) for name in ('u', 'v'))
     omega = np.gradient(v, xs, axis=1) - np.gradient(u, ys, axis=0)
-    valid = np.isfinite(u) & np.isfinite(v) & np.isfinite(omega)
+    valid = np.isfinite(u) & np.isfinite(v)
+    if postprocess is None:
+        valid &= np.isfinite(omega)
     if not valid.any():
         raise ValueError('时均场中没有可计算涡量的有效网格。')
     result.column('isNaN')[:] = (~valid).ravel()
@@ -178,7 +268,7 @@ def read_mean(sources, first, units, calibration, phase):
     result.column('magnitude')[:] = np.hypot(u, v).ravel()
     if 'vector_direction' in result.names:
         result.column('vector_direction')[:] = np.rad2deg(np.arctan2(v, u)).ravel()
-    return result
+    return postprocess(result, mean=True) if postprocess else result
 
 
 def sample_positions(total):
@@ -187,12 +277,12 @@ def sample_positions(total):
     return sorted(random.Random(0).sample(range(total), count))
 
 
-def sample_mean(sources, first, units, calibration):
+def sample_mean(sources, first, units, calibration, postprocess=None):
     positions = sample_positions(len(sources))
     sample = [sources[index] for index in positions]
     progress('sample', 0, len(sample), f'抽样 {len(sample)}/{len(sources)} 帧计算时均色标。')
     initial = first if positions[0] == 0 else read_frame(sample[0], units, calibration)
-    return read_mean(sample, initial, units, calibration, 'sample')
+    return read_mean(sample, initial, units, calibration, 'sample', postprocess)
 
 
 def nice_color_range(product, upper):
@@ -208,13 +298,15 @@ def range_upper(values, mode):
     return float(np.quantile(values, .99) if mode == 'auto_robust' else values.max())
 
 
-def sample_instant_ranges(sources, first, products, units, calibration, mode):
+def sample_instant_ranges(sources, first, products, units, calibration, mode, postprocess=None):
     positions = sample_positions(len(sources))
     total = len(positions)
     progress('sample', 0, total, f'抽样 {total}/{len(sources)} 帧计算瞬态色标。')
     peaks = {}
     for count, index in enumerate(positions, 1):
         frame = first if index == 0 else read_frame(sources[index], units, calibration)
+        if index != 0 and postprocess:
+            frame = postprocess(frame)
         valid = frame.valid
         for product in products:
             column = frame.column(PRODUCTS[product][1])
@@ -240,7 +332,8 @@ def get_ranges(settings, shared, products, units, sample=None):
     result = {}
     for product in products:
         if auto != 'manual':
-            values = np.abs(sample.column(PRODUCTS[product][1])[sample.valid])
+            column = sample.column(PRODUCTS[product][1])
+            values = np.abs(column[sample.valid & np.isfinite(column)])
             result[product] = nice_color_range(product, range_upper(values, auto))
             continue
         low, high = ranges.get(product, defaults[product])
@@ -259,6 +352,7 @@ def plot_commands(frame, product, limits, units, mean):
     velocity = 'px/frame' if units == 'pixel' else 'mm/s'
     legend = ('1/frame' if units == 'pixel' else '1/s') if product == 'vorticity' else velocity
     var_num = lambda name: frame.names.index(name) + 1
+    mask = VORTICITY_MASK if product == 'vorticity' and VORTICITY_MASK in frame.names else 'isNaN'
     reference = frame.coordinates
     xmin, ymin = reference.min(axis=0)
     xmax, ymax = reference.max(axis=0)
@@ -269,7 +363,7 @@ def plot_commands(frame, product, limits, units, mean):
         '$!STREAMTRACE DELETEALL', '$!ACTIVEFIELDMAPS = [1]',
         '$!FIELDLAYERS SHOWCONTOUR=YES SHOWVECTOR=NO SHOWSCATTER=NO',
         '$!GLOBALTWODVECTOR REFVECTOR {SHOW=NO}', '$!GLOBALSCATTER REFSCATSYMBOL {SHOW=NO}',
-        f'$!BLANKING VALUE {{INCLUDE=YES CONSTRAINT 1 {{INCLUDE=YES RELOP=GREATERTHAN VARA={var_num("isNaN")} VALUECUTOFF=0.5}}}}',
+        f'$!BLANKING VALUE {{INCLUDE=YES CONSTRAINT 1 {{INCLUDE=YES RELOP=GREATERTHAN VARA={var_num(mask)} VALUECUTOFF=0.5}}}}',
         f'$!GLOBALCONTOUR 1 VAR={var_num(variable)}',
         f'$!GLOBALCONTOUR 1 LEGEND {{SHOW=YES HEADER {{USECUSTOMTEXT=YES CUSTOMTEXT="{legend}"}}}}',
         '$!GLOBALCONTOUR 1 COLORCUTOFF {INCLUDEMIN=NO INCLUDEMAX=NO}',
@@ -351,7 +445,7 @@ def verify_lpk(path):
     raise NativeError(f'Tecplot 未生成有效的 LPK 文件：{path.name}')
 
 
-def build_seed(exe, output, first, source, units, limits, timeout):
+def build_seed(exe, output, first, units, limits, timeout):
     with tempfile.TemporaryDirectory(prefix='jasmine_tec_seed_') as temporary:
         stage = Path(temporary)
         first.write(stage / 'seed.dat', units)
@@ -361,7 +455,7 @@ def build_seed(exe, output, first, source, units, limits, timeout):
                     *plot_commands(first, 'vorticity', limits, units, False), *save_layout('seed.lpk')]
         run_native(exe, stage, commands, timeout)
         verify_lpk(stage / 'seed.lpk')
-        template = output / 'template' / f'{source.stem}_vorticity_{units}.lpk'
+        template = output / 'template' / f'vorticity_{units}.lpk'
         template.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(stage / 'seed.lpk', template)
     return template
@@ -403,28 +497,34 @@ def publish_png(source, destination, width):
     shutil.copyfile(source, destination)
 
 
+def frame_stem(index):
+    return f'frame_{index:05d}'
+
+
 def render_chunk(exe, sources, output, templates, ranges, qualities, save_lpk, mean,
-                 units, calibration, layout, panels, timeout):
+                 units, calibration, layout, panels, timeout, postprocess=None):
     with tempfile.TemporaryDirectory(prefix='jasmine_tec_batch_') as temporary:
         stage = Path(temporary)
         frames = []
-        for index, (source, prepared) in enumerate(sources):
+        for index, source, prepared in sources:
             frame = prepared if prepared is not None else read_frame(source, units, calibration)
-            dataset = f'frame_{index:05d}.dat'
+            if prepared is None and postprocess:
+                frame = postprocess(frame)
+            dataset = frame_stem(index) + '.dat'
             frame.write(stage / dataset, units)
-            frames.append((source, frame, dataset))
+            frames.append((index, frame, dataset))
         commands = []
         pngs, lpks = [], []
         for product_index, (product, template) in enumerate(templates.items()):
             folder = output / PRODUCTS[product][0]
-            for i, (source, frame, dataset) in enumerate(frames):
+            for i, (index, frame, dataset) in enumerate(frames):
                 if i == 0:
                     commands.extend(template_commands(stage, template, product_index, dataset))
                 else:
                     commands.extend(read_dataset(dataset, replace=True))
                 commands.extend(plot_commands(frame, product, ranges[product], units, mean))
                 commands.append('$!REDRAWALL')
-                stem = f'mean_{product}' if mean else source.stem
+                stem = f'mean_{product}' if mean else frame_stem(index)
                 native_stem = f'p{product_index}_{i:05d}'
                 for tag, width in qualities:
                     filename = f'{native_stem}_{tag}.png'
@@ -547,6 +647,21 @@ def render_all(chunks, workers, render, product_count):
     return images
 
 
+def vorticity_processing(settings, products):
+    if 'vorticity' not in products:
+        return None
+    strength = None
+    if settings.get('vorticitySmoothing', False):
+        strength = settings.get('vorticitySmoothingStrength', .2)
+        if type(strength) not in (int, float) or not math.isfinite(strength) or not .01 <= strength <= 1:
+            raise ValueError('二维平滑强度必须在 0.01–1 之间。')
+    wide = settings.get('vorticityWideDifference', False)
+    step = integer(settings, 'vorticityDifferenceStep', 2, minimum=1, maximum=8) if wide else 1
+    if strength is None and not wide:
+        return None
+    return lambda frame, mean=False: recompute_vorticity(frame, strength, step, mean)
+
+
 def execute(request):
     settings = request['settings']
     output = Path(request['output']).absolute()
@@ -566,14 +681,12 @@ def execute(request):
     if not selected or selected.difference(PRODUCTS):
         raise ValueError('请至少选择一种有效的 Tecplot 变量。')
     products = [product for product in PRODUCTS if product in selected]
+    postprocess = vorticity_processing(settings, products)
     limit = integer(settings, 'limit', 0, 0)
     if limit:
         sources = sources[:limit]
     if not sources or not exe.is_file():
         raise ValueError('Tecplot 导出需要有效的 DAT 输入和 tec360.exe。')
-    if len(set(source.stem.casefold() for source in sources)) != len(sources):
-        raise ValueError('DAT 帧名重复，无法安全发布 Tecplot 结果。')
-
     timeout = integer(settings, 'timeoutSeconds', 600)
     chunk_size = integer(settings, 'chunkSize', 25)
     workers = worker_count(integer(settings, 'parallelWorkers', 0, 0, 32))
@@ -592,6 +705,8 @@ def execute(request):
     calibration = read_calibration(settings.get('calibration')) if units == 'physical' else None
     offset, first = first_valid(sources, units, calibration)
     sources = sources[offset:]
+    if postprocess and not mean:
+        first = postprocess(first)
     use_shared = not mean and settings.get('scaleMode') == 'shared'
     shared = request.get('sharedRanges') if use_shared else None
     if mean:
@@ -603,26 +718,27 @@ def execute(request):
     if range_mode == 'manual':
         ranges = get_ranges(settings, shared, products, units)
     elif not mean:
-        ranges = sample_instant_ranges(sources, first, products, units, calibration, range_mode)
+        ranges = sample_instant_ranges(sources, first, products, units, calibration, range_mode, postprocess)
     else:
         ranges = {}
     default = PIXEL_DEFAULTS if units == 'pixel' else DEFAULTS
+
     progress('template', 0, 1, '从首个有效 DAT 生成 LPK 模板。')
-    template = build_seed(exe, output, first, sources[0], units,
+    template = build_seed(exe, output, first, units,
                           ranges.get('vorticity', default['vorticity']), timeout)
     progress('template', 1, 1)
 
     range_sample = None
     if mean:
         if range_mode != 'manual' and len(sources) > 1:
-            range_sample = sample_mean(sources, first, units, calibration)
+            range_sample = sample_mean(sources, first, units, calibration, postprocess)
         progress('prepare', 0, len(sources), '读取时均速度场。')
-        averaged = read_mean(sources, first, units, calibration, 'prepare')
+        averaged = read_mean(sources, first, units, calibration, 'prepare', postprocess)
         if range_mode != 'manual' and range_sample is None:
             range_sample = averaged
-        frames = [(sources[0], averaged)]
+        frames = [(1, sources[0], averaged)]
     else:
-        frames = [(sources[0], first), *((path, None) for path in sources[1:])]
+        frames = [(1, sources[0], first), *((index, path, None) for index, path in enumerate(sources[1:], 2))]
     if range_sample is not None:
         ranges = get_ranges(settings, None, products, units, range_sample)
     common = settings.get('template')
@@ -638,7 +754,7 @@ def execute(request):
 
         def render(chunk):
             return render_chunk(exe, chunk, output, templates, ranges, qualities, save_lpk, mean,
-                                units, calibration, layout, panels, timeout)
+                                units, calibration, layout, panels, timeout, postprocess)
 
         files = render_all(chunks, workers, render, len(products))
         if layout in ('combined', 'both'):
@@ -646,8 +762,11 @@ def execute(request):
                 quality = f'{tag}_{width}px'
                 roots = [output / PRODUCTS[product][0] if layout == 'both' else panels / product for product in products]
                 images = [root / quality / f'mean_{product}.png' for root, product in zip(roots, products)]
-                compose_four(images, output / '00_四图组合' / quality / 'mean_four.png', width)
+                compose_four(images, output / '00_combined' / quality / 'mean_four.png', width)
                 files += 1
+    if not mean:
+        index = [{'frame': frame_stem(number), 'source': source.name} for number, source, _ in frames]
+        (output / 'frame_index.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     progress('done', len(frames) * len(products), len(frames) * len(products))
     return dict(path=str(output), files=files, template=str(template))
 

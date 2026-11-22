@@ -341,3 +341,30 @@ pub async fn choose_experiment_directory(
     .await
     .map_err(|error| error.to_string())?
 }
+
+// Publish atomically without replacing another completed export on Windows.
+pub(crate) fn publish_export(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let source: Vec<_> = fs::canonicalize(source)?.as_os_str().encode_wide().chain([0]).collect();
+        let parent = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let name = target.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let target: Vec<_> = fs::canonicalize(parent)?.join(name).as_os_str().encode_wide().chain([0]).collect();
+        if unsafe { MoveFileW(source.as_ptr(), target.as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if source.is_file() {
+            fs::hard_link(source, target)
+        } else if target.symlink_metadata().is_ok() {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        } else {
+            fs::rename(source, target)
+        }
+    }
+}
