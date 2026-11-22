@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 use tauri::ipc::Channel;
 
@@ -13,14 +13,13 @@ use crate::{
     conditions::{blocking, case_directories, experiment_root, extension},
     experiment::{directory_exists, is_link, stage_name, RESULTS_STAGE},
     piv_batch::{configuration, dat_stage},
-    piv_checkpoint::validate_id,
+    piv_dat::{frame_number, nested_id, published_marker},
     pivlab::{job_id, JobDirectory, PIV_JOB},
     pivlab_calculation::effective_calculation,
     tecplot_config::{clean_path, effective_settings, experiment_profile, Ranges, RuntimeSettings},
     toolchain::{detect_tecplot, hidden_command},
 };
 
-const PIV_MARKER: &str = ".jasmine-piv-export";
 const WORKER: &str = "tecplot_worker.py";
 const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
 const REQUIRED_VARIABLES: [&str; 7] = ["x", "y", "u", "v", "isNaN", "vorticity", "magnitude"];
@@ -120,34 +119,8 @@ fn validate_header(path: &Path) -> Result<DatHeader, String> {
     dat_header(path).map_err(|error| format!("DAT {}：{error}", path.display()))
 }
 
-fn nested_id(path: &Path) -> Option<&str> {
-    let id = path.file_name()?.to_str()?.strip_prefix("PIVlab_")?;
-    validate_id(id).ok()?;
-    Some(id)
-}
-
 fn marker(folder: &Path) -> Result<Option<SystemTime>, String> {
-    let path = folder.join(PIV_MARKER);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    if !metadata.is_file() || is_link(&metadata) || metadata.len() != 32 {
-        return Err(format!("无法验证 DAT 批次发布标记：{}", path.display()));
-    }
-    let id = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    validate_id(&id)?;
-    if nested_id(folder).is_some_and(|nested| nested != id) {
-        return Err(format!("DAT 发布标记与批次目录不一致：{}", folder.display()));
-    }
-    Ok(Some(metadata.modified().unwrap_or(UNIX_EPOCH)))
-}
-
-fn frame_number(path: &Path) -> Option<usize> {
-    let digits = path.file_stem()?.to_str()?.strip_prefix("PIVlab_")?;
-    let number = digits.parse::<usize>().ok()?;
-    (number > 0 && digits == format!("{number:04}")).then_some(number)
+    Ok(published_marker(folder)?.map(|(_, time)| time))
 }
 
 fn dat_files(folder: &Path, managed: bool) -> Result<Vec<PathBuf>, String> {
@@ -465,7 +438,7 @@ mod tests {
         }
         let selected = published.to_str().ok_or("invalid test path")?;
         assert!(choose_dat(&stage, Some(selected)).is_err());
-        fs::write(published.join(PIV_MARKER), id).map_err(|error| error.to_string())?;
+        fs::write(published.join(crate::piv_dat::MARKER), id).map_err(|error| error.to_string())?;
         let batch = choose_dat(&stage, Some(selected))?;
         assert_eq!(batch.files, [published.join("PIVlab_0001.dat")]);
         assert_eq!(batch.header.units, DatUnits::Pixel);

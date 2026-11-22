@@ -15,7 +15,7 @@ use crate::{
     mask_editor::native_geometry,
     pivlab::{copy_geometry, job_id, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
     piv_checkpoint::{self, Checkpoint},
-    piv_dat,
+    piv_dat::{self, Engine, RunEngines},
     pivlab_calculation::{effective_calculation, write_vector_scripts, EffectiveCalculation, Trial},
     pivlab_config::{batch_roi, load_roi, roi_dir, write_preprocessing},
     plugins::python_preprocessing::run_python_script,
@@ -124,7 +124,7 @@ impl SessionFiles {
     const FFT: &'static str = "01_fft_session.mat";
     const VALIDATED: &'static str = "02_image_validation_session.mat";
 
-    fn in_directory(path: &Path) -> Option<Self> {
+    pub(crate) fn in_directory(path: &Path) -> Option<Self> {
         Some(Self { fft: Self::path(path, "fftSession")?, image_validation: Self::path(path, "session")? })
     }
 
@@ -478,7 +478,11 @@ pub(crate) async fn analyze_pivlab_batch(
             if checkpoint.is_some() { let _ = fs::write(&last_error, &error); }
             error
         };
-        let export = |sessions| finish_dat(directory, &output, &id, &names[..images], stride, checkpoint.as_ref(), sessions, &on_progress)
+        let engines = RunEngines {
+            preprocessing: Engine::from_python(python_preprocessing == Some(true)),
+            vectors: Engine::Matlab,
+        };
+        let export = |sessions| finish_dat(directory, &output, &id, &names[..images], stride, checkpoint.as_ref(), sessions, engines, &on_progress)
             .map_err(remember_failure);
         if summary_path.is_file() {
             if let Some(sessions) = SessionFiles::in_directory(&session_output) {
@@ -548,7 +552,7 @@ pub(crate) async fn analyze_pivlab_batch(
 
 pub(crate) fn finish_dat(
     directory: &Path, output: &Path, id: &str, names: &[String], stride: usize,
-    checkpoint: Option<&Checkpoint>, sessions: Option<SessionFiles>, channel: &Channel<Event>,
+    checkpoint: Option<&Checkpoint>, sessions: Option<SessionFiles>, engines: RunEngines, channel: &Channel<Event>,
 ) -> Result<BatchOutcome, String> {
     let summary: Summary = serde_json::from_slice(
         &fs::read(directory.join("summary.json")).map_err(|error| error.to_string())?,
@@ -557,7 +561,7 @@ pub(crate) fn finish_dat(
         return Err("生成的矢量结果数量不完整。".into());
     }
     let pause_file = checkpoint.map(Checkpoint::pause_file);
-    let path = piv_dat::export(directory, output, id, names, stride, pause_file.as_deref(),
+    let path = piv_dat::export(directory, output, id, names, stride, pause_file.as_deref(), engines,
         |done, total| Progress::step(channel, "export", done, total))?;
     let Some(path) = path else { return Ok(BatchOutcome::Paused { paused: true }); };
     if let Some(job) = checkpoint { job.cleanup(); }

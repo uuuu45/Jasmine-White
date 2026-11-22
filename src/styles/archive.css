@@ -69,11 +69,34 @@
 .archive-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .archive-actions > .button { width: 100%; min-height: 41px; }
 .archive-table { max-height: clamp(210px, 32vh, 340px); }
-.archive-table table { min-width: 335px; font-size: 13px; }
+.archive-table table { min-width: 495px; font-size: 13px; }
 .archive-table th { position: sticky; top: 0; z-index: 1; }
 .archive-table td, .archive-table th, .archive-plan td { padding: 7px 10px; white-space: nowrap; }
 .archive-table td:not(:first-child), .archive-table th:not(:first-child) { text-align: right; }
-.archive-table td:first-child { width: 46%; }
+.archive-table td:first-child { width: 32%; }
+.archive-table th.archive-engine, .archive-table td.archive-engine { text-align: left; }
+.archive-engine-empty { color: var(--muted); }
+.archive-engine-badges { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.archive-engine-badge {
+  --engine-tone: light-dark(#575f6a, #abb5c3);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--engine-tone) 24%, transparent);
+  border-radius: 999px;
+  color: var(--engine-tone);
+  background: color-mix(in srgb, var(--engine-tone) 12%, var(--panel));
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.archive-engine-badge[data-engine='python-python'] { --engine-tone: light-dark(#205da2, #a3c7fb); }
+.archive-engine-badge[data-engine='matlab-matlab'] { --engine-tone: light-dark(#84500e, #efbf79); }
+.archive-engine-badge[data-engine='python-matlab'] { --engine-tone: light-dark(#64449c, #d3b9f5); }
+.archive-engine-badge[data-engine='matlab-python'] { --engine-tone: light-dark(#17685a, #8fd6bf); }
+.archive-engine-badge svg { flex: none; }
+.archive-engine-arrow { opacity: .8; }
 .archive-table input { vertical-align: middle; margin-right: 4px; }
 .archive-table tbody tr { border-top: 1px solid var(--line); }
 .archive-table tr[data-selected='true'] { background: color-mix(in srgb, var(--accent) 13%, var(--panel)); }

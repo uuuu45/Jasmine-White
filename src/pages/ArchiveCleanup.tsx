@@ -1,17 +1,22 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useEffect, useRef, useState } from 'react'
-import { CircleCheck, Database, FileText, FolderOpen, Image, Layers3, RefreshCw, Search, Terminal } from 'lucide-react'
+import { ChartLine, Circle, CircleCheck, Database, FileText, FolderOpen, Image, Layers3, RefreshCw, Search, Terminal } from 'lucide-react'
 import { Empty, Panel } from '../components'
+import type { BatchJob } from './usePivBatch'
 import '../styles/archive.css'
 
 type Artifacts = { files: number; bytes: number }
-type Case = { name: string; dat: Artifacts; images: Artifacts; error: string | null }
+type Engine = 'python' | 'matlab'
+type DatSource = { id: string | null; preprocessing: Engine | null; vectors: Engine | null }
+type EngineBadge = Pick<DatSource, 'preprocessing' | 'vectors'>
+type Case = { name: string; dat: Artifacts; datSources: DatSource[]; images: Artifacts; error: string | null }
 type Inventory = { root: string; cases: Case[] }
 type Scope = 'all' | 'artifacts' | 'selected'
 type PlanRow = { name: string; dat: number; images: number; bytes: number }
 type LogEntry = { time: string; message: string; error?: boolean }
 const formatTime = new Intl.DateTimeFormat('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const bytesFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+const engineNames: Record<Engine, string> = { python: 'Python', matlab: 'MATLAB' }
 
 function formatBytes(bytes: number) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -24,7 +29,50 @@ function scopedPlan(item: Case, dat: boolean, images: boolean): PlanRow {
     bytes: (dat ? item.dat.bytes : 0) + (images ? item.images.bytes : 0) }
 }
 
-export function ArchivePage({ root }: { root: string }) {
+function engineBadges(item: Case, jobs: ReadonlyMap<string, BatchJob>): EngineBadge[] {
+  if (item.error || !item.dat.files && !item.images.files) return []
+  const badges = new Map<string, EngineBadge>()
+  const fallback = (value?: boolean): Engine | null => typeof value === 'boolean' ? value ? 'python' : 'matlab' : null
+  for (const source of item.datSources) {
+    const oldJob = source.id ? jobs.get(source.id) : undefined
+    const history = oldJob?.name === item.name && oldJob.result ? oldJob.engine : undefined
+    const preprocessing = source.preprocessing ?? fallback(history?.pythonPreprocessing)
+    const vectors = source.vectors ?? fallback(history?.python)
+    badges.set(`${preprocessing}-${vectors}`, { preprocessing, vectors })
+  }
+  return badges.size ? [...badges.values()] : [{ preprocessing: null, vectors: null }]
+}
+
+function EngineIcon({ engine }: { engine: Engine | null }) {
+  if (engine === 'matlab') return <ChartLine size={14} aria-hidden="true" />
+  if (engine === null) return <Circle size={13} aria-hidden="true" />
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <desc>Snake by Microsoft, VS Code Codicons. CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Resized and tinted.</desc>
+    <path d="M13 11V10C13 8.897 12.103 8 11 8V3.5C11 2.122 9.879 1 8.5 1H5.5C4.121 1 3 2.122 3 3.5C3 4.009 3.154 4.481 3.416 4.877L2.293 6H1C0.724 6 0.5 6.224 0.5 6.5C0.5 6.776 0.724 7 1 7H2V8C2 8.276 2.224 8.5 2.5 8.5C2.776 8.5 3 8.276 3 8V6.707L4.123 5.584C4.518 5.846 4.991 6 5.5 6H7V8H6C4.897 8 4 8.897 4 10V11C2.897 11 2 11.897 2 13C2 14.103 2.897 15 4 15H13C14.103 15 15 14.103 15 13C15 11.897 14.103 11 13 11ZM13 14H4C3.448 14 3 13.551 3 13C3 12.449 3.448 12 4 12H4.5C4.776 12 5 11.776 5 11.5V10C5 9.449 5.448 9 6 9H7.5C7.776 9 8 8.776 8 8.5V5.5C8 5.224 7.776 5 7.5 5H5.5C4.673 5 4 4.327 4 3.5C4 2.673 4.673 2 5.5 2H8.5C9.327 2 10 2.673 10 3.5V8.5C10 8.776 10.224 9 10.5 9H11C11.552 9 12 9.449 12 10V11H7.5C7.224 11 7 11.224 7 11.5C7 11.776 7.224 12 7.5 12H13C13.552 12 14 12.449 14 13C14 13.551 13.552 14 13 14ZM7 3.5C7 3.776 6.776 4 6.5 4C6.224 4 6 3.776 6 3.5C6 3.224 6.224 3 6.5 3C6.776 3 7 3.224 7 3.5Z" />
+  </svg>
+}
+
+function EngineBadges({ item, jobs }: { item: Case; jobs: ReadonlyMap<string, BatchJob> }) {
+  const badges = engineBadges(item, jobs)
+  if (!badges.length) return <span className="archive-engine-empty">—</span>
+  return <div className="archive-engine-badges">
+    {badges.map(({ preprocessing, vectors }) => {
+      const mixed = preprocessing !== vectors
+      const tone = preprocessing && vectors ? `${preprocessing}-${vectors}` : 'unknown'
+      return <span key={`${preprocessing}-${vectors}`} className="archive-engine-badge" data-engine={tone}>
+        <EngineIcon engine={preprocessing} />
+        {preprocessing ? engineNames[preprocessing] : mixed ? '未知' : '来源未知'}
+        {mixed && <>
+          <span className="archive-engine-arrow">→</span>
+          <EngineIcon engine={vectors} />
+          {vectors ? engineNames[vectors] : '未知'}
+        </>}
+      </span>
+    })}
+  </div>
+}
+
+export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: (path: string) => BatchJob[] }) {
   const [directory, setDirectory] = useState<string>()
   const [revision, setRevision] = useState(0)
   const [readingDirectory, setReadingDirectory] = useState(false)
@@ -42,6 +90,7 @@ export function ArchivePage({ root }: { root: string }) {
   const current = report?.input === input ? report : undefined
   const inventory = current?.data
   const cases = inventory?.cases ?? []
+  const jobs = new Map(inventory ? jobsForRoot(inventory.root).map(job => [job.id, job]) : [])
   const loading = !!input && desktop && current?.revision !== revision
   const selected = selection?.input === input ? selection.names : new Set<string>()
   const eligible = (item: Case) => !item.error && item.dat.files + item.images.files > 0
@@ -172,6 +221,7 @@ export function ArchivePage({ root }: { root: string }) {
             <thead><tr>
               <th scope="col"><input type="checkbox" aria-label="全选当前工况" checked={allSelected}
                 disabled={!selectable.length || loading} onChange={event => select(selectable, event.target.checked)} /> 工况名称</th>
+              <th scope="col" className="archive-engine">运行引擎<small>预处理 → 矢量计算</small></th>
               <th scope="col">DAT 文件<small>02_tecplot</small></th>
               <th scope="col">结果图<small>03_result</small></th>
               <th scope="col">占用空间</th>
@@ -182,12 +232,13 @@ export function ArchivePage({ root }: { root: string }) {
                   <input type="checkbox" disabled={!eligible(item) || loading} checked={selected.has(item.name)}
                     onChange={event => select([item.name], event.target.checked)} /><span>{item.name}</span>
                 </label></td>
+                <td className="archive-engine"><EngineBadges item={item} jobs={jobs} /></td>
                 <td>{item.error ? '—' : item.dat.files.toLocaleString()}</td>
                 <td>{item.error ? '—' : item.images.files.toLocaleString()}</td>
                 <td>{item.error ? <span className="archive-error" title={item.error}>读取异常</span>
                   : formatBytes(item.dat.bytes + item.images.bytes)}</td>
               </tr>)}
-              {!shown.length && <tr><td colSpan={4}><Empty icon={Layers3}
+              {!shown.length && <tr><td colSpan={5}><Empty icon={Layers3}
                 label={loading ? '正在读取工况…' : !input ? '请选择实验目录' : '暂无匹配工况'} /></td></tr>}
             </tbody>
           </table>
