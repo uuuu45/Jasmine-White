@@ -64,10 +64,12 @@ class Frame:
             np.savetxt(stream, exported, fmt='%.15g')
 
 
-def progress(phase, completed, total, message=None):
+def progress(phase, completed, total, message=None, ranges=None):
     event = dict(phase=phase, completed=completed, total=total)
     if message:
         event['message'] = message
+    if ranges is not None:
+        event['ranges'] = ranges
     print(json.dumps(event), flush=True)
 
 
@@ -179,14 +181,55 @@ def read_mean(sources, first, units, calibration, phase):
     return result
 
 
-def sample_mean(sources, first, units, calibration):
-    count = max(1, math.ceil(len(sources) * .05))
+def sample_positions(total):
+    count = max(1, math.ceil(total * .05))
     # A stable random sample makes repeated exports of the same ordered input reproducible.
-    positions = sorted(random.Random(0).sample(range(len(sources)), count))
+    return sorted(random.Random(0).sample(range(total), count))
+
+
+def sample_mean(sources, first, units, calibration):
+    positions = sample_positions(len(sources))
     sample = [sources[index] for index in positions]
-    progress('sample', 0, count, f'抽样 {count}/{len(sources)} 帧计算时均色标。')
+    progress('sample', 0, len(sample), f'抽样 {len(sample)}/{len(sources)} 帧计算时均色标。')
     initial = first if positions[0] == 0 else read_frame(sample[0], units, calibration)
     return read_mean(sample, initial, units, calibration, 'sample')
+
+
+def nice_color_range(product, upper):
+    if upper > 0:
+        power = 10.0**math.floor(math.log10(upper))
+        upper = next(factor * power for factor in (1, 2, 2.5, 4, 5, 8, 10) if upper / power <= factor + 1e-12)
+    else:
+        upper = 1
+    return (0 if product == 'speed' else -upper, upper)
+
+
+def range_upper(values, mode):
+    return float(np.quantile(values, .99) if mode == 'auto_robust' else values.max())
+
+
+def sample_instant_ranges(sources, first, products, units, calibration, mode):
+    positions = sample_positions(len(sources))
+    total = len(positions)
+    progress('sample', 0, total, f'抽样 {total}/{len(sources)} 帧计算瞬态色标。')
+    peaks = {}
+    for count, index in enumerate(positions, 1):
+        frame = first if index == 0 else read_frame(sources[index], units, calibration)
+        valid = frame.valid
+        for product in products:
+            column = frame.column(PRODUCTS[product][1])
+            values = np.abs(column[valid & np.isfinite(column)])
+            if values.size:
+                # Use the highest frame statistic so quiet frames cannot hide a strong frame.
+                peaks[product] = max(peaks.get(product, 0), range_upper(values, mode))
+        if count < total:
+            progress('sample', count, total)
+    for product in products:
+        if product not in peaks:
+            raise ValueError(f'{PRODUCTS[product][0]} 在抽样 DAT 中没有可用的色标数值。')
+    ranges = {product: nice_color_range(product, peaks[product]) for product in products}
+    progress('sample', total, total, '已按抽样 DAT 确定瞬态色标。', ranges=ranges)
+    return ranges
 
 
 def get_ranges(settings, shared, products, units, sample=None):
@@ -198,13 +241,7 @@ def get_ranges(settings, shared, products, units, sample=None):
     for product in products:
         if auto != 'manual':
             values = np.abs(sample.column(PRODUCTS[product][1])[sample.valid])
-            upper = float(np.quantile(values, .99) if auto == 'auto_robust' else values.max())
-            if upper > 0:
-                power = 10.0**math.floor(math.log10(upper))
-                upper = next(factor * power for factor in (1, 2, 2.5, 4, 5, 8, 10) if upper / power <= factor + 1e-12)
-            else:
-                upper = 1
-            result[product] = (0 if product == 'speed' else -upper, upper)
+            result[product] = nice_color_range(product, range_upper(values, auto))
             continue
         low, high = ranges.get(product, defaults[product])
         if low in ('', None) and high in ('', None):
@@ -474,7 +511,7 @@ def first_valid(sources, units, calibration):
         except (OSError, ValueError) as error:
             if len(errors) < 3:
                 errors.append(f'{source.name}：{error}')
-            progress('template', index + 1, len(sources), f'跳过无效 DAT {source.name}：{error}')
+            progress('read', index + 1, len(sources), f'跳过无效 DAT {source.name}：{error}')
     raise ValueError('未找到有效的 PIVlab DAT。' + '；'.join(errors))
 
 
@@ -553,23 +590,30 @@ def execute(request):
         raise ValueError('四图组合需要开启一种 PNG 输出格式。')
 
     calibration = read_calibration(settings.get('calibration')) if units == 'physical' else None
-    progress('template', 0, len(sources), '查找第一帧有效的 PIVlab DAT 并生成模板。')
     offset, first = first_valid(sources, units, calibration)
     sources = sources[offset:]
-    shared = request.get('sharedRanges') if not mean and settings.get('scaleMode') == 'shared' else None
-    ranges = {} if mean else get_ranges(settings, shared, products, units)
+    use_shared = not mean and settings.get('scaleMode') == 'shared'
+    shared = request.get('sharedRanges') if use_shared else None
+    if mean:
+        range_mode = settings.get('rangeMode', 'manual')
+    else:
+        range_mode = 'manual' if use_shared else settings.get('instantRangeMode', 'auto_robust')
+    if range_mode not in ('auto_robust', 'auto_full', 'manual'):
+        raise ValueError('未知的 Tecplot 色标方式。')
+    if range_mode == 'manual':
+        ranges = get_ranges(settings, shared, products, units)
+    elif not mean:
+        ranges = sample_instant_ranges(sources, first, products, units, calibration, range_mode)
+    else:
+        ranges = {}
     default = PIXEL_DEFAULTS if units == 'pixel' else DEFAULTS
-    if mean and settings.get('rangeMode', 'manual') == 'manual':
-        ranges = get_ranges(settings, None, products, units)
+    progress('template', 0, 1, '从首个有效 DAT 生成 LPK 模板。')
     template = build_seed(exe, output, first, sources[0], units,
                           ranges.get('vorticity', default['vorticity']), timeout)
-    progress('template', offset + 1, offset + 1)
+    progress('template', 1, 1)
 
     range_sample = None
     if mean:
-        range_mode = settings.get('rangeMode', 'manual')
-        if range_mode not in ('auto_robust', 'auto_full', 'manual'):
-            raise ValueError('未知的时均色标方式。')
         if range_mode != 'manual' and len(sources) > 1:
             range_sample = sample_mean(sources, first, units, calibration)
         progress('prepare', 0, len(sources), '读取时均速度场。')

@@ -1,3 +1,5 @@
+import type { TecplotDetails } from './workbenchTecplot'
+
 export const workbenchModes = {
   piv: '仅 PIV 分析',
   tecplot: '仅 Tecplot 出图',
@@ -13,6 +15,7 @@ export interface CaseReadiness {
   datCount: number
   datIssue?: string
   tecplotIssue?: string
+  tecplotDetails?: TecplotDetails | null
   pivIssue?: string
 }
 

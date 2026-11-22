@@ -1,12 +1,12 @@
 import { useEffect, useId, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { CircleAlert, CircleCheck, FolderOpen, Play, RotateCcw, Save } from 'lucide-react'
+import { CircleAlert, CircleCheck, FolderOpen, RotateCcw, Save } from 'lucide-react'
 import { Actions, Panel, Tabs, Toggle } from '../components'
 import type { Condition } from './useConditions'
+import { tecplotProductLabels as products, type TecplotRangeMode } from './workbenchTecplot'
 import '../styles/tecplot.css'
 
 const tabs = ['模板与校准', '图像与色标', '批次与高级设置'] as const
-const products = { speed: '速度大小 + 流线', u: 'U 速度', v: 'V 速度', vorticity: '涡量' } as const
 const rangeLabels = { speed: '速度大小', u: 'U 速度', v: 'V 速度', vorticity: '涡量' } as const
 type Product = keyof typeof products
 const productKeys = Object.keys(products) as Product[]
@@ -32,7 +32,8 @@ type Settings = {
   highWidth: Numeric
   scaleMode: 'shared' | 'per_case'
   figureLayout: 'independent' | 'combined' | 'both'
-  rangeMode: 'manual' | 'auto_robust' | 'auto_full'
+  rangeMode: TecplotRangeMode
+  instantRangeMode: TecplotRangeMode
   overlay: 'none'
   ranges: Ranges
   rangeProfiles?: Partial<Record<RangeView, Ranges>>
@@ -42,7 +43,7 @@ type Settings = {
   parallelWorkers: Numeric
   saveLpk: boolean
 }
-type Profile = { path: string; settings: Settings }
+type Profile = { path: string; settings: Partial<Settings> }
 type Calibration = {
   mm_per_px: number
   calibration_length_mm?: number | null
@@ -63,7 +64,7 @@ const defaults: Settings = {
   version: 1, inputDir: '', template: '', instantTemplates: {}, calibration: '', outputDir: '',
   mode: 'instant_four', products: ['speed', 'vorticity'], units: 'pixel',
   normalPng: true, highPng: true, width: 1920, highWidth: 3840,
-  scaleMode: 'per_case', figureLayout: 'independent', rangeMode: 'auto_robust', overlay: 'none',
+  scaleMode: 'per_case', figureLayout: 'independent', rangeMode: 'auto_robust', instantRangeMode: 'auto_robust', overlay: 'none',
   ranges: defaultRanges['instant:pixel'],
   limit: 0, chunkSize: 25, timeoutSeconds: 600, parallelWorkers: 0, saveLpk: false,
 }
@@ -77,14 +78,60 @@ function profileRanges(settings: Settings | undefined, view: RangeView): Ranges 
   return active ?? settings?.rangeProfiles?.[view] ?? defaultRanges[view]
 }
 
-function normalizeProfile(settings: Settings): Settings {
+function hasCustomInstantRanges(settings: Settings, ranges: Ranges) {
+  return settings.mode === 'instant_four' && settings.scaleMode === 'per_case' && settings.products.some(product =>
+    !sameSetting(ranges[product], defaultRanges[rangeView(settings)][product]))
+}
+
+function normalizeProfile(settings: Partial<Settings> = {}): Settings {
   const profile = { ...defaults, ...settings }
   if (profile.mode === 'mean_four') profile.units = 'physical'
+  const view = rangeView(profile)
+  const ranges = { ...defaultRanges[view], ...(settings.ranges ?? settings.rangeProfiles?.[view]) }
   return {
     ...profile,
     inputDir: '', outputDir: '', overlay: 'none',
-    ranges: profileRanges(settings, rangeView(profile)),
+    ranges,
+    instantRangeMode: settings.instantRangeMode ?? (hasCustomInstantRanges(profile, ranges) ? 'manual' : defaults.instantRangeMode),
   }
+}
+
+function caseSettings(experiment: Settings, overrides?: Partial<Settings>): Settings {
+  const effective = normalizeProfile({ ...experiment, ...overrides })
+  const legacyRange = overrides?.instantRangeMode === undefined && overrides?.ranges && hasCustomInstantRanges(effective, effective.ranges)
+  return {
+    ...effective,
+    ranges: overrides?.ranges ? effective.ranges : profileRanges(experiment, rangeView(effective)),
+    instantRangeMode: legacyRange ? 'manual' : effective.instantRangeMode,
+    rangeProfiles: { ...experiment.rangeProfiles, [rangeView(experiment)]: experiment.ranges, ...overrides?.rangeProfiles },
+  }
+}
+
+function sameSetting(left: unknown, right: unknown) {
+  const serialize = (value: unknown) => JSON.stringify(value, (_key, item: unknown) =>
+    item && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item)
+  return serialize(left) === serialize(right)
+}
+
+function caseOverrides(draft: Settings, experiment: Settings): Partial<Settings> {
+  const { ranges, rangeProfiles, ...parameters } = draft
+  const view = rangeView(draft)
+  const changed = Object.fromEntries((Object.keys(parameters) as (keyof typeof parameters)[])
+    .filter(field => !sameSetting(draft[field], experiment[field])).map(field => [field, draft[field]]))
+  // Keep a custom range in the mode and units in which it was specified.
+  const activeRange = sameSetting(ranges, profileRanges(experiment, view)) ? {} : {
+    ranges, mode: draft.mode, units: draft.units,
+    ...(draft.mode === 'instant_four' ? { instantRangeMode: draft.instantRangeMode } : {}),
+  }
+  const otherRanges = Object.fromEntries((Object.keys(defaultRanges) as RangeView[])
+    .filter(key => key !== view && rangeProfiles?.[key] && !sameSetting(rangeProfiles[key], profileRanges(experiment, key)))
+    .map(key => [key, rangeProfiles?.[key]]))
+  if (draft.mode !== experiment.mode || draft.units !== experiment.units) {
+    changed.mode = draft.mode
+    changed.units = draft.units
+  }
+  return { ...changed, ...activeRange, version: 1, ...(Object.keys(otherRanges).length ? { rangeProfiles: otherRanges } : {}) }
 }
 
 function PathInput({ id, label, value, kind, placeholder, onChange, onError }: {
@@ -144,6 +191,19 @@ function positiveInteger(value: Numeric, min = 1, max = Number.MAX_SAFE_INTEGER)
   return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
 }
 
+function manualRanges(settings: Settings) {
+  return settings.mode === 'instant_four' ? settings.scaleMode === 'shared' || settings.instantRangeMode === 'manual'
+    : settings.rangeMode === 'manual'
+}
+
+function RangeModeOptions() {
+  return <>
+    <option value="auto_robust">随机抽样 5% · 稳健范围</option>
+    <option value="auto_full">随机抽样 5% · 全范围</option>
+    <option value="manual">手动范围</option>
+  </>
+}
+
 function validate(settings: Settings) {
   if (settings.mode === 'instant_four' && !settings.products.length) return '至少选择一种瞬态出图变量。'
   if (!settings.normalPng && !settings.highPng && !settings.saveLpk) return '至少选择一种输出格式。'
@@ -160,7 +220,7 @@ function validate(settings: Settings) {
     || !positiveInteger(settings.timeoutSeconds) || !positiveInteger(settings.parallelWorkers, 0, 32)) {
     return '请检查处理数量、批次、超时和并发设置。'
   }
-  if (settings.mode === 'instant_four' || settings.rangeMode === 'manual') {
+  if (manualRanges(settings)) {
     const keys = settings.mode === 'instant_four' ? settings.products : productKeys
     if (keys.some(key => {
       const [low, high] = settings.ranges[key]
@@ -170,29 +230,38 @@ function validate(settings: Settings) {
   return ''
 }
 
-export function TecplotParameters({ root, current, unavailable }: {
-  root: string; current?: Condition; unavailable: string
+export function TecplotParameters({ root, cases, unavailable }: {
+  root: string; cases: Condition[]; unavailable: string
 }) {
+  const [target, setTarget] = useState<{ root: string; name: string }>()
+  const current = target?.root === root ? cases.find(item => item.name === target.name) : undefined
   const name = current?.name
-  const key = JSON.stringify([root, name])
+  const caseKey = JSON.stringify([root, name])
+  const editingCase = Boolean(name)
+  const key = editingCase ? caseKey : root
   const [tab, setTab] = useState<typeof tabs[number]>(tabs[0])
-  const [drafts, setDrafts] = useState<Record<string, Settings>>({})
+  const [drafts, setDrafts] = useState<Partial<Record<string, Partial<Settings>>>>({})
   const [instantUnits, setInstantUnits] = useState<Partial<Record<string, Units>>>({})
-  const [sharedDrafts, setSharedDrafts] = useState<Partial<Record<string, Ranges>>>({})
   const [profiles, setProfiles] = useState<Record<string, Profile | null>>({})
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [report, setReport] = useState<{ key: string; inspection: Inspection }>()
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
   const [busy, setBusy] = useState(false)
-  const experimentSettings = profiles[root]?.settings
-  const saved = profiles[key] ?? profiles[root]
-  const draft = drafts[key] ?? saved?.settings ?? defaults
+  const experimentSettings = normalizeProfile(profiles[root]?.settings)
+  const override = profiles[caseKey]
+  const stored = editingCase ? caseSettings(experimentSettings, override?.settings) : experimentSettings
+  const pending = drafts[key]
+  const draft = pending ? editingCase ? caseSettings(experimentSettings, pending) : normalizeProfile(pending) : stored
+  const readError = readErrors[root] || (editingCase ? readErrors[caseKey] : '')
+  const loading = Boolean(root && isTauri() && !readError && (!(root in profiles) || editingCase && !(caseKey in profiles)))
+  const hasOverride = Boolean(override && Object.keys(override.settings).some(field =>
+    !['version', 'inputDir', 'outputDir', 'overlay', 'rangeProfiles'].includes(field)))
   const instant = draft.mode === 'instant_four'
   const physical = draft.units === 'physical'
   const view = rangeView(draft)
   const shared = instant && draft.scaleMode === 'shared'
-  const sharedKey = JSON.stringify([root, view])
-  const pendingSharedRanges = shared ? sharedDrafts[sharedKey] : undefined
-  const ranges = shared ? pendingSharedRanges ?? profileRanges(experimentSettings, view) : draft.ranges
+  const inheritedRange = shared && editingCase
+  const ranges = inheritedRange ? profileRanges(experimentSettings, view) : draft.ranges
   const selectedProducts = instant ? draft.products : productKeys
   const needsCommon = !instant || selectedProducts.some(product => !draft.instantTemplates[product]?.trim())
   const templatePaths: [string, string][] = needsCommon && draft.template.trim() ? [['通用模板', draft.template]] : []
@@ -210,7 +279,7 @@ export function TecplotParameters({ root, current, unavailable }: {
   const inspection = report?.key === pathRequest ? report.inspection : undefined
   const formIssue = validate({ ...draft, ranges })
   const issues = inspection?.issues ?? []
-  const valid = Boolean(inspection && !issues.length && !formIssue)
+  const valid = Boolean(inspection && !issues.length && !formIssue && !loading && !readError)
   const info = inspection?.calibration
   const message = feedback?.key === key ? feedback : undefined
   const formats = [
@@ -226,21 +295,20 @@ export function TecplotParameters({ root, current, unavailable }: {
       invoke<Profile | null>('load_tecplot_configuration', { root, case: caseName }).then(
         profile => {
           if (!live) return
-          if (profile && profile.settings?.version !== 1) {
-            setFeedback({ key, text: 'Tecplot 配置版本不受支持。', error: true })
+          if (profile?.settings.version !== undefined && profile.settings.version !== 1) {
+            setReadErrors(previous => ({ ...previous, [target]: 'Tecplot 配置版本不受支持。' }))
             return
           }
-          setProfiles(previous => target in previous ? previous : {
-            ...previous, [target]: profile ? { ...profile, settings: normalizeProfile(profile.settings) } : null,
-          })
+          setReadErrors(previous => previous[target] ? { ...previous, [target]: '' } : previous)
+          setProfiles(previous => target in previous ? previous : { ...previous, [target]: profile })
         },
-        error => { if (live) setFeedback({ key, text: String(error), error: true }) },
+        error => { if (live) setReadErrors(previous => ({ ...previous, [target]: String(error) })) },
       )
     }
     load(undefined, root)
-    if (name) load(name, key)
+    if (name) load(name, caseKey)
     return () => { live = false }
-  }, [root, name, key])
+  }, [root, name, caseKey])
 
   useEffect(() => {
     if (!isTauri()) return
@@ -255,7 +323,12 @@ export function TecplotParameters({ root, current, unavailable }: {
   }, [pathRequest])
 
   function update(patch: Partial<Settings>) {
-    setDrafts(previous => ({ ...previous, [key]: { ...draft, ...previous[key], ...patch } }))
+    setDrafts(previous => {
+      const pending = previous[key]
+      const current = pending ? editingCase ? caseSettings(experimentSettings, pending) : normalizeProfile(pending) : stored
+      const next = { ...current, ...patch }
+      return { ...previous, [key]: editingCase ? caseOverrides(next, experimentSettings) : next }
+    })
     if (message) setFeedback(undefined)
   }
   function showError(text: string) {
@@ -279,40 +352,50 @@ export function TecplotParameters({ root, current, unavailable }: {
   }
 
   function updateRange(product: Product, pair: [Numeric, Numeric]) {
-    const next = { ...ranges, [product]: pair }
-    if (shared) {
-      setSharedDrafts(previous => ({ ...previous, [sharedKey]: next }))
-      if (message) setFeedback(undefined)
-    } else update({ ranges: next })
+    update({ ranges: { ...ranges, [product]: pair } })
   }
 
   function restore() {
-    setDrafts(previous => ({ ...previous, [key]: saved?.settings ?? defaults }))
-    if (shared) setSharedDrafts(previous => ({ ...previous, [sharedKey]: undefined }))
+    setDrafts(previous => {
+      const next = { ...previous }
+      delete next[key]
+      return next
+    })
     setFeedback(undefined)
   }
 
-  async function save(apply: boolean) {
-    if (!root || busy || !valid || (apply && (!name || unavailable || pendingSharedRanges))) return
+  function inheritExperiment() {
+    setDrafts(previous => ({ ...previous, [key]: { version: 1 } }))
+    setFeedback({ key, text: '已载入全局设置，保存后此工况将继续继承。' })
+  }
+
+  async function save(target: 'global' | 'case') {
+    const caseName = target === 'case' ? name : undefined
+    if (!root || busy || !valid || target === 'case' && !caseName) return
+    const destination = caseName ? caseKey : root
     setBusy(true)
     setFeedback(undefined)
     try {
       const checked = await invoke<Inspection>('inspect_tecplot_paths', JSON.parse(pathRequest))
       setReport({ key: pathRequest, inspection: checked })
       if (checked.issues.length) return
-      const savedRanges = apply ? draft.ranges : ranges
-      const experimentRanges = !apply && experimentSettings ? {
-        ...experimentSettings.rangeProfiles, [rangeView(experimentSettings)]: experimentSettings.ranges,
-      } : {}
+      const globalRangeProfiles = editingCase
+        ? { ...experimentSettings.rangeProfiles, [rangeView(experimentSettings)]: experimentSettings.ranges }
+        : draft.rangeProfiles
+      const settings = caseName ? caseOverrides(draft, experimentSettings) : {
+        ...draft, ranges, rangeProfiles: { ...globalRangeProfiles, [view]: ranges },
+      }
       const profile = await invoke<Profile>('save_tecplot_configuration', {
-        root, case: apply ? name : undefined,
-        settings: { ...draft, inputDir: '', outputDir: '', overlay: 'none', ranges: savedRanges,
-          rangeProfiles: { ...draft.rangeProfiles, ...experimentRanges, [view]: savedRanges } },
+        root, case: caseName, settings,
       })
-      setProfiles(previous => ({ ...previous, [apply ? key : root]: profile }))
-      if (!apply && pendingSharedRanges) setSharedDrafts(previous => previous[sharedKey] === pendingSharedRanges
-        ? { ...previous, [sharedKey]: undefined } : previous)
-      setFeedback({ key, text: apply ? '已应用到 ' + name : '已保存实验配置' })
+      setProfiles(previous => ({ ...previous, [destination]: profile }))
+      setDrafts(previous => {
+        if (previous[destination] !== drafts[destination]) return previous
+        const next = { ...previous }
+        delete next[destination]
+        return next
+      })
+      setFeedback({ key, text: caseName ? '已保存单工况配置 · ' + caseName : '已应用全局设置' })
       window.dispatchEvent(new CustomEvent('jasmine-tecplot-settings-saved', { detail: { root } }))
     } catch (error) {
       showError(String(error))
@@ -324,9 +407,15 @@ export function TecplotParameters({ root, current, unavailable }: {
   return <>
     <div className="layout tecplot-layout">
       <Panel title="出图任务" className="tecplot-panel">
+        <label className="field"><span>工况</span><select value={name ?? ''} disabled={busy || !cases.length}
+          onChange={event => setTarget({ root, name: event.target.value })}>
+          <option value="">当前实验（全局）</option>
+          {cases.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
+        </select></label>
+        <small>{editingCase && loading ? '正在读取配置…' : editingCase && hasOverride
+          ? '此工况已单独配置。' : '未单独配置的工况使用全局设置。'}</small>
         <dl className="info tecplot-location">
           <div><dt>DAT 来源</dt><dd title={current?.path}>工况 / 02_tecplot</dd></div>
-          {current && <div><dt>当前工况</dt><dd>{current.name}</dd></div>}
         </dl>
         <div className="tecplot-divided">
           <RadioOptions<ExportMode> label="导出模式" value={draft.mode}
@@ -383,26 +472,31 @@ export function TecplotParameters({ root, current, unavailable }: {
             <RadioOptions<Settings['scaleMode']> label="瞬态色标范围" value={draft.scaleMode}
               options={[{ value: 'per_case', label: '按工况分别设置' }, { value: 'shared', label: '使用实验统一色标' }]}
               onChange={scaleMode => update({ scaleMode })} />
-            <small>{shared ? '使用同单位的实验色标。修改后用「保存 JSON」更新实验配置。' : '各变量独立设定范围，整个序列使用固定色标。'}</small>
+            {!shared && <label className="field"><span>瞬态色标方式</span><select value={draft.instantRangeMode}
+              onChange={event => update({ instantRangeMode: event.target.value as TecplotRangeMode })}>
+              <RangeModeOptions />
+            </select></label>}
+            <small>{inheritedRange ? '当前使用全局色标，可在全局设置中修改。' : manualRanges(draft)
+              ? '整个序列使用设定的色标。' : '出图前随机抽取本工况 5% 的 DAT，整段序列共用计算得到的色标。'}</small>
           </> : <div className="tecplot-pair">
             <label className="field"><span>时均图排版</span><select value={draft.figureLayout}
               onChange={event => update({ figureLayout: event.target.value as Settings['figureLayout'] })}>
               <option value="independent">独立图</option><option value="combined">组合图</option><option value="both">独立图 + 组合图</option>
             </select></label>
             <label className="field"><span>时均色标</span><select value={draft.rangeMode}
-              onChange={event => update({ rangeMode: event.target.value as Settings['rangeMode'] })}>
-              <option value="manual">手动范围</option><option value="auto_robust">自动抽样 5% · 稳健范围</option><option value="auto_full">自动抽样 5% · 全范围</option>
+              onChange={event => update({ rangeMode: event.target.value as TecplotRangeMode })}>
+              <RangeModeOptions />
             </select></label>
           </div>}
           {!instant && draft.rangeMode !== 'manual' && <small>每个工况按 DAT 抽样确定色标，时均图使用所选全部帧。</small>}
-          {(instant || draft.rangeMode === 'manual') && selectedProducts.map(product => {
+          {manualRanges(draft) && selectedProducts.map(product => {
             const [low, high] = ranges[product]
             const unit = product === 'vorticity' ? (physical ? 's⁻¹' : '帧⁻¹') : (physical ? 'mm/s' : 'px/帧')
             const label = `${rangeLabels[product]}（${unit}）`
             return <fieldset className="tecplot-range tecplot-pair" key={product}>
               <legend>{label}</legend>
-              <NumberInput label="下限" contextualLabel={label + '下限'} value={low} onChange={low => updateRange(product, [low, high])} />
-              <NumberInput label="上限" contextualLabel={label + '上限'} value={high} onChange={high => updateRange(product, [low, high])} />
+              <NumberInput label="下限" contextualLabel={label + '下限'} value={low} disabled={inheritedRange} onChange={low => updateRange(product, [low, high])} />
+              <NumberInput label="上限" contextualLabel={label + '上限'} value={high} disabled={inheritedRange} onChange={high => updateRange(product, [low, high])} />
             </fieldset>
           })}
         </div>}
@@ -449,23 +543,28 @@ export function TecplotParameters({ root, current, unavailable }: {
     </div>
     <div className="tecplot-validation" data-valid={valid} role="status">
       {valid ? <CircleCheck size={18} /> : <CircleAlert size={18} />}
-      <div><strong>{valid ? '配置校验通过' : '配置校验'}</strong><span>{formIssue || issues[0] || (valid ? '模板、校准和输出参数已检查。' : isTauri() ? '正在检查路径…' : '在桌面应用中检查本地路径。')}</span>
+      <div><strong>{valid ? '配置校验通过' : '配置校验'}</strong><span>{readError || (loading ? '正在读取配置…' : formIssue || issues[0] || (valid ? '模板、校准和输出参数已检查。' : isTauri() ? '正在检查路径…' : '在桌面应用中检查本地路径。'))}</span>
         {!formIssue && issues.length > 1 && <details><summary>查看其余 {issues.length - 1} 项</summary>
           <ul>{issues.slice(1).map(issue => <li key={issue}>{issue}</li>)}</ul>
         </details>}
       </div>
     </div>
-    <Actions className="tecplot-actions" hint={<span title={saved?.path} role={message?.error ? 'alert' : undefined}>
-        {message?.text || (pendingSharedRanges ? '请先保存修改后的实验统一色标。' : unavailable || (name ?? ''))}
+    <Actions className="tecplot-actions" hint={<span title={(editingCase && hasOverride ? override : profiles[root])?.path} role={message?.error ? 'alert' : undefined}>
+        {message?.text || unavailable}
       </span>}>
-        <button type="button" className="button" disabled={busy} onClick={restore}>
-          <RotateCcw size={16} />还原参数
+        <button type="button" className="button" disabled={busy || !drafts[key]} onClick={restore}>
+          <RotateCcw size={16} />还原修改
         </button>
-        <button type="button" className="button" disabled={!root || !valid || busy || !isTauri()} title="写入实验的 tecplot.json" onClick={() => void save(false)}>
-          <Save size={16} />保存 JSON
+        {editingCase && <button type="button" className="button" disabled={!hasOverride && !drafts[key] || Boolean(readError) || loading || busy}
+          onClick={inheritExperiment}>恢复继承全局</button>}
+        <button type="button" className="button" disabled={!name || !valid || busy || !isTauri()}
+          title={name ? `仅保存到 ${name}` : '请选择工况'} onClick={() => void save('case')}>
+          单工况配置
         </button>
-        <button type="button" className="button primary" disabled={!name || !valid || Boolean(unavailable) || Boolean(pendingSharedRanges) || busy || !isTauri()}
-          title="写入当前工况的 tecplot.json" onClick={() => void save(true)}><Play size={16} />应用配置</button>
+        <button type="button" className="button primary tecplot-global-action" disabled={!root || !valid || busy || !isTauri()}
+          title="将当前参数应用为本实验的全局设置" onClick={() => void save('global')}>
+          <Save size={16} />全局设置
+        </button>
     </Actions>
   </>
 }
