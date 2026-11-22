@@ -19,11 +19,40 @@ mod toolchain;
 mod video;
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    let build_profile = local_build_webview_dir();
+    if build_profile.is_some() {
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            window.create = false;
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(plugins::resource_monitor::init())
         .plugin(plugins::python_preprocessing::init())
         .plugin(plugins::python_piv_preview::init())
+        .setup(move |app| {
+            if let Some(directory) = build_profile {
+                let window = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == "main")
+                    .ok_or("main window configuration is missing")?;
+                tauri::WebviewWindowBuilder::from_config(app, window)?
+                    .data_directory(directory)
+                    .build()?;
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             toolchain::detect_toolchain,
             video::scan_video_sequences,
@@ -77,8 +106,24 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("failed to launch Jasmine White");
+}
+
+fn local_build_webview_dir() -> Option<std::path::PathBuf> {
+    if !cfg!(windows) || std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        return None;
+    }
+
+    // Cargo places OUT_DIR below <profile>/build, with crate-specific subdirectories.
+    // An executable outside that profile keeps Tauri's per-user data directory.
+    let build_output = std::path::Path::new(env!("OUT_DIR"))
+        .ancestors()
+        .find(|directory| directory.ends_with("build"))?
+        .parent()?;
+    let build_output = dunce::canonicalize(build_output).ok()?;
+    let executable = dunce::canonicalize(std::env::current_exe().ok()?).ok()?;
+    (executable.parent()? == build_output.as_path()).then(|| build_output.join("webview-data"))
 }
 
 #[tauri::command]
