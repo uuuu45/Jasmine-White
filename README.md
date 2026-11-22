@@ -1,6 +1,6 @@
 # Jasmine White · 项目交接
 
-交接日期 2026-11-22。Jasmine White 是用于管理 PIV 实验的 Windows 桌面应用。当前版本号为 `3.0.3`，采用 Tauri 2、React、TypeScript 和 Rust。换电脑继续开发请先看[交接文档](交接文档.md)，本轮成果和后续工作见[当前任务](当前任务.md)。
+交接日期 2026-11-22。Jasmine White 是用于管理 PIV 实验的 Windows 桌面应用。当前版本号为 `3.0.4`，采用 Tauri 2、React、TypeScript 和 Rust。换电脑继续开发请先看[交接文档](交接文档.md)，本轮成果和后续工作见[当前任务](当前任务.md)。
 
 ## 当前可用功能
 
@@ -96,9 +96,9 @@ npm.cmd run tauri build -- --no-bundle -- --locked
 - 已在 Windows x64 发布版验证实验目录生成、工况扫描、TIFF 预览、清理复核及窄窗布局。详细验证记录见 [已完成内容](已完成内容.md)。桌面开发热更新和多显示器混合 DPI 尚无实机验证记录。
 - 本地实验数据应放在仓库外，或放在已忽略的 `experiments/` 中。依赖、应用构建目录和扫描记录由 [`.gitignore`](.gitignore) 排除。
 
-## 3.0.3 测速与误差结论
+## 测速与误差结论
 
-[查看本机配置、归一化涡量图与复测结论](docs/benchmarks/2026-11-22/结论.md)。
+[3.0.3 基准复测](docs/benchmarks/2026-11-22/结论.md) · [MATLAB FFT 测速、Python 分阶段误差与优化原型](docs/benchmarks/2026-11-22/二次诊断.md)。
 
 ## 待完成与建议顺序
 
