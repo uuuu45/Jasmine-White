@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.0`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.1`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -53,7 +53,7 @@ Tecplot 图种目录依次为 `01_speed_streamlines`、`02_u_velocity`、`03_v_v
 
 ### ROI / Mask 编辑环境
 
-ROI / Mask 编辑界面、几何服务和 Python 运行时一起打进 Windows EXE。首次使用时，程序自动在茉莉白的本地应用数据目录解包。发布版可直接复制 EXE。
+ROI / Mask 编辑界面、几何服务和 Python 运行时一起随安装包分发。Python 运行环境作为 Tauri 资源装在安装目录的 `runtime/mask-python/`，主程序直接调用其中的 `python.exe`，不再在本地应用数据目录解包。发布版请用安装包分发，不能只复制 EXE。
 
 从源码构建时，准备完整的 Windows x64 CPython 3.10.11 运行目录（含标准库、DLL 与 pip），复制到项目根目录下的 `runtime/mask-python/`，确保 `python.exe` 位于该目录顶层。若持有本机参考包，可使用其中 `reference/PIV_mask_pro/.python-runtime/3.10.11/tools/` 的内容。该构建输入需在每台构建机单独准备。再安装固定版本的依赖。
 
@@ -87,10 +87,10 @@ npm.cmd ci
 ```powershell
 npm.cmd run lint
 npx.cmd --no-install tsc --noEmit
-npm.cmd run tauri build -- --no-bundle -- --locked
+npm.cmd run tauri build
 ```
 
-构建输出为 `src-tauri/target/release/Jasmine White.exe`。若终端找不到 `cargo`，确认 Rust 工具链已安装并将 `%USERPROFILE%\.cargo\bin` 加入 `PATH`。当前配置生成可执行文件，安装包和其他操作系统尚未验证。
+构建输出为 `src-tauri/target/release/bundle/nsis/Jasmine White_<版本>_x64-setup.exe`（安装包）和 `src-tauri/target/release/Jasmine White.exe`（主程序）。安装包把 `runtime/mask-python/` 铺到安装目录，默认装到当前用户目录、中文界面，无需管理员权限；打包细节见 `tauri.conf.json` 的 `bundle` 段。若终端找不到 `cargo`，确认 Rust 工具链已安装并将 `%USERPROFILE%\.cargo\bin` 加入 `PATH`。安装与卸载已在 Windows x64 实机验证，安装包尚未做代码签名，SmartScreen 会提示未知发布者。
 
 ## 从哪里接手
 
