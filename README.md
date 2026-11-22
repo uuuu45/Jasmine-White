@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.1`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.2`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -126,5 +126,7 @@ npm.cmd run tauri build
 开发与构建细节参见[交接文档](交接文档.md)，近期变更与后续工作参见[当前任务](当前任务.md)和[已完成内容](已完成内容.md)。
 
 ## 图标来源
+
+Windows 应用与 NSIS 安装程序使用根据用户提供的《环世界》鼠族模组角色图制作的图标。[PNG 图稿](src-tauri/icons/icon.png) · [Windows ICO](src-tauri/icons/icon.ico)
 
 归档页的蛇形图标来自 Microsoft，调整了图标尺寸和颜色，按 CC BY 4.0 使用。[VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
