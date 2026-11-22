@@ -68,10 +68,7 @@ async fn analyze(
 ) -> Result<BatchOutcome, String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 Python 任务正在运行。")?;
-        let id = match run_id {
-            Some(id) => { checkpoint::validate_id(&id)?; id }
-            None => job_id()?,
-        };
+        let id = checkpoint::batch_id(run_id)?;
         preprocessing.validate()?;
         let options = effective_calculation(&root, &case)?;
         Progress::step(&on_progress, "read", 0, images);

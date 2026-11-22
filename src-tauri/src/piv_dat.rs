@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn publishes_engine_record_with_dat_and_includes_it_in_reset() -> Result<(), Box<dyn std::error::Error>> {
-        let id = "0123456789abcdef0123456789abcdef";
+        let id = crate::piv_checkpoint::batch_id(None)?;
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-dat-engines-{}", job_id()?))?;
         let job = fixture.0.join("job");
         let output = fixture.0.join("02_tecplot");
@@ -363,8 +363,9 @@ mod tests {
         fs::write(job.join("dat-00000001.bin"), [0; 16])?;
 
         let engines = RunEngines { preprocessing: Engine::Matlab, vectors: Engine::Python };
-        let published = export(&job, &output, id, &["a.tif".into(), "b.tif".into()], 1, None, engines, |_, _| {})?;
+        let published = export(&job, &output, &id, &["a.tif".into(), "b.tif".into()], 1, None, engines, |_, _| {})?;
         assert_eq!(published.as_ref(), Some(&output));
+        assert_eq!(published_marker(&output)?.map(|(key, _)| key), Some(id.clone()));
         let record = output.join(ENGINE_RECORD);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&record)?)?,
             serde_json::json!({ "id": id, "preprocessing": "matlab", "vectors": "python" }));

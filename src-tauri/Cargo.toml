@@ -1,6 +1,6 @@
 [package]
 name = "jasmine-white"
-version = "3.3.0"
+version = "3.4.0"
 description = "Jasmine White"
 edition = "2021"
 
@@ -18,4 +18,4 @@ tauri-plugin-dialog = "2"
 walkdir = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }

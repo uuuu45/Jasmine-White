@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, Mutex},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::experiment::{directory_exists, is_link};
@@ -44,6 +44,16 @@ pub(crate) fn validate_id(id: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn batch_id(requested: Option<String>) -> Result<String, String> {
+    if let Some(id) = requested {
+        validate_id(&id)?;
+        Ok(id)
+    } else {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?;
+        Ok(format!("{:08x}{:024x}", std::process::id(), time.as_nanos()))
+    }
+}
+
 pub(crate) fn request_pause(id: String) -> Result<(), String> {
     validate_id(&id)?;
     let mut control = CONTROL.lock().map_err(|error| error.to_string())?;
@@ -74,6 +84,19 @@ impl Checkpoint {
         let directory = stage.join(format!(".{engine}-piv-{id}"));
         if !directory_exists(&directory)? {
             fs::create_dir(&directory).map_err(|error| error.to_string())?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+            let path: Vec<_> = fs::canonicalize(&directory).map_err(|error| error.to_string())?
+                .as_os_str().encode_wide().chain([0]).collect();
+            let attributes = fs::metadata(&directory).map_err(|error| error.to_string())?.file_attributes();
+            if attributes & FILE_ATTRIBUTE_HIDDEN == 0
+                && unsafe { SetFileAttributesW(path.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0
+            {
+                return Err(format!("无法隐藏 PIV 断点目录：{}", std::io::Error::last_os_error()));
+            }
         }
         let lock = lock_job(&directory, true)?.ok_or("无法获取任务锁。")?;
         let checkpoint = Self { directory, id: id.into(), _lock: lock };

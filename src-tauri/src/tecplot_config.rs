@@ -205,6 +205,10 @@ pub(crate) struct RuntimeSettings {
     timeout_seconds: u64,
     parallel_workers: usize,
     save_lpk: bool,
+    vorticity_smoothing: bool,
+    vorticity_smoothing_strength: f64,
+    vorticity_wide_difference: bool,
+    vorticity_difference_step: usize,
     #[serde(skip)]
     pub(crate) shared_ranges: Option<Ranges>,
 }
@@ -234,6 +238,10 @@ impl Default for RuntimeSettings {
             timeout_seconds: 600,
             parallel_workers: 0,
             save_lpk: false,
+            vorticity_smoothing: false,
+            vorticity_smoothing_strength: 0.2,
+            vorticity_wide_difference: false,
+            vorticity_difference_step: 2,
             shared_ranges: None,
         }
     }
@@ -268,6 +276,16 @@ fn runtime_profile(value: Option<&Value>) -> Result<RuntimeSettings, String> {
     for (enabled, width) in [("normalPng", "width"), ("highPng", "highWidth")] {
         if settings.get(enabled) == Some(&Value::Bool(false)) {
             settings.remove(width);
+        }
+    }
+    for (enabled, parameter) in [
+        ("vorticitySmoothing", "vorticitySmoothingStrength"),
+        ("vorticityWideDifference", "vorticityDifferenceStep"),
+    ] {
+        if settings.get(enabled) != Some(&Value::Bool(true))
+            && settings.get(parameter).and_then(Value::as_str) == Some("")
+        {
+            settings.remove(parameter);
         }
     }
     let settings: RuntimeSettings = serde_json::from_value(Value::Object(settings))
@@ -355,6 +373,12 @@ impl RuntimeSettings {
     }
 
     fn validate(&mut self) -> Result<(), String> {
+        if self.vorticity_smoothing && !(0.01..=1.0).contains(&self.vorticity_smoothing_strength) {
+            return Err("二维速度平滑强度必须在 0.01–1 之间。".into());
+        }
+        if self.vorticity_wide_difference && !(1..=8).contains(&self.vorticity_difference_step) {
+            return Err("涡量差分半径必须是 1–8 个网格的整数。".into());
+        }
         let instant = self.mode == "instant_four";
         if !matches!(self.mode.as_str(), "instant_four" | "mean_four")
             || !matches!(self.units.as_str(), "pixel" | "physical")
@@ -471,18 +495,30 @@ mod tests {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-scope-{}", job_id()?))?;
         let case = fixture.0.join("d090_gain_v010_r01");
         fs::create_dir(&case)?;
-        let experiment = json!({ "version": 1, "width": 1600, "limit": 50, "highPng": false });
+        let experiment = json!({
+            "version": 1, "width": 1600, "limit": 50, "highPng": false,
+            "vorticitySmoothing": true, "vorticitySmoothingStrength": 0.35,
+            "vorticityWideDifference": true, "vorticityDifferenceStep": 3
+        });
 
-        fs::write(case.join(PROFILE), br#"{"version":1,"limit":12}"#)?;
+        fs::write(case.join(PROFILE), br#"{"version":1,"limit":12,"vorticitySmoothing":false,"vorticityDifferenceStep":2}"#)?;
         let current = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
         assert_eq!(current["source"], "case");
         assert_eq!(current["settings"]["width"], 1600);
         assert_eq!(current["settings"]["limit"], 12);
+        assert_eq!(current["settings"]["vorticitySmoothing"], false);
+        assert_eq!(current["settings"]["vorticitySmoothingStrength"], 0.35);
+        assert_eq!(current["settings"]["vorticityWideDifference"], true);
+        assert_eq!(current["settings"]["vorticityDifferenceStep"], 2);
+        fs::write(case.join(PROFILE), br#"{"vorticityDifferenceStep":0}"#)?;
+        assert!(effective_settings(&case, Some(&experiment)).is_err());
 
         fs::write(case.join(PROFILE), br#"{"version":1}"#)?;
         let inherited = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
         assert_eq!(inherited["source"], "experiment");
         assert_eq!(inherited["settings"]["limit"], 50);
+        assert_eq!(inherited["settings"]["vorticitySmoothing"], true);
+        assert_eq!(inherited["settings"]["vorticityDifferenceStep"], 3);
         assert_eq!(serde_json::to_value(effective_settings(&case, None)?)?["source"], "builtIn");
         Ok(())
     }

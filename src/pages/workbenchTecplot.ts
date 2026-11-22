@@ -22,6 +22,10 @@ type TecplotRunSettings = {
   width: number
   highWidth: number
   saveLpk: boolean
+  vorticitySmoothing?: boolean
+  vorticitySmoothingStrength?: number
+  vorticityWideDifference?: boolean
+  vorticityDifferenceStep?: number
   limit: number
   chunkSize: number
   timeoutSeconds: number

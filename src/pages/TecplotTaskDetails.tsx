@@ -98,6 +98,12 @@ export function TecplotTaskDetails({ job, readiness, issue }: {
             return range && <div key={product}><dt>{tecplotProductLabels[product]}</dt>
               <dd>{rangeNumber.format(range[0])} 至 {rangeNumber.format(range[1])}</dd></div>
           })}
+          {products.includes('vorticity') && (settings.vorticitySmoothing || settings.vorticityWideDifference) && <div>
+            <dt>涡量后处理</dt><dd>{[
+              settings.vorticitySmoothing && `二维平滑 ${settings.vorticitySmoothingStrength}`,
+              settings.vorticityWideDifference && `差分半径 ${settings.vorticityDifferenceStep} 个网格`,
+            ].filter(Boolean).join(' · ')}</dd>
+          </div>}
           <div><dt>批次与并发</dt><dd>每批 {settings.chunkSize} 帧 · {settings.parallelWorkers === 0 ? '自动并发' : `最多 ${settings.parallelWorkers} 个进程`}</dd></div>
           <div><dt>单批超时</dt><dd>{settings.timeoutSeconds} 秒</dd></div>
           {job?.tecplot && <div><dt>已发布</dt><dd>{job.tecplot.files.toLocaleString()} 个文件</dd></div>}

@@ -11,7 +11,7 @@ use tauri::ipc::Channel;
 
 use crate::{
     conditions::{blocking, case_directories, experiment_root, extension},
-    experiment::{directory_exists, is_link, stage_name, RESULTS_STAGE},
+    experiment::{directory_exists, is_link, publish_export, stage_name, RESULTS_STAGE},
     piv_batch::{configuration, dat_stage},
     piv_dat::{frame_number, nested_id, published_marker},
     pivlab::{job_id, JobDirectory, PIV_JOB},
@@ -441,12 +441,23 @@ pub(crate) async fn run_tecplot_case(
         {
             return Err("Tecplot 出图结果不完整，无法发布。".into());
         }
-        let target = results.join(format!("Tecplot_{id}"));
-        fs::rename(&output, &target).map_err(|error| format!("Tecplot 出图结果发布失败：{error}"))?;
+        let target = publish_render(&output, &results)?;
         let _ = on_progress.send(RenderProgress { phase: "publish".into(), completed: rendered.files,
             total: rendered.files, message: None, details: None, ranges: None });
         Ok(RenderResult { template: target.join(template), path: target, files: rendered.files })
     }).await
+}
+
+fn publish_render(output: &Path, results: &Path) -> Result<PathBuf, String> {
+    for number in 1..=u32::MAX {
+        let target = results.join(format!("Tecplot_{number:02}"));
+        match publish_export(output, &target) {
+            Ok(()) => return Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Tecplot 出图结果发布失败：{error}")),
+        }
+    }
+    Err("Tecplot 输出编号已用完。".into())
 }
 
 #[cfg(test)]
@@ -460,6 +471,18 @@ mod tests {
         "ZONE I=2, J=2, K=1, F=POINT\n",
         "0 0 0 0 0 0 0\n1 0 0 0 0 0 0\n0 1 0 0 0 0 0\n1 1 0 0 0 0 0\n",
     );
+
+    #[test]
+    fn publish_render_keeps_existing_batch() -> Result<(), String> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let existing = JobDirectory::create(&fixture.0, "Tecplot_01")?;
+        let pending = JobDirectory::create(&fixture.0, "pending")?;
+        let output = publish_render(&pending.0, &fixture.0)?;
+        assert_eq!(output, fixture.0.join("Tecplot_02"));
+        assert!(existing.0.is_dir());
+        assert!(output.is_dir());
+        Ok(())
+    }
 
     #[test]
     fn explicitly_selected_publish_uses_only_its_own_dat_files() -> Result<(), String> {
