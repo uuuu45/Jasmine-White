@@ -111,7 +111,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions} batchBusy={batch.busy} previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
       {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
-      {item.id === 'archive' && <ArchivePage root={root} />}
+      {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} />}
       {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
     </main>)}
 

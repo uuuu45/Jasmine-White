@@ -1,14 +1,80 @@
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::experiment::{directory_exists, is_link};
+use crate::{experiment::{directory_exists, is_link}, piv_checkpoint::validate_id};
 
 const VARIABLES: &str = r#"VARIABLES = "x", "y", "u", "v", "isNaN", "vorticity", "magnitude", "divergence", "Q_criterion", "shear_rate", "simple_strain", "vector_direction", "correlation_map", "uncertainty_map""#;
-const MARKER: &str = ".jasmine-piv-export";
+pub(crate) const MARKER: &str = ".jasmine-piv-export";
+const ENGINE_RECORD: &str = ".jasmine-piv-engine.json";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Engine {
+    Python,
+    Matlab,
+}
+
+impl Engine {
+    pub(crate) fn from_python(python: bool) -> Self {
+        if python { Self::Python } else { Self::Matlab }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct RunEngines {
+    pub(crate) preprocessing: Engine,
+    pub(crate) vectors: Engine,
+}
+
+#[derive(Deserialize, Serialize)]
+struct EngineRecord {
+    id: String,
+    #[serde(flatten)]
+    engines: RunEngines,
+}
+
+pub(crate) fn read_engines(folder: &Path, id: &str) -> Option<RunEngines> {
+    let path = folder.join(ENGINE_RECORD);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || is_link(&metadata) || metadata.len() > 1024 { return None; }
+    let record: EngineRecord = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (record.id == id).then_some(record.engines)
+}
+
+pub(crate) fn nested_id(path: &Path) -> Option<&str> {
+    let id = path.file_name()?.to_str()?.strip_prefix("PIVlab_")?;
+    validate_id(id).ok()?;
+    Some(id)
+}
+
+pub(crate) fn published_marker(folder: &Path) -> Result<Option<(String, SystemTime)>, String> {
+    let path = folder.join(MARKER);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_file() || is_link(&metadata) || metadata.len() != 32 {
+        return Err(format!("无法验证 DAT 批次发布标记：{}", path.display()));
+    }
+    let id = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    validate_id(&id)?;
+    if nested_id(folder).is_some_and(|nested| nested != id) {
+        return Err(format!("DAT 发布标记与批次目录不一致：{}", folder.display()));
+    }
+    Ok(Some((id, metadata.modified().unwrap_or(UNIX_EPOCH))))
+}
+
+pub(crate) fn frame_number(path: &Path) -> Option<usize> {
+    let digits = path.file_stem()?.to_str()?.strip_prefix("PIVlab_")?;
+    let number = digits.parse::<usize>().ok()?;
+    (number > 0 && digits == format!("{number:04}")).then_some(number)
+}
 
 pub(crate) fn reset_files(stage: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>, String> {
     if !directory_exists(stage)? { return Ok(Vec::new()); }
@@ -51,6 +117,13 @@ pub(crate) fn reset_files(stage: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>, 
                 }
                 files.push(entry.path());
             }
+        }
+        let engines = folder.join(ENGINE_RECORD);
+        match fs::symlink_metadata(&engines) {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => files.push(engines),
+            Ok(_) => return Err(format!("拒绝清理异常的运行引擎记录：{}", engines.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
         }
         files.push(marker);
         targets.push((folder, files));
@@ -202,7 +275,7 @@ fn published(stage: &Path, alternate: &Path, id: &str, pairs: usize) -> Result<O
 /// batch after the directory is renamed into the selected output location.
 pub(crate) fn export(
     job: &Path, stage: &Path, id: &str, names: &[String], stride: usize, pause: Option<&Path>,
-    mut report: impl FnMut(usize, usize),
+    engines: RunEngines, mut report: impl FnMut(usize, usize),
 ) -> Result<Option<PathBuf>, String> {
     let pairs = (names.len() - 2) / stride + 1;
     let alternate = stage.join(format!("PIVlab_{id}"));
@@ -240,6 +313,16 @@ pub(crate) fn export(
         report(completed, pairs);
         return Ok(None);
     }
+    let record = EngineRecord { id: id.to_owned(), engines };
+    let record_path = staging.join(ENGINE_RECORD);
+    match fs::symlink_metadata(&record_path) {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => (),
+        Ok(_) => return Err(format!("运行引擎记录路径异常：{}", record_path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    let record = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    fs::write(record_path, record).map_err(|error| error.to_string())?;
     fs::write(staging.join(MARKER), id).map_err(|error| error.to_string())?;
     let analysis = job.parent().ok_or("无法定位 DAT 导出锁。")?;
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
@@ -261,4 +344,32 @@ pub(crate) fn export(
     }
     report(pairs, pairs);
     Ok(Some(target.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pivlab::{job_id, JobDirectory};
+
+    #[test]
+    fn publishes_engine_record_with_dat_and_includes_it_in_reset() -> Result<(), Box<dyn std::error::Error>> {
+        let id = "0123456789abcdef0123456789abcdef";
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-dat-engines-{}", job_id()?))?;
+        let job = fixture.0.join("job");
+        let output = fixture.0.join("02_tecplot");
+        fs::create_dir(&job)?;
+        let grid = [1u32, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        fs::write(job.join("dat-grid.bin"), grid)?;
+        fs::write(job.join("dat-00000001.bin"), [0; 16])?;
+
+        let engines = RunEngines { preprocessing: Engine::Matlab, vectors: Engine::Python };
+        let published = export(&job, &output, id, &["a.tif".into(), "b.tif".into()], 1, None, engines, |_, _| {})?;
+        assert_eq!(published.as_ref(), Some(&output));
+        let record = output.join(ENGINE_RECORD);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&record)?)?,
+            serde_json::json!({ "id": id, "preprocessing": "matlab", "vectors": "python" }));
+        let targets = reset_files(&output)?;
+        assert!(targets.iter().any(|(folder, files)| folder == &output && files.contains(&record)));
+        Ok(())
+    }
 }

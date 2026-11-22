@@ -384,6 +384,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
 
   const records = history[root] ?? emptyHistory
   return { jobs: records.jobs, pendingJobs: queueJobs(records), busy, now, run, pauseCurrent, pausing, pauseError, resume, reset, resetting, cancelling, cancelRemaining,
+    jobsForRoot: (path: string) => (history[path] ?? emptyHistory).jobs,
     recovering: Boolean(root && scan.root !== root), recoveryError: scan.root === root ? scan.error : '' }
 }
 

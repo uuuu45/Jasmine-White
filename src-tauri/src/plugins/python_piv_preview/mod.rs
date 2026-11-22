@@ -9,6 +9,7 @@ use crate::{
     mask_editor::native_geometry,
     piv_batch::{configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
     piv_checkpoint as checkpoint,
+    piv_dat::{Engine, RunEngines},
     pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
     pivlab_calculation::{effective_calculation, Calculation, Trial, TrialImages},
     pivlab_config::load_roi,
@@ -109,13 +110,17 @@ async fn analyze(
             "roi": legacy, "calculation": &options.settings,
         });
         let prepared = if python_preprocessing == Some(false) { Some(directory.join("prepared")) } else { None };
+        let engines = RunEngines {
+            preprocessing: Engine::from_python(prepared.is_none()),
+            vectors: Engine::Python,
+        };
         if let Some(prepared) = &prepared {
             request["prepared"] = json!(prepared);
         }
         job.set_signature(&request, if backgrounds.is_empty() { &files } else { &backgrounds }, geometry.as_deref())?;
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         if directory.join("summary.json").is_file() {
-            return finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, &on_progress);
+            return finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, engines, &on_progress);
         }
         fs::write(directory.join("jasmine_vector_trial.py"), include_bytes!("jasmine_vector_trial.py"))
             .map_err(|error| error.to_string())?;
@@ -155,6 +160,6 @@ async fn analyze(
         if directory.join("paused.json").is_file() {
             return Ok(BatchOutcome::Paused { paused: true });
         }
-        finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, &on_progress)
+        finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, engines, &on_progress)
     }).await
 }
