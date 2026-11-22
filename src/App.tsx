@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { Suspense, useEffect, useState } from 'react'
-import { Aperture, Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
+import { Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
 import { version } from '../package.json'
+import jasmineFlower from './assets/jasmine-flower.png'
 import { Conditions } from './pages/Conditions'
 import { useConditions } from './pages/useConditions'
 import { Experiment } from './pages/ExperimentPreparation'
@@ -70,7 +71,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
   return <div className="shell">
     <aside className="sidebar">
       <div className="brand">
-        <span className="brand-mark"><Aperture size={25} strokeWidth={1.55} aria-hidden="true" /></span>
+        <span className="brand-mark"><img src={jasmineFlower} width={36} height={36} alt="" /></span>
         <strong>Jasmine White</strong>
       </div>
       <nav aria-label="工作站导航">

@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.3`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.4.4`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -87,10 +87,12 @@ npm.cmd ci
 ```powershell
 npm.cmd run lint
 npx.cmd --no-install tsc --noEmit
-npm.cmd run tauri build
+npm.cmd run tauri build -- --no-bundle -- --locked
 ```
 
-构建输出为 `src-tauri/target/release/bundle/nsis/Jasmine White_<版本>_x64-setup.exe`（安装包）和 `src-tauri/target/release/Jasmine White.exe`（主程序）。安装包把 `runtime/mask-python/` 铺到安装目录，默认装到当前用户目录、中文界面，无需管理员权限；打包细节见 `tauri.conf.json` 的 `bundle` 段。若终端找不到 `cargo`，确认 Rust 工具链已安装并将 `%USERPROFILE%\.cargo\bin` 加入 `PATH`。安装与卸载已在 Windows x64 实机验证，安装包尚未做代码签名，SmartScreen 会提示未知发布者。
+常规构建生成 `src-tauri/target/release/Jasmine White.exe`。可直接双击运行，WebView2 数据保存在同目录的 `webview-data/`，Python 读取前面准备的 `runtime/mask-python/`。若终端找不到 `cargo`，确认 Rust 工具链已安装并将 `%USERPROFILE%\.cargo\bin` 加入 `PATH`。
+
+需要交付安装包时，运行 `npm.cmd run tauri build -- -- --locked`，生成 `src-tauri/target/release/bundle/nsis/Jasmine White_<版本>_x64-setup.exe`。安装包采用简体中文和当前用户安装模式，随附 Python 运行环境。打包配置见 `tauri.conf.json`，安装包尚未做代码签名。
 
 ## 从哪里接手
 
@@ -128,5 +130,7 @@ npm.cmd run tauri build
 ## 图标来源
 
 Windows 应用与 NSIS 安装程序使用用户选定的青色重绘图标。鼠族角色造型来自用户提供的《环世界》参考图，重绘加入了白茉莉胸针和流线。[PNG 图稿](src-tauri/icons/icon.png) · [Windows ICO](src-tauri/icons/icon.ico)
+
+界面侧栏的品牌标志取自胸针上的白茉莉花。[透明 PNG](src/assets/jasmine-flower.png)
 
 归档页的蛇形图标来自 Microsoft，调整了图标尺寸和颜色，按 CC BY 4.0 使用。[VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
