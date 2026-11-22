@@ -16,7 +16,7 @@ use crate::{
     piv_dat::{frame_number, nested_id, published_marker},
     pivlab::{job_id, JobDirectory, PIV_JOB},
     pivlab_calculation::effective_calculation,
-    tecplot_config::{clean_path, effective_settings, experiment_profile, Ranges, RuntimeSettings},
+    tecplot_config::{clean_path, effective_settings, experiment_profile, EffectiveSettings, Ranges, RuntimeSettings},
     toolchain::{detect_tecplot, hidden_command},
 };
 
@@ -25,7 +25,8 @@ const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
 const REQUIRED_VARIABLES: [&str; 7] = ["x", "y", "u", "v", "isNaN", "vorticity", "magnitude"];
 pub(crate) static TECPLOT_JOB: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 enum DatUnits {
     Pixel,
     Si,
@@ -238,7 +239,25 @@ pub(crate) struct CaseReadiness {
     dat_count: usize,
     dat_issue: Option<String>,
     tecplot_issue: Option<String>,
+    tecplot_details: Option<TecplotDetails>,
     piv_issue: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TecplotDetails {
+    configuration: EffectiveSettings,
+    output_directory: PathBuf,
+    dat_units: Option<DatUnits>,
+    frames: Option<usize>,
+}
+
+impl TecplotDetails {
+    fn new(configuration: EffectiveSettings, output_directory: PathBuf, dat: Option<&DatBatch>) -> Self {
+        let limit = configuration.settings.limit;
+        let frames = dat.map(|batch| if limit == 0 { batch.files.len() } else { limit.min(batch.files.len()) });
+        Self { configuration, output_directory, dat_units: dat.map(|batch| batch.header.units), frames }
+    }
 }
 
 #[tauri::command]
@@ -255,14 +274,16 @@ pub(crate) async fn inspect_workbench_cases(root: String, cases: Vec<String>) ->
             let Some(case) = visible.get(&name) else {
                 let issue = "工况目录已不存在或不属于当前实验。".to_owned();
                 return CaseReadiness { name, dat_path: None, dat_count: 0, dat_issue: Some(issue.clone()),
-                    tecplot_issue: Some(issue.clone()), piv_issue: Some(issue) };
+                    tecplot_issue: Some(issue.clone()), tecplot_details: None, piv_issue: Some(issue) };
             };
             let dat = dat_stage(case).and_then(|stage| choose_dat(&stage, None));
-            let settings = tools.as_ref().map_err(String::clone)
-                .and_then(|_| result_stage(case))
-                .and_then(|_| experiment.as_ref().map_err(String::clone))
-                .and_then(|experiment| effective_settings(case, experiment.as_ref()))
-                .and_then(|settings| check_units(&settings, dat.as_ref().ok()));
+            let details = result_stage(case).and_then(|output|
+                experiment.as_ref().map_err(String::clone)
+                    .and_then(|experiment| effective_settings(case, experiment.as_ref()))
+                    .map(|config| TecplotDetails::new(config, output, dat.as_ref().ok())));
+            let tecplot_issue = tools.as_ref().map_err(String::clone)
+                .and_then(|_| details.as_ref().map_err(String::clone))
+                .and_then(|details| check_units(&details.configuration.settings, dat.as_ref().ok())).err();
             let piv_issue = if dat.is_err() {
                 let calculation = effective_calculation(&root, &name);
                 let issues = configuration(&root, &name, calculation.as_ref().map_err(String::as_str));
@@ -275,7 +296,8 @@ pub(crate) async fn inspect_workbench_cases(root: String, cases: Vec<String>) ->
                 dat_path: dat.as_ref().ok().map(|batch| batch.path.clone()),
                 dat_count: dat.as_ref().map_or(0, |batch| batch.files.len()),
                 dat_issue: dat.err(),
-                tecplot_issue: settings.err(),
+                tecplot_issue,
+                tecplot_details: details.ok(),
                 piv_issue,
             }
         }).collect())
@@ -304,6 +326,10 @@ pub(crate) struct RenderProgress {
     total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<TecplotDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ranges: Option<Ranges>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -377,27 +403,35 @@ pub(crate) async fn run_tecplot_case(
         let directory = experiment_root(&root)?;
         let (_, folder) = case_directories(&directory)?.into_iter().find(|(name, _)| *name == case)
             .ok_or("工况目录已不存在或不属于当前实验。")?;
-        let settings = effective_settings(&folder, experiment_profile(&directory)?.as_ref())?;
+        let configuration = effective_settings(&folder, experiment_profile(&directory)?.as_ref())?;
         let dat = choose_dat(&dat_stage(&folder)?, dat_path.as_deref())?;
-        check_units(&settings, Some(&dat))?;
-        let limit = if settings.limit == 0 { dat.files.len() } else { settings.limit.min(dat.files.len()) };
+        check_units(&configuration.settings, Some(&dat))?;
+        let results = result_stage(&folder)?;
+        let details = TecplotDetails::new(configuration, results.clone(), Some(&dat));
+        let settings = &details.configuration.settings;
+        let limit = details.frames.unwrap_or(dat.files.len());
         let sources = &dat.files[..limit];
-        let _ = on_progress.send(RenderProgress { phase: "prepare".into(), completed: 0, total: limit, message: None });
-        for path in sources.iter().skip(1) {
+        let _ = on_progress.send(RenderProgress { phase: "read".into(), completed: 1, total: limit,
+            message: Some(format!("检查 {limit} 个 DAT 文件。")), details: Some(details.clone()), ranges: None });
+        for (index, path) in sources.iter().enumerate().skip(1) {
             if validate_header(path)? != dat.header {
                 return Err(format!("DAT 文件的网格、变量或单位与批次不一致：{}", path.display()));
+            }
+            let completed = index + 1;
+            if completed % 32 == 0 || completed == limit {
+                let _ = on_progress.send(RenderProgress { phase: "read".into(), completed,
+                    total: limit, message: None, details: None, ranges: None });
             }
         }
 
         let tools = RenderTools::detect()?;
-        let results = result_stage(&folder)?;
         if !directory_exists(&results)? {
             fs::create_dir(&results).map_err(|error| format!("无法创建 Tecplot 结果目录 {}：{error}", results.display()))?;
         }
         let id = job_id()?;
         let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
         let output = scratch.0.join("output");
-        let request = RenderRequest { sources, output: &output, exe: &tools.exe, settings: &settings,
+        let request = RenderRequest { sources, output: &output, exe: &tools.exe, settings,
             shared_ranges: settings.shared_ranges.as_ref() };
         let rendered = invoke_worker(&tools, &scratch.0, &request, &on_progress)?;
         let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
@@ -409,7 +443,8 @@ pub(crate) async fn run_tecplot_case(
         }
         let target = results.join(format!("Tecplot_{id}"));
         fs::rename(&output, &target).map_err(|error| format!("Tecplot 出图结果发布失败：{error}"))?;
-        let _ = on_progress.send(RenderProgress { phase: "publish".into(), completed: limit, total: limit, message: None });
+        let _ = on_progress.send(RenderProgress { phase: "publish".into(), completed: rendered.files,
+            total: rendered.files, message: None, details: None, ranges: None });
         Ok(RenderResult { template: target.join(template), path: target, files: rendered.files })
     }).await
 }

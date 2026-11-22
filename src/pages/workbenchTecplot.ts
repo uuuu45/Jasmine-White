@@ -1,11 +1,47 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { CaseReadiness } from './workbenchPlan'
 
+export const tecplotProductLabels = { speed: '速度大小 + 流线', u: 'U 速度', v: 'V 速度', vorticity: '涡量' } as const
+
+type TecplotProduct = keyof typeof tecplotProductLabels
+export type TecplotRangeMode = 'manual' | 'auto_robust' | 'auto_full'
+export type TecplotRanges = Partial<Record<TecplotProduct, [number, number]>>
+type TecplotRunSettings = {
+  mode: 'instant_four' | 'mean_four'
+  products: TecplotProduct[]
+  units: 'pixel' | 'physical'
+  template: string
+  instantTemplates: Partial<Record<TecplotProduct, string>>
+  calibration: string
+  scaleMode: 'shared' | 'per_case'
+  rangeMode: TecplotRangeMode
+  instantRangeMode?: TecplotRangeMode
+  figureLayout: 'independent' | 'combined' | 'both'
+  normalPng: boolean
+  highPng: boolean
+  width: number
+  highWidth: number
+  saveLpk: boolean
+  limit: number
+  chunkSize: number
+  timeoutSeconds: number
+  parallelWorkers: number
+}
+
+export interface TecplotDetails {
+  configuration: { source: 'builtIn' | 'experiment' | 'case'; path?: string | null; settings: TecplotRunSettings }
+  outputDirectory: string
+  datUnits?: 'pixel' | 'si' | 'millimetres' | null
+  frames?: number | null
+}
+
 export interface TecplotProgress {
   phase: string
   completed: number
   total: number
   message?: string
+  details?: TecplotDetails
+  ranges?: TecplotRanges
 }
 
 export interface TecplotResult {
@@ -15,12 +51,13 @@ export interface TecplotResult {
 }
 
 const stageLabels: Record<string, string> = {
-  sample: '抽样计算时均色标',
+  read: '检查 DAT 网格与单位',
+  sample: '抽样计算色标',
   prepare: '准备出图数据',
   template: '准备 LPK 模板',
   render: '正在批量出图',
   publish: '已保存出图文件',
-  done: '完成出图',
+  done: '准备发布出图文件',
 }
 
 export function tecplotStageLabel(progress?: TecplotProgress) {
@@ -28,7 +65,8 @@ export function tecplotStageLabel(progress?: TecplotProgress) {
 }
 
 export function tecplotPercent(progress?: TecplotProgress) {
-  if (progress?.phase === 'done' || progress?.phase === 'publish') return 100
+  if (progress?.phase === 'publish') return 100
+  if (progress?.phase === 'done') return 99
   if (progress?.phase !== 'render' || progress.total < 1) return 0
   return Math.min(99, Math.floor(100 * progress.completed / progress.total))
 }

@@ -66,7 +66,7 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
       </div>}
     </div>
     {tecplotOpened && <div className="tab-content" hidden={tool !== 'Tecplot'}>
-      <TecplotParameters root={root} current={current} unavailable={tecMissing} />
+      <TecplotParameters root={root} cases={cases} unavailable={tecMissing} />
     </div>}
   </>
 }

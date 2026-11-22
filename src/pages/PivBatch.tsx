@@ -3,6 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { Activity, AlertTriangle, ArrowRight, ChartNoAxesColumn, Check, ChevronDown, Circle, CircleCheck, CirclePlay, Folder, Image, Info, Layers3, Pause, Play, Search, XCircle } from 'lucide-react'
 import { Empty, Panel, Tabs } from '../components'
 import { BatchTaskDetails } from './BatchTaskDetails'
+import { TecplotTaskDetails } from './TecplotTaskDetails'
 import { inspectBatchConfiguration, supportsCheckpoint, type BatchConfiguration, type PivEngine } from '../plugins/python-piv-preview'
 import { CalculationCanvas } from './CalculationCanvas'
 import { phaseRemainingSeconds } from './pivBatchEta'
@@ -212,14 +213,7 @@ function TaskMonitor({ job, item, status, now, root, visible, images, settings, 
           <ChevronDown size={14} aria-hidden="true" />{detailsExpanded ? '收起详情' : '展开详情'}
         </button>}
       </div>
-      {tab === '任务详情' && inTecplot && <div id="piv-run-details-view" className="piv-run-output">
-        <dl className="piv-run-output-files">
-          <div><dt>本次起点</dt><dd>{job?.mode === 'chain' && job.result ? 'PIV 已完成，进入 Tecplot' : '从已有 DAT 开始出图'}</dd></div>
-          <div><dt>PIVlab DAT</dt><dd>{(job?.datCount ?? readiness?.datCount ?? 0).toLocaleString()} 个文件</dd></div>
-          {(job?.datPath || readiness?.datPath) && <div><dt>数据目录</dt><dd><code>{job?.datPath ?? readiness?.datPath}</code></dd></div>}
-        </dl>
-        {(job?.error || inputIssue) && <p className="piv-run-error" role="alert">{job?.error || inputIssue}</p>}
-      </div>}
+      {tab === '任务详情' && inTecplot && <TecplotTaskDetails job={job} readiness={readiness} issue={inputIssue} />}
       {tab === '任务详情' && !inTecplot && <div id="piv-run-details-view" className="piv-run-detail">
         <BatchTaskDetails expanded={detailsExpanded} item={item} images={job?.images ?? images} preprocessing={settings} preprocessingPath={preprocessingPath}
           preprocessingEngine={engineName(engine.pythonPreprocessing)} vectorEngine={engineName(engine.python)}

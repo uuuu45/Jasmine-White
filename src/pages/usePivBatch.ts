@@ -4,7 +4,7 @@ import type { Trial } from './CalculationCanvas'
 import { samplePhaseTiming, type PhaseTiming } from './pivBatchEta'
 import type { Preprocessing } from './usePivlab'
 import type { WorkbenchMode, WorkbenchStage } from './workbenchPlan'
-import { renderTecplotCase, type TecplotProgress, type TecplotResult } from './workbenchTecplot'
+import { renderTecplotCase, type TecplotDetails, type TecplotProgress, type TecplotRanges, type TecplotResult } from './workbenchTecplot'
 
 export const phaseLabels = {
   read: '读取序列', background: '计算背景', preprocess: '图像预处理', analysis: 'PIV 矢量计算', fftSession: '保存 FFT Session',
@@ -34,6 +34,8 @@ export type BatchJob = Input & {
   datPath?: string
   datCount?: number
   tecplotProgress?: TecplotProgress
+  tecplotDetails?: TecplotDetails
+  tecplotRanges?: TecplotRanges
   tecplot?: TecplotResult
   preview?: Trial
   result?: Omit<AnalysisResult, 'format'> & { format?: AnalysisResult['format'] }
@@ -226,11 +228,13 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
         async function runTecplot(datPath: string, datCount: number) {
           current.current = { ...job, stage: 'tecplot', datPath, datCount }
           update(id, previous => ({ ...previous, stage: 'tecplot', datPath, datCount,
-            tecplotProgress: undefined }), true)
-          const result = await renderTecplotCase(root, name, datPath, event => {
-            update(id, previous => ({ ...previous, tecplotProgress: event,
-              log: event.message ? [...previous.log, ...timestamped(event.message)] : previous.log,
-            }))
+            tecplotDetails: undefined, tecplotProgress: undefined, tecplotRanges: undefined }), true)
+          const result = await renderTecplotCase(root, name, datPath, ({ details, ranges, ...progress }) => {
+            update(id, previous => ({ ...previous, tecplotProgress: progress,
+              tecplotDetails: details ?? previous.tecplotDetails,
+              tecplotRanges: ranges ?? previous.tecplotRanges,
+              log: progress.message ? [...previous.log, ...timestamped(progress.message)] : previous.log,
+            }), Boolean(details || ranges))
           })
           exported = true
           update(id, previous => ({ ...previous, started: undefined, status: 'done',

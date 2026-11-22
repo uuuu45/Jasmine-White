@@ -317,6 +317,15 @@
 .piv-run-output-files { display: grid; gap: 5px; }
 .piv-run-output-files > div { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: 1px 10px; }
 .piv-run-output-files dd { min-width: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+.piv-run-tecplot-details { display: grid; align-content: start; gap: 12px; }
+.piv-run-tecplot-details .piv-run-stages { margin: 0; }
+.piv-run-tecplot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
+.piv-run-tecplot-grid > section { min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.piv-run-tecplot-grid h3 { color: var(--text); font-size: 13px; margin: 0 0 6px; }
+.piv-run-tecplot-grid .piv-run-output-files > div { grid-template-columns: minmax(62px, max-content) minmax(0, 1fr); }
+.piv-run-tecplot-paths { border-top: 1px solid var(--line); padding-top: 7px; }
+.piv-run-tecplot-paths summary { cursor: pointer; }
+.piv-run-tecplot-paths[open] summary { margin-bottom: 6px; }
 .piv-run-error { margin-top: 6px; color: var(--danger); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .actions.piv-run-actions {
@@ -343,6 +352,7 @@
 
 @container (max-width: 450px) {
   .piv-run-stages { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .piv-run-tecplot-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 950px) {

@@ -178,7 +178,7 @@ fn default_ranges(units: &str) -> Ranges {
         .map(|(name, range)| (name.to_owned(), range)).collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RuntimeSettings {
     version: u32,
@@ -195,6 +195,7 @@ pub(crate) struct RuntimeSettings {
     scale_mode: String,
     figure_layout: String,
     range_mode: String,
+    instant_range_mode: String,
     #[serde(skip_deserializing)]
     ranges: Ranges,
     #[serde(skip_deserializing)]
@@ -225,6 +226,7 @@ impl Default for RuntimeSettings {
             scale_mode: "per_case".into(),
             figure_layout: "independent".into(),
             range_mode: "auto_robust".into(),
+            instant_range_mode: "auto_robust".into(),
             ranges: Ranges::new(),
             overlay: "none".into(),
             limit: 0,
@@ -276,10 +278,35 @@ fn runtime_profile(value: Option<&Value>) -> Result<RuntimeSettings, String> {
     Ok(settings)
 }
 
-pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Result<RuntimeSettings, String> {
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SettingsSource {
+    BuiltIn,
+    Experiment,
+    Case,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct EffectiveSettings {
+    source: SettingsSource,
+    path: Option<PathBuf>,
+    pub(crate) settings: RuntimeSettings,
+}
+
+pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Result<EffectiveSettings, String> {
     let case_profile = read_profile(case)?;
+    let overrides = settings_value(case_profile.as_ref())?;
+    let has_overrides = overrides.keys().any(|key| !matches!(key.as_str(),
+        "version" | "inputDir" | "outputDir" | "overlay" | "rangeProfiles"));
+    let (source, path) = if has_overrides {
+        (SettingsSource::Case, Some(case.join(PROFILE)))
+    } else if experiment.is_some() {
+        (SettingsSource::Experiment, case.parent().map(|root| root.join("00_config").join(PROFILE)))
+    } else {
+        (SettingsSource::BuiltIn, None)
+    };
     let mut merged = settings_value(experiment)?;
-    merged.extend(settings_value(case_profile.as_ref())?);
+    merged.extend(overrides);
     let merged = Value::Object(merged);
     let mut settings = runtime_profile(Some(&merged))?;
     let same_experiment_units = experiment.is_some_and(|profile| {
@@ -297,11 +324,22 @@ pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Res
     });
     let case_ranges = case_profile.as_ref().and_then(|profile| profile.get("ranges"));
     settings.ranges = configured_ranges(case_ranges.or(experiment_ranges), &settings.units)?;
-    if settings.mode == "instant_four" && settings.scale_mode == "shared" {
-        settings.shared_ranges = Some(configured_ranges(experiment_ranges, &settings.units)?);
+    if settings.mode == "instant_four" {
+        if settings.scale_mode == "shared" {
+            settings.shared_ranges = Some(configured_ranges(experiment_ranges, &settings.units)?);
+        } else {
+            let legacy_case = case_ranges.is_some()
+                && case_profile.as_ref().is_some_and(|profile| profile.get("instantRangeMode").is_none());
+            let builtin = default_ranges(&settings.units);
+            if (legacy_case || merged.get("instantRangeMode").is_none())
+                && settings.products.iter().any(|key| settings.ranges.get(key) != builtin.get(key))
+            {
+                settings.instant_range_mode = "manual".into();
+            }
+        }
     }
     settings.validate()?;
-    Ok(settings)
+    Ok(EffectiveSettings { source, path, settings })
 }
 
 impl RuntimeSettings {
@@ -323,6 +361,7 @@ impl RuntimeSettings {
             || !matches!(self.figure_layout.as_str(), "independent" | "combined" | "both")
             || !matches!(self.scale_mode.as_str(), "shared" | "per_case")
             || !matches!(self.range_mode.as_str(), "manual" | "auto_robust" | "auto_full")
+            || !matches!(self.instant_range_mode.as_str(), "manual" | "auto_robust" | "auto_full")
         {
             return Err("Tecplot 出图模式、单位、排版或色标设置无效。".into());
         }
@@ -350,7 +389,9 @@ impl RuntimeSettings {
             }
         }
         let selected = if instant { self.products.iter().map(String::as_str).collect() } else { PRODUCTS.to_vec() };
-        if instant || self.range_mode == "manual" {
+        let manual = if instant { self.scale_mode == "shared" || self.instant_range_mode == "manual" }
+            else { self.range_mode == "manual" };
+        if manual {
             let ranges = self.shared_ranges.as_ref().unwrap_or(&self.ranges);
             if selected.iter().any(|key| ranges.get(*key).is_none_or(|[low, high]|
                 !(low.is_finite() && high.is_finite() && low < high)))
@@ -418,4 +459,49 @@ pub async fn save_tecplot_configuration(
         fs::rename(&pending, &path).map_err(|error| format!("无法保存 {}：{error}", path.display()))?;
         Ok(Profile { path, settings })
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolves_sparse_case_settings_and_reports_their_source() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-scope-{}", job_id()?))?;
+        let case = fixture.0.join("d090_gain_v010_r01");
+        fs::create_dir(&case)?;
+        let experiment = json!({ "version": 1, "width": 1600, "limit": 50, "highPng": false });
+
+        fs::write(case.join(PROFILE), br#"{"version":1,"limit":12}"#)?;
+        let current = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
+        assert_eq!(current["source"], "case");
+        assert_eq!(current["settings"]["width"], 1600);
+        assert_eq!(current["settings"]["limit"], 12);
+
+        fs::write(case.join(PROFILE), br#"{"version":1}"#)?;
+        let inherited = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
+        assert_eq!(inherited["source"], "experiment");
+        assert_eq!(inherited["settings"]["limit"], 50);
+        assert_eq!(serde_json::to_value(effective_settings(&case, None)?)?["source"], "builtIn");
+        Ok(())
+    }
+
+    #[test]
+    fn uses_sampling_for_default_instant_ranges_and_preserves_legacy_custom_ranges() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-ranges-{}", job_id()?))?;
+        let case = fixture.0.join("case");
+        fs::create_dir(&case)?;
+        let global = json!({ "products": ["vorticity"], "ranges": { "vorticity": [-0.09, 0.09] } });
+        assert_eq!(effective_settings(&case, Some(&global))?.settings.instant_range_mode, "auto_robust");
+
+        fs::write(case.join(PROFILE), br#"{"version":1,"ranges":{"vorticity":[-0.2,0.2]}}"#)?;
+        let legacy = effective_settings(&case, Some(&global))?;
+        assert_eq!(legacy.settings.instant_range_mode, "manual");
+        assert_eq!(legacy.settings.ranges["vorticity"], [-0.2, 0.2]);
+
+        fs::write(case.join(PROFILE), br#"{"version":1,"instantRangeMode":"auto_full","ranges":{"vorticity":[0,0]}}"#)?;
+        assert_eq!(effective_settings(&case, Some(&global))?.settings.instant_range_mode, "auto_full");
+        Ok(())
+    }
 }
