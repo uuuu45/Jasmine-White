@@ -141,6 +141,9 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
         <Panel title="预处理摘要"><dl className="info">
           <div><dt>预览工况</dt><dd>{current?.name ?? '—'}</dd></div>
           <div><dt>预览张数</dt><dd>{current ? Math.min(10, current.frames) : '—'}</dd></div>
+          {preview?.backgroundSample && <div><dt>背景图样本</dt><dd>
+            {preview.backgroundSample.used.toLocaleString()} / {preview.backgroundSample.available.toLocaleString()} 张
+          </dd></div>}
           <div><dt>批量参数</dt><dd>{configuration ? (JSON.stringify(draft) === JSON.stringify(configuration.settings) ? '使用当前设置' : '有未保存的修改') : '未保存 MAT 文件'}</dd></div>
         </dl></Panel>
       </div>
@@ -149,8 +152,8 @@ export function PivPreprocessing({ root, current, cases, selectCase, unavailable
       onClose={() => setViewerOpen(false)} />}
     {(configurationError || preview?.error) && <p className="piv-error" role="alert">{configurationError || preview?.error}</p>}
     {configuration && <p className="notice" role="status">MATLAB 配置已保存 <span className="piv-config-path">{configuration.path}</span></p>}
-    <Actions hint={busy ? (preview.settings.background === 'mean' ? '读取整个序列计算平均背景。'
-      : preview.settings.background === 'minimum' ? '读取整个序列计算最小背景。' : '正在生成预览。') : running ? '另一个工况正在生成预览。' : blocked || (stale ? '参数已更改，请重新生成预览。' : '')}>
+    <Actions hint={busy ? (preview.settings.background === 'mean' ? '正在读取样本计算平均背景。'
+      : preview.settings.background === 'minimum' ? '正在读取样本计算最小背景。' : '正在生成预览。') : running ? '另一个工况正在生成预览。' : blocked || (stale ? '参数已更改，请重新生成预览。' : '')}>
       <button type="button" className="button" disabled={Boolean(caseBlocked)} onClick={() => setDraft(configuration?.settings ?? defaults)}>还原参数</button>
       <button type="button" className="button" disabled={!root || saving || batchBusy} title="写入实验的 pivlab_preprocessing.mat" onClick={() => void model.save()}>{saving ? '保存中…' : '保存 MAT'}</button>
       <button type="button" className="button primary" disabled={Boolean(blocked) || running} onClick={load}>{busy ? '正在生成…' : '生成预览'}</button>

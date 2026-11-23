@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 use tauri::{ipc::Channel, Manager, Runtime};
@@ -103,6 +103,37 @@ pub struct Frame {
 pub struct Preview {
     frames: Vec<Frame>,
     backgrounds: Vec<ImageData>,
+    #[serde(rename = "backgroundSample", skip_serializing_if = "Option::is_none")]
+    background_sample: Option<BackgroundSample>,
+}
+
+#[derive(Serialize)]
+struct BackgroundSample {
+    used: usize,
+    available: usize,
+}
+
+fn preview_background_indices(images: usize, stride: usize) -> Vec<usize> {
+    let groups = images / stride;
+    let sample = groups.min((500 / stride).max(groups.saturating_mul(3).div_ceil(10)));
+    if sample == groups {
+        return (0..groups * stride).collect();
+    }
+    // A fixed seed makes repeated previews comparable across the two engines.
+    let mut sampled = fastrand::Rng::with_seed(0).choose_multiple(0..groups, sample);
+    sampled.sort_unstable();
+    sampled.into_iter().flat_map(|group| group * stride..(group + 1) * stride).collect()
+}
+
+fn preview_background(raw: &Path, names: &[String], settings: &Settings) -> (Vec<PathBuf>, Option<BackgroundSample>) {
+    if settings.background == "off" {
+        return (Vec::new(), None);
+    }
+    let stride = if settings.pairing == "pairwise" { 2 } else { 1 };
+    let files: Vec<_> = preview_background_indices(names.len(), stride).into_iter()
+        .map(|index| raw.join(&names[index])).collect();
+    let sample = BackgroundSample { used: files.len(), available: names.len() / stride * stride };
+    (files, Some(sample))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,20 +165,21 @@ async fn preview<R: Runtime>(
         if names.len() < 2 {
             return Err("此工况至少需要两张原始图像。".into());
         }
-        let files = names.iter().map(|name| raw.join(name).to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let files: Vec<_> = names.iter().take(10).map(|name| raw.join(name)).collect();
+        let (background_files, sample) = preview_background(&raw, &names, &settings);
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let directory = JobDirectory::create(&cache, &format!("piv-preview-{}", job_id()?))?;
         let geometry = native_geometry(&root, &case)?;
         let legacy = if geometry.is_none() { load_roi(&root, &case)? } else { None };
-        let sources = if settings.background == "off" { &files[..files.len().min(10)] } else { &files[..] };
-        run_python(&directory.0, json!({"files": sources, "settings": settings, "roi": legacy}),
+        run_python(&directory.0, json!({"files": files, "backgroundFiles": background_files,
+            "settings": settings, "roi": legacy}),
             geometry.as_deref(), Some(&on_progress))?;
-        read_preview(&directory.0, &names, &settings)
+        read_preview(&directory.0, &names, &settings, sample)
     })
     .await
 }
 
-fn read_preview(directory: &Path, names: &[String], settings: &Settings) -> Result<Preview, String> {
+fn read_preview(directory: &Path, names: &[String], settings: &Settings, background_sample: Option<BackgroundSample>) -> Result<Preview, String> {
     let frames = names
         .iter()
         .take(10)
@@ -168,7 +200,7 @@ fn read_preview(directory: &Path, names: &[String], settings: &Settings) -> Resu
     let backgrounds = (1..=background_count)
         .map(|index| preview_image(directory, index, "background"))
         .collect::<Result<_, String>>()?;
-    Ok(Preview { frames, backgrounds })
+    Ok(Preview { frames, backgrounds, background_sample })
 }
 
 #[tauri::command]
@@ -184,7 +216,8 @@ pub async fn preview_matlab_preprocessing(
         if names.len() < 2 {
             return Err("此工况至少需要两张原始图像。".into());
         }
-        let files: Vec<_> = names.iter().map(|name| raw.join(name)).collect();
+        let files: Vec<_> = names.iter().take(10).map(|name| raw.join(name)).collect();
+        let (background_files, sample) = preview_background(&raw, &names, &settings);
         let geometry = native_geometry(&root, &case)?;
         let roi = if geometry.is_none() { batch_roi(&root, &case)? } else { None };
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
@@ -192,16 +225,35 @@ pub async fn preview_matlab_preprocessing(
         let directory = &job.0;
         copy_geometry(directory, roi.as_deref(), geometry.as_deref())?;
         write_preprocessing(directory, &settings)?;
-        let frames = names.len().min(10);
-        let sources = if settings.pairing == "pairwise" { names.len()/2*2 } else { names.len() };
-        let backgrounds = if settings.background == "off" { 0 } else { sources };
+        let frames = files.len();
+        let backgrounds = background_files.len();
         run_matlab_reporting(directory, &json!({
-            "files": files, "destination": directory, "previewImages": frames,
+            "files": files, "backgroundFiles": background_files, "destination": directory, "previewImages": frames,
             "hasRoi": roi.is_some(), "nativeGeometry": geometry.is_some(),
         }), |progress: PreviewProgress| {
             let completed = progress.completed + if progress.phase == "frames" { backgrounds } else { 0 };
             let _ = on_progress.send(PreviewProgress { completed, total: backgrounds + frames, ..progress });
         })?;
-        read_preview(directory, &names, &settings)
+        read_preview(directory, &names, &settings, sample)
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_only_large_preview_backgrounds_and_preserves_pairs() {
+        let small: Vec<_> = (0..500).collect();
+        assert_eq!(preview_background_indices(small.len(), 1), small);
+        assert_eq!(preview_background_indices(501, 1).len(), 500);
+        let sample = preview_background_indices(3000, 1);
+        assert_eq!(sample.len(), 900);
+        assert!(sample.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(sample.last().is_some_and(|last| *last >= 900));
+        assert_eq!(sample, preview_background_indices(3000, 1));
+        let pairs = preview_background_indices(3001, 2);
+        assert_eq!(pairs.len(), 900);
+        assert!(pairs.chunks_exact(2).all(|pair| pair[0] % 2 == 0 && pair[1] == pair[0] + 1 && pair[1] < 3000));
+    }
 }

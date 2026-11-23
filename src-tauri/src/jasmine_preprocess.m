@@ -140,7 +140,13 @@ end
 
 function paused = prepareBackground()
     groups = 1 + (settings.pairing_mode == 1);
-    groupSize = count / groups;
+    sources = files;
+    if preview && isfield(request,'backgroundFiles')
+        sources = request.backgroundFiles;
+    end
+    groupSize = floor(numel(sources) / groups);
+    backgroundCount = groupSize * groups;
+    assert(groupSize > 0, 'JasmineWhite:Frames', 'No usable background source images.');
     path = fullfile(request.destination,'background-checkpoint.mat');
     group = 1;
     position = 0;
@@ -155,17 +161,17 @@ function paused = prepareBackground()
         background = state.background;
     end
     completed = (group - 1)*groupSize + position;
-    if report, emit('background', completed, count); end
+    if report, emit('background', completed, backgroundCount); end
     paused = pauseRequested();
     if paused
-        publishPause('background', completed, count);
+        publishPause('background', completed, backgroundCount);
         return
     end
     while group <= groups
-        indices = group:groups:count;
+        indices = group:groups:backgroundCount;
         fprintf('Background %d/%d: %d source frames.\n', group, groups, numel(indices));
         for position = position+1:numel(indices)
-            frame = readFrame(files{indices(position)});
+            frame = readFrame(sources{indices(position)});
             if position == 1
                 frameClass = class(frame);
                 aggregate = double(frame);
@@ -177,12 +183,12 @@ function paused = prepareBackground()
             completed = (group - 1)*groupSize + position;
             paused = pauseRequested();
             if report && (paused || toc(started) - progressAt >= 0.3 || position == numel(indices))
-                emit('background', completed, count);
+                emit('background', completed, backgroundCount);
                 progressAt = toc(started);
             end
             if paused
                 if checkpoint, saveBackground(); end
-                publishPause('background', completed, count);
+                publishPause('background', completed, backgroundCount);
                 return
             end
             if mod(position, 100) == 0 || position == numel(indices)
