@@ -1,5 +1,12 @@
 import type { TecplotDetails } from './workbenchTecplot'
 
+export const maxPivBatchImages = 50
+
+export function pivBatchImageCount(available: number, requested: number, pairwise: boolean) {
+  const count = Math.min(available, requested || maxPivBatchImages, maxPivBatchImages)
+  return pairwise ? count - count % 2 : count
+}
+
 export const workbenchModes = {
   piv: '仅 PIV 分析',
   tecplot: '仅 Tecplot 出图',

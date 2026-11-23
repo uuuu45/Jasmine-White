@@ -11,7 +11,7 @@ import { jobLabels, phaseLabels, phases, stepPercent, type BatchJob, type PivBat
 import { defaults, type Preprocessing, type PreprocessingModel } from './usePivlab'
 import type { Condition, useConditions } from './useConditions'
 import type { Toolchain } from './useToolchain'
-import { planWorkbenchCase, workbenchModes, type CasePlan, type CaseReadiness, type WorkbenchMode } from './workbenchPlan'
+import { maxPivBatchImages, pivBatchImageCount, planWorkbenchCase, workbenchModes, type CasePlan, type CaseReadiness, type WorkbenchMode } from './workbenchPlan'
 import { inspectWorkbenchCases, tecplotPercent, tecplotStageLabel } from './workbenchTecplot'
 import '../styles/piv-batch.css'
 
@@ -249,7 +249,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
-  const [limit, setLimit] = useState('0')
+  const [limit, setLimit] = useState(String(maxPivBatchImages))
   const [workers, setWorkers] = useState(() => {
     try { return localStorage.getItem(workerPreference) ?? '0' } catch { return '0' }
   })
@@ -297,18 +297,20 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const perCase = Number(limit)
   const matlabWorkers = Number(workers)
   const validWorkers = /^\d+$/.test(workers) && Number.isSafeInteger(matlabWorkers) && matlabWorkers <= 32
-  const validLimit = limit !== '' && Number.isSafeInteger(perCase) && perCase >= 0 && perCase !== 1
+  const validLimit = limit !== '' && Number.isSafeInteger(perCase) && perCase >= 0 && perCase !== 1 && perCase <= maxPivBatchImages
     && (settings.pairing !== 'pairwise' || perCase % 2 === 0)
   const planFor = (item: Condition) => planWorkbenchCase(mode, item, byReadiness.get(item.name), currentReadiness?.error)
   const casePlans = new Map(cases.map(item => [item.name, planFor(item)]))
   const usable = (item: Condition) => Boolean(casePlans.get(item.name)?.stage)
   const selectedCases = cases.filter(item => usable(item) && selected.has(item.name))
-  const runnableCases = selectedCases.filter(item => mode !== 'piv' || jobsByName.get(item.name)?.status !== 'done')
+  const runnableCases = selectedCases.filter(item => {
+    const job = jobsByName.get(item.name)
+    return mode !== 'piv' || job?.status !== 'done' || job.images > maxPivBatchImages
+  })
   const pending = model.pendingJobs.filter(job => (job.mode ?? 'piv') === mode)
   const resumingQueue = selectedCases.length === 0 && pending.length > 0
   function requestedImages(frames: number) {
-    const count = perCase === 0 ? frames : Math.min(frames, perCase)
-    return settings.pairing === 'pairwise' ? count - count % 2 : count
+    return pivBatchImageCount(frames, perCase, settings.pairing === 'pairwise')
   }
   const planned = runnableCases.flatMap(({ name, frames }) => {
     const plan = casePlans.get(name)
@@ -316,7 +318,8 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   })
   const storedJob = (name: string) => {
     const job = jobsByName.get(name)
-    return job && job.stage !== 'tecplot' && ['waiting', 'paused', 'error'].includes(job.status) ? job : undefined
+    return job && job.stage !== 'tecplot' && job.images <= maxPivBatchImages
+      && ['waiting', 'paused', 'error'].includes(job.status) ? job : undefined
   }
   const plannedPiv = planned.filter(item => item.stage === 'piv')
   const needsSettings = plannedPiv.some(item => !storedJob(item.name))
@@ -363,7 +366,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
     || (mode !== 'tecplot' && model.recoveryError) || (model.recovering && mode !== 'tecplot' ? '正在扫描 MATLAB 断点…'
     : model.pausing ? '正在暂停，等待当前批次完成' : model.cancelling ? '当前工况完成后取消剩余队列'
       : needsWorkers && !validWorkers ? 'MATLAB 并行数须为 0 到 32 的整数。'
-        : needsSettings && !validLimit ? '每工况图像数为 0 或至少 2 张，间隔配对使用偶数。'
+        : needsSettings && !validLimit ? `每工况图像数为 0 或 2–${maxPivBatchImages} 张，间隔配对使用偶数。`
           : !snapshot ? (conditions.message?.error ? conditions.message.text : '正在读取工况…')
             : needsSettings && (preprocessing.configurationError || (loadingConfiguration ? '正在读取参数…' : ''))
               || (resumingQueue ? '有未完成的队列。勾选工况可只运行所选项。'
@@ -409,8 +412,8 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
         <div><dt>PIV 矢量计算</dt><dd>{engineName(readEngine.python)}</dd></div>
       </dl>}
       {mode !== 'tecplot' && <div className="piv-run-limits">
-        <label className="field piv-run-limit"><span>每工况图像数 <small>0 为全部</small></span>
-          <input type="number" min={0} step={settings.pairing === 'pairwise' ? 2 : 1} value={limit}
+        <label className="field piv-run-limit"><span>每工况图像数 <small>最多前 {maxPivBatchImages} 张</small></span>
+          <input type="number" min={0} max={maxPivBatchImages} step={settings.pairing === 'pairwise' ? 2 : 1} value={limit}
             onChange={event => setLimit(event.target.value)} disabled={queueLocked} />
         </label>
         {showWorkers && <label className="field piv-run-limit"><span>MATLAB 并行数 <small>0 自动 · 1 串行</small></span>

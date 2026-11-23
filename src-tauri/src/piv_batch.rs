@@ -408,6 +408,18 @@ pub(crate) fn dat_stage(case: &Path) -> Result<PathBuf, String> {
     Ok(case.join(stage_name(case, TECPLOT_STAGE.0, TECPLOT_STAGE.1)?))
 }
 
+const MAX_BATCH_IMAGES: usize = 50;
+
+pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize, stride: usize) -> Result<&[T], String> {
+    if images > MAX_BATCH_IMAGES {
+        return Err(format!("每个工况最多计算前 {MAX_BATCH_IMAGES} 张图像，请按新上限开始任务。"));
+    }
+    if !(2..=names.len()).contains(&images) || images % stride != 0 {
+        return Err("请选择工况内至少 2 张有效图像，间隔配对需要偶数张。".into());
+    }
+    Ok(&names[..images])
+}
+
 #[tauri::command]
 pub(crate) async fn analyze_pivlab_batch(
     root: String, case: String, images: usize, preprocessing: Settings, python_preprocessing: Option<bool>,
@@ -423,9 +435,7 @@ pub(crate) async fn analyze_pivlab_batch(
         let raw = raw_directory(&root, &case)?;
         let names = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        if !(2..=names.len()).contains(&images) || images % stride != 0 {
-            return Err("图像数量超出工况范围，间隔配对需要偶数张图像。".into());
-        }
+        let names = batch_image_prefix(&names, images, stride)?;
         Progress::step(&on_progress, "read", images, images);
         let files: Vec<_> = names.iter().map(|name| raw.join(name)).collect();
         let folder = raw.parent().ok_or("无法读取工况目录。")?;
@@ -458,8 +468,7 @@ pub(crate) async fn analyze_pivlab_batch(
             request["checkpoint"] = json!(true);
             request["pauseFile"] = json!(job.pause_file());
             request["legacyRoi"] = json!(if geometry.is_none() { load_roi(&root, &case)? } else { None });
-            let sources = if preprocessing.background == "off" { &files[..images] } else { &files[..] };
-            job.set_signature(&request, sources, geometry.as_deref())?;
+            job.set_signature(&request, &files, geometry.as_deref())?;
         }
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         SessionFiles::publish_staged(directory, &session_output)?;
@@ -479,7 +488,7 @@ pub(crate) async fn analyze_pivlab_batch(
             preprocessing: Engine::from_python(python_preprocessing == Some(true)),
             vectors: Engine::Matlab,
         };
-        let export = |sessions| finish_dat(directory, &output, &id, &names[..images], stride, checkpoint.as_ref(), sessions, engines, &on_progress)
+        let export = |sessions| finish_dat(directory, &output, &id, names, stride, checkpoint.as_ref(), sessions, engines, &on_progress)
             .map_err(remember_failure);
         if summary_path.is_file() {
             if let Some(sessions) = SessionFiles::in_directory(&session_output) {
@@ -644,6 +653,16 @@ pub(crate) fn prepare_with_matlab(
 mod tests {
     use super::*;
     use crate::pivlab::job_id;
+
+    #[test]
+    fn workbench_calculation_accepts_only_the_first_fifty_images() {
+        let names: Vec<_> = (1..=411).collect();
+        assert_eq!(batch_image_prefix(&names, 50, 1), Ok(&names[..50]));
+        assert_eq!(batch_image_prefix(&names, 4, 2), Ok(&names[..4]));
+        assert!(batch_image_prefix(&names, 51, 1).is_err());
+        assert!(batch_image_prefix(&names, 49, 2).is_err());
+        assert!(batch_image_prefix(&names[..12], 13, 1).is_err());
+    }
 
     #[test]
     fn reads_existing_matlab_scientific_notation_summary() -> Result<(), String> {
