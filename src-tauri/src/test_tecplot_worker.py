@@ -96,7 +96,8 @@ class InstantColorRangesTest(unittest.TestCase):
 
 
 class SpeedWorkflowTest(unittest.TestCase):
-    def render(self, settings=None, preview=None, blocked=False, points=None, native_available=True, descending=False):
+    def render(self, settings=None, preview=None, blocked=False, points=None, native_available=True, descending=False,
+               saved_grid=None):
         macros = []
 
         def native(_exe, stage, commands, _timeout):
@@ -136,7 +137,7 @@ class SpeedWorkflowTest(unittest.TestCase):
                     result = worker.execute({**request, 'preview': preview})
                 else:
                     prepared = worker.execute({**request, 'preview': {'frame': 1, 'points': [], 'direction': 'both'}})
-                    request['settings']['streamlineSeeds'] = {'units': 'pixel', 'grid': prepared['preview']['grid'],
+                    request['settings']['streamlineSeeds'] = {'units': 'pixel', 'grid': saved_grid or prepared['preview']['grid'],
                                                               'direction': 'both',
                                                               'points': points or [[0.5, 0.5], [2.5, 2.5]]}
                     macros.clear()
@@ -183,11 +184,26 @@ class SpeedWorkflowTest(unittest.TestCase):
         self.assertEqual(field['valid'], [False, *([True] * 15)])
 
     def test_native_reference_honors_cached_preview_scale(self):
-        result, _, macros, _ = self.render(preview={'frame': 2, 'range': [0, 8]})
-        self.assertEqual(result['preview']['range'], (0, 8))
-        levels = macros[-1].index('  RAWDATA')
-        self.assertEqual(macros[-1][levels + 1], str(worker.SPEED_LEVEL_COUNT))
-        self.assertEqual(macros[-1][levels + 1 + worker.SPEED_LEVEL_COUNT], '8')
+        preview = {'frame': 2, 'range': [0, 2.5]}
+        result, _, macros, _ = self.render(preview=preview)
+        embedded, _, _, _ = self.render(preview={**preview, 'embedded': True}, native_available=False)
+        self.assertEqual(result['preview']['range'], (0, 2.5))
+        start = macros[-1].index('  RAWDATA') + 1
+        self.assertEqual(macros[-1][start:start + 12],
+                         ['11', '0', '0.25', '0.5', '0.75', '1', '1.25', '1.5', '1.75', '2', '2.25', '2.5'])
+        self.assertEqual(embedded['preview']['levels'], [i / 4 for i in range(11)])
+        self.assertEqual(len(embedded['preview']['palette']), 12)
+
+    def test_manual_speed_bounds_are_preserved_around_round_levels(self):
+        result, _, _, _ = self.render(preview={'frame': 2, 'range': [0.13, 1.17], 'embedded': True})
+        self.assertEqual(result['preview']['levels'], [0.13, *[i / 10 for i in range(2, 12)], 1.17])
+
+    def test_experiment_points_use_the_receiving_case_grid_without_moving_coordinates(self):
+        result, _, macros, _ = self.render(settings={'usesExperimentStreamlineSeeds': True}, saved_grid='another-grid')
+        self.assertEqual(result['files'], 2)
+        self.assertIn('$!STREAMTRACE ADD STREAMTYPE=TWODLINE DIRECTION=BOTH STARTPOS {X=0.5 Y=0.5}', macros[-1])
+        with self.assertRaisesRegex(ValueError, '网格、单位或校准已变更'):
+            self.render(saved_grid='another-grid')
 
     def test_speed_only_skips_masked_seed_without_renumbering_frames(self):
         result, files, macros, index = self.render(blocked=True)

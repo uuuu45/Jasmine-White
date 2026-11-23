@@ -115,6 +115,7 @@ export function TecplotParameters({ root, cases, unavailable }: {
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
   const [busy, setBusy] = useState(false)
   const experimentSettings = speedSettings(profiles[root]?.settings)
+  const experimentSeeds = profiles[root]?.settings.streamlineSeeds
   const caseProfile = profiles[caseKey]
   const stored = name ? speedSettings(caseProfile?.settings, experimentSettings) : experimentSettings
   const draft = { ...stored, ...drafts[key] }
@@ -237,7 +238,8 @@ export function TecplotParameters({ root, cases, unavailable }: {
           <div><dt>出图变量</dt><dd>瞬态速度大小 + 流线</dd></div>
           <div><dt>DAT 来源</dt><dd title={current?.path}>工况 / 02_tecplot</dd></div>
         </dl>
-        {!name && <small>选择工况后可预览速度云图，并设置该工况的流线起点。</small>}
+        {!name && <small>{experimentSeeds ? `全局已保存 ${experimentSeeds.points.length} 个流线起点。选择工况可预览或修改。`
+          : '选择一个有 DAT 的工况，可在速度云图上设置全局或单工况流线起点。'}</small>}
       </Panel>
 
       <Panel title="Tecplot 设置" className="tecplot-panel tecplot-center">
@@ -341,7 +343,8 @@ export function TecplotParameters({ root, cases, unavailable }: {
       </button>
     </Actions>
     {name && !loading && !readError && <TecplotStreamlineEditor key={caseKey + JSON.stringify(stored)} root={root} name={name}
-      selection={caseProfile?.settings.streamlineSeeds} disabled={!desktop || Boolean(drafts[key]) || busy} nativeUnavailable={unavailable}
-      onSaved={profile => recordProfile(caseKey, profile)} />}
+      units={stored.units} caseSelection={caseProfile?.settings.streamlineSeeds} experimentSelection={experimentSeeds}
+      disabled={!desktop || Boolean(drafts[key]) || busy} nativeUnavailable={unavailable}
+      onSaved={(profile, global) => recordProfile(global ? root : caseKey, profile)} />}
   </>
 }

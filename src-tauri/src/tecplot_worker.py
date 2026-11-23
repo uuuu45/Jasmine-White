@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from functools import lru_cache
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -33,7 +34,7 @@ SPEED_INPUT = ('x', 'y', 'u', 'v', 'isNaN')
 SPEED_VARIABLE = 'Velocity Magnitude'
 REQUIRED = {*SPEED_INPUT, 'magnitude', 'vorticity'}
 STREAM_DIRECTIONS = ('both', 'forward', 'reverse')
-SPEED_LEVEL_COUNT = 13
+SPEED_TARGET_BANDS = 12
 # Tecplot 360 EX 2024 R1 Diverging - Blue/Red, sampled from a 13-level banded contour.
 SPEED_PALETTE = (
     (33, 102, 172), (65, 133, 188), (98, 164, 204), (143, 192, 219),
@@ -435,11 +436,35 @@ def plot_commands(frame, product, limits, units, mean):
     return commands
 
 
+def speed_levels(limits):
+    low, high = (Decimal(str(value)) for value in limits)
+    span = high - low
+    target = span / SPEED_TARGET_BANDS
+    scale = Decimal(1).scaleb(target.adjusted())
+    steps = [scale * Decimal(factor) for factor in ('0.5', '1', '2', '2.5', '5', '10')]
+    # Prefer an even division when the range fits a round step with a similar number of bands.
+    aligned = [step for step in steps if 8 <= span / step <= 16 and low % step == high % step == 0]
+    step = min(aligned or steps, key=lambda value: abs(span / value - SPEED_TARGET_BANDS))
+    ticks = (step * i for i in range(int(low // step) + 1, int(high // step) + 1))
+    interior = [float(tick) for tick in ticks if low + step / 2 <= tick <= high - step / 2]
+    return list(dict.fromkeys([float(low), *interior, float(high)]))
+
+
+def speed_band_colors(levels):
+    low, high = levels[0], levels[-1]
+    normalized = (np.asarray(levels) - low) / (high - low)
+    positions = np.r_[0, (normalized[:-1] + normalized[1:]) / 2, 1]
+    count = len(SPEED_PALETTE) - 2
+    anchors = np.r_[0, (np.arange(count) + 0.5) / count, 1]
+    colors = np.column_stack([np.interp(positions, anchors, channel) for channel in zip(*SPEED_PALETTE)])
+    return colors.round().astype(np.uint8)
+
+
 def speed_plot_commands(grid, limits, units, points, direction, zone=1):
     low, high = limits
     coordinate, velocity = ('px', 'px/frame') if units == 'pixel' else ('mm', 'mm/s')
     xmin, xmax, ymin, ymax = grid.bounds
-    levels = np.linspace(low, high, SPEED_LEVEL_COUNT)
+    levels = speed_levels(limits)
     return [
         '$!PLOTTYPE = CARTESIAN2D', f'$!ACTIVEFIELDMAPS = [{zone}]',
         '$!GLOBALTWODVECTOR UVAR=3 VVAR=4',
@@ -667,17 +692,16 @@ def seed_direction(settings):
     return direction
 
 
-def write_picker(path, frame, grid, limits):
+def write_picker(path, frame, grid, levels, palette):
     xmin, xmax, ymin, ymax = grid.bounds
     width, height = (max(2, round(900 * length / max(xmax - xmin, ymax - ymin)))
                      for length in (xmax - xmin, ymax - ymin))
     x, y = np.meshgrid(np.linspace(xmin, xmax, width), np.linspace(ymin, ymax, height))
     row, col, dx, dy = grid.cells(x, y)
     valid = np.logical_and.reduce(grid.corners(frame.valid, row, col))
-    values = grid.interpolate(np.where(frame.valid, frame.column(SPEED_VARIABLE), limits[0]), row, col, dx, dy)
-    levels = np.linspace(*limits, SPEED_LEVEL_COUNT)
+    values = grid.interpolate(np.where(frame.valid, frame.column(SPEED_VARIABLE), levels[0]), row, col, dx, dy)
     bands = np.searchsorted(levels, values, side='right')
-    image = np.asarray(SPEED_PALETTE, dtype=np.uint8)[bands]
+    image = palette[bands]
     image[~valid] = (255, 255, 255)
     Image.fromarray(image).save(path)
 
@@ -874,12 +898,14 @@ def build_speed_layout(exe, output, frame, grid, limits, units, points, directio
 
 def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom):
     grid = SpeedGrid.from_frame(frame, units)
+    levels = speed_levels(limits)
+    palette = speed_band_colors(levels)
     details = {
         'frame': index + 1, 'total': len(sources), 'source': sources[index].name, 'bounds': grid.bounds,
-        'grid': grid.key, 'invalidSeeds': [], 'range': limits, 'units': units, 'palette': SPEED_PALETTE,
+        'grid': grid.key, 'invalidSeeds': [], 'range': limits, 'units': units, 'levels': levels, 'palette': palette.tolist(),
     }
     output.mkdir(parents=True, exist_ok=True)
-    write_picker(output / 'picker.png', frame, grid, limits)
+    write_picker(output / 'picker.png', frame, grid, levels, palette)
     if preview.get('embedded') is True:
         valid = frame.valid
         field = dict(x=grid.x.tolist(), y=grid.y.tolist(), valid=grid.rows(valid).ravel().tolist())
@@ -980,7 +1006,9 @@ def execute_speed(request):
     points = seed_points(stored.get('points', []))
     if not points or not stored.get('grid') or stored.get('units') != units:
         raise ValueError('出图前请预览当前 DAT 批次并确认流线起点及单位。')
-    speed = SpeedRendering(units, calibration, points, seed_direction(stored), stored['grid'], {})
+    # Experiment points are absolute data coordinates. Each receiving batch still checks its own grid.
+    grid_key = SpeedGrid.from_frame(first, units).key if settings.get('usesExperimentStreamlineSeeds') else stored['grid']
+    speed = SpeedRendering(units, calibration, points, seed_direction(stored), grid_key, {})
     _, grid, first_points = speed.prepare(1, sources[0], first)
     qualities = [(tag, integer(settings, key, default, maximum=8000))
                  for toggle, tag, key, default in (('normalPng', 'png', 'width', 1920),

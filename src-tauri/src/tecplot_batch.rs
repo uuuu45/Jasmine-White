@@ -370,6 +370,7 @@ struct PreviewInfo {
     grid: String,
     invalid_seeds: Vec<usize>,
     range: [f64; 2],
+    levels: Vec<f64>,
     units: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     palette: Vec<[u8; 3]>,
@@ -485,6 +486,7 @@ impl PreviewInput {
             .then(|| stamp(Path::new(&settings.calibration))).transpose()?;
         let mut settings = settings.clone();
         settings.streamline_seeds = None;
+        settings.uses_experiment_streamline_seeds = false;
         Ok(Self { settings, sources, calibration })
     }
 }
@@ -506,6 +508,9 @@ fn check_streamline_settings(settings: &RuntimeSettings) -> Result<(), String> {
     validate_seed_points(&selection.points)?;
     let units = if settings.physical() { "physical" } else { "pixel" };
     if selection.units != units {
+        if settings.uses_experiment_streamline_seeds {
+            return Err("全局流线起点的坐标单位与此工况不同，请为此工况设置起点。".into());
+        }
         return Err("Tecplot 坐标单位已改变，请重新预览并确认流线起点。".into());
     }
     Ok(())
@@ -625,13 +630,14 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
 }
 
 #[tauri::command]
-pub(crate) async fn save_tecplot_streamlines(root: String, case: String, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
+pub(crate) async fn save_tecplot_streamlines(root: String, case: String, global: bool, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
     blocking(move || {
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
         if let Some(seeds) = &selection {
             validate_seed_points(&seeds.points)?;
-            let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+            let experiment = experiment_profile(&root)?;
+            let config = effective_speed_settings(&folder, experiment.as_ref())?;
             let dat = choose_dat(&dat_stage(&folder)?, None)?;
             let input = PreviewInput::read(&config.settings, &dat)?;
             let local = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
@@ -651,7 +657,8 @@ pub(crate) async fn save_tecplot_streamlines(root: String, case: String, selecti
                 }
             }
         }
-        save_seed_profile(&folder, selection)
+        let destination = if global { root.join("00_config") } else { folder };
+        save_seed_profile(&destination, selection)
     }).await
 }
 

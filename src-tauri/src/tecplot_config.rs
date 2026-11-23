@@ -237,6 +237,8 @@ pub(crate) struct RuntimeSettings {
     vorticity_wide_difference: bool,
     vorticity_difference_step: usize,
     pub(crate) streamline_seeds: Option<StreamlineSeeds>,
+    #[serde(skip_deserializing)]
+    pub(crate) uses_experiment_streamline_seeds: bool,
     native_zones: bool,
     #[serde(skip)]
     pub(crate) shared_ranges: Option<Ranges>,
@@ -272,6 +274,7 @@ impl Default for RuntimeSettings {
             vorticity_wide_difference: false,
             vorticity_difference_step: 2,
             streamline_seeds: None,
+            uses_experiment_streamline_seeds: false,
             native_zones: false,
             shared_ranges: None,
         }
@@ -362,6 +365,7 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
         "version" | "inputDir" | "outputDir" | "overlay" | "rangeProfiles"));
     let mut merged = settings_value(experiment)?;
     merged.extend(overrides);
+    let mut uses_experiment_streamline_seeds = false;
     if speed_only {
         merged.insert("mode".into(), Value::String("instant_four".into()));
         merged.insert("products".into(), serde_json::json!(["speed"]));
@@ -369,7 +373,12 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
             "vorticityWideDifference", "vorticityDifferenceStep", "streamlineSeeds"] {
             merged.remove(key);
         }
-        if let Some(selection) = case_profile.as_ref().and_then(|profile| profile.get("streamlineSeeds")) {
+        let case_seeds = case_profile.as_ref().and_then(|profile| profile.get("streamlineSeeds"))
+            .filter(|seeds| !seeds.is_null());
+        let experiment_seeds = experiment.and_then(|profile| profile.get("streamlineSeeds"))
+            .filter(|seeds| !seeds.is_null());
+        uses_experiment_streamline_seeds = case_seeds.is_none() && experiment_seeds.is_some();
+        if let Some(selection) = case_seeds.or(experiment_seeds) {
             merged.insert("streamlineSeeds".into(), selection.clone());
         }
         let speed_template = case_profile.as_ref().and_then(|profile| profile.pointer("/instantTemplates/speed"))
@@ -379,6 +388,7 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
     }
     let merged = Value::Object(merged);
     let mut settings = runtime_profile(Some(&merged))?;
+    settings.uses_experiment_streamline_seeds = uses_experiment_streamline_seeds;
     let same_experiment_units = experiment.is_some_and(|profile| {
         profile.get("mode").and_then(Value::as_str).unwrap_or("instant_four") == settings.mode
             && profile.get("units").and_then(Value::as_str).unwrap_or("pixel") == settings.units
@@ -573,6 +583,38 @@ fn write_profile(directory: &Path, settings: Value) -> Result<Profile, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inherits_experiment_streamlines_until_a_case_saves_own_points() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-seeds-{}", job_id()?))?;
+        let first = fixture.0.join("first");
+        let second = fixture.0.join("second");
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        let global = StreamlineSeeds { units: "pixel".into(), grid: "first-grid".into(),
+            points: vec![[10.0, 20.0]], direction: StreamDirection::Both };
+        save_seed_profile(&fixture.0.join("00_config"), Some(global.clone()))?;
+        let experiment = experiment_profile(&fixture.0)?;
+
+        assert_eq!(effective_speed_settings(&first, experiment.as_ref())?.settings.streamline_seeds, Some(global.clone()));
+        fs::write(second.join(PROFILE), br#"{"version":1,"limit":12,"streamlineSeeds":null}"#)?;
+        let inherited = effective_speed_settings(&second, experiment.as_ref())?.settings;
+        assert_eq!(inherited.streamline_seeds, Some(global.clone()));
+        assert!(inherited.uses_experiment_streamline_seeds);
+        assert_eq!(inherited.limit, 12);
+
+        let local = StreamlineSeeds { grid: "second-grid".into(), points: vec![[30.0, 40.0]],
+            direction: StreamDirection::Reverse, ..global.clone() };
+        save_seed_profile(&second, Some(local.clone()))?;
+        let overridden = effective_speed_settings(&second, experiment.as_ref())?.settings;
+        assert_eq!(overridden.streamline_seeds, Some(local));
+        assert!(!overridden.uses_experiment_streamline_seeds);
+        save_seed_profile(&second, None)?;
+        assert_eq!(effective_speed_settings(&second, experiment.as_ref())?.settings.streamline_seeds, Some(global));
+        save_seed_profile(&fixture.0.join("00_config"), None)?;
+        assert!(effective_speed_settings(&second, experiment_profile(&fixture.0)?.as_ref())?.settings.streamline_seeds.is_none());
+        Ok(())
+    }
 
     #[test]
     fn speed_workflow_uses_instant_range_without_rewriting_the_profile() -> Result<(), Box<dyn std::error::Error>> {
