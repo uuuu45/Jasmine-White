@@ -74,7 +74,7 @@ async fn analyze(
         Progress::step(&on_progress, "read", 0, images);
         let names = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&names, images, stride)?;
+        let names = batch_image_prefix(&names, images)?;
         Progress::step(&on_progress, "read", images, images);
         let raw = raw_directory(&root, &case)?;
         let case_folder = raw.parent().ok_or("无法读取工况目录。")?;

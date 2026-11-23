@@ -408,14 +408,9 @@ pub(crate) fn dat_stage(case: &Path) -> Result<PathBuf, String> {
     Ok(case.join(stage_name(case, TECPLOT_STAGE.0, TECPLOT_STAGE.1)?))
 }
 
-const MAX_BATCH_IMAGES: usize = 50;
-
-pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize, stride: usize) -> Result<&[T], String> {
-    if images > MAX_BATCH_IMAGES {
-        return Err(format!("每个工况最多计算前 {MAX_BATCH_IMAGES} 张图像，请按新上限开始任务。"));
-    }
-    if !(2..=names.len()).contains(&images) || images % stride != 0 {
-        return Err("请选择工况内至少 2 张有效图像，间隔配对需要偶数张。".into());
+pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize) -> Result<&[T], String> {
+    if !(2..=names.len()).contains(&images) || images % 2 != 0 {
+        return Err("请选择工况内至少 2 张图像，实际处理张数必须为偶数。".into());
     }
     Ok(&names[..images])
 }
@@ -435,7 +430,7 @@ pub(crate) async fn analyze_pivlab_batch(
         let raw = raw_directory(&root, &case)?;
         let names = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&names, images, stride)?;
+        let names = batch_image_prefix(&names, images)?;
         Progress::step(&on_progress, "read", images, images);
         let files: Vec<_> = names.iter().map(|name| raw.join(name)).collect();
         let folder = raw.parent().ok_or("无法读取工况目录。")?;
@@ -655,13 +650,15 @@ mod tests {
     use crate::pivlab::job_id;
 
     #[test]
-    fn workbench_calculation_accepts_only_the_first_fifty_images() {
-        let names: Vec<_> = (1..=411).collect();
-        assert_eq!(batch_image_prefix(&names, 50, 1), Ok(&names[..50]));
-        assert_eq!(batch_image_prefix(&names, 4, 2), Ok(&names[..4]));
-        assert!(batch_image_prefix(&names, 51, 1).is_err());
-        assert!(batch_image_prefix(&names, 49, 2).is_err());
-        assert!(batch_image_prefix(&names[..12], 13, 1).is_err());
+    fn workbench_accepts_even_counts_up_to_the_available_images() {
+        let names: Vec<_> = (1..=412).collect();
+        assert_eq!(batch_image_prefix(&names, 412), Ok(&names[..]));
+        assert_eq!(batch_image_prefix(&names, 60), Ok(&names[..60]));
+        assert!(batch_image_prefix(&names, 411).is_err());
+        assert!(batch_image_prefix(&names, 49).is_err());
+        assert!(batch_image_prefix(&names, 0).is_err());
+        assert!(batch_image_prefix(&names, 1).is_err());
+        assert!(batch_image_prefix(&names[..12], 14).is_err());
     }
 
     #[test]

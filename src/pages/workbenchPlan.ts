@@ -1,10 +1,12 @@
 import type { TecplotDetails } from './workbenchTecplot'
 
-export const maxPivBatchImages = 50
+export function isValidPivBatchImageCount(count: number) {
+  return Number.isSafeInteger(count) && count >= 2 && count % 2 === 0
+}
 
-export function pivBatchImageCount(available: number, requested: number, pairwise: boolean) {
-  const count = Math.min(available, requested || maxPivBatchImages, maxPivBatchImages)
-  return pairwise ? count - count % 2 : count
+export function pivBatchImageCount(available: number, requested?: number) {
+  const count = Math.min(available, requested ?? available)
+  return count - count % 2
 }
 
 export const workbenchModes = {
