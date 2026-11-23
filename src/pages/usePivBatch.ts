@@ -4,7 +4,7 @@ import type { Trial } from './CalculationCanvas'
 import { samplePhaseTiming, type PhaseTiming } from './pivBatchEta'
 import type { Preprocessing } from './usePivlab'
 import type { WorkbenchMode, WorkbenchStage } from './workbenchPlan'
-import { renderTecplotCase, type TecplotDetails, type TecplotProgress, type TecplotRanges, type TecplotResult } from './workbenchTecplot'
+import { inspectWorkbenchCases, renderTecplotCase, type TecplotDetails, type TecplotProgress, type TecplotRanges, type TecplotResult } from './workbenchTecplot'
 
 export const phaseLabels = {
   read: '读取序列', background: '计算背景', preprocess: '图像预处理', analysis: 'PIV 矢量计算', fftSession: '保存 FFT Session',
@@ -229,6 +229,14 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
           current.current = { ...job, stage: 'tecplot', datPath, datCount }
           update(id, previous => ({ ...previous, stage: 'tecplot', datPath, datCount,
             tecplotDetails: undefined, tecplotProgress: undefined, tecplotRanges: undefined }), true)
+          const [readiness] = await inspectWorkbenchCases(root, [name])
+          if (readiness?.tecplotSeedIssue) {
+            const message = readiness.tecplotSeedIssue
+            update(id, previous => ({ ...previous, started: undefined, status: 'paused', elapsed: elapsed(),
+              tecplotProgress: { phase: 'awaitSeeds', completed: 0, total: datCount, message },
+              log: [...previous.log, ...timestamped(message)] }), true)
+            return
+          }
           const result = await renderTecplotCase(root, name, datPath, ({ details, ranges, ...progress }) => {
             update(id, previous => ({ ...previous, tecplotProgress: progress,
               tecplotDetails: details ?? previous.tecplotDetails,

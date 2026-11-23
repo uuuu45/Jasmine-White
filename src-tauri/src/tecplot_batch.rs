@@ -1,13 +1,14 @@
-use serde::{Deserialize, Serialize};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::Mutex,
     time::SystemTime,
 };
-use tauri::ipc::Channel;
+use tauri::{ipc::Channel, AppHandle, Manager};
 
 use crate::{
     conditions::{blocking, case_directories, experiment_root, extension},
@@ -16,14 +17,16 @@ use crate::{
     piv_dat::{frame_number, nested_id, published_marker},
     pivlab::{job_id, JobDirectory, PIV_JOB},
     pivlab_calculation::effective_calculation,
-    tecplot_config::{clean_path, effective_settings, experiment_profile, EffectiveSettings, Ranges, RuntimeSettings},
+    tecplot_config::{clean_path, effective_speed_settings, experiment_profile, save_seed_profile,
+        validate_seed_points, EffectiveSettings, Profile, Ranges, RuntimeSettings, StreamDirection, StreamlineSeeds},
     toolchain::{detect_tecplot, hidden_command},
 };
 
 const WORKER: &str = "tecplot_worker.py";
 const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
-const REQUIRED_VARIABLES: [&str; 7] = ["x", "y", "u", "v", "isNaN", "vorticity", "magnitude"];
+const REQUIRED_VARIABLES: [&str; 5] = ["x", "y", "u", "v", "isNaN"];
 pub(crate) static TECPLOT_JOB: Mutex<()> = Mutex::new(());
+static TECPLOT_PREVIEW: Mutex<Option<PreviewSession>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,6 +242,7 @@ pub(crate) struct CaseReadiness {
     dat_count: usize,
     dat_issue: Option<String>,
     tecplot_issue: Option<String>,
+    tecplot_seed_issue: Option<String>,
     tecplot_details: Option<TecplotDetails>,
     piv_issue: Option<String>,
 }
@@ -274,16 +278,18 @@ pub(crate) async fn inspect_workbench_cases(root: String, cases: Vec<String>) ->
             let Some(case) = visible.get(&name) else {
                 let issue = "工况目录已不存在或不属于当前实验。".to_owned();
                 return CaseReadiness { name, dat_path: None, dat_count: 0, dat_issue: Some(issue.clone()),
-                    tecplot_issue: Some(issue.clone()), tecplot_details: None, piv_issue: Some(issue) };
+                    tecplot_issue: Some(issue.clone()), tecplot_seed_issue: None, tecplot_details: None, piv_issue: Some(issue) };
             };
             let dat = dat_stage(case).and_then(|stage| choose_dat(&stage, None));
             let details = result_stage(case).and_then(|output|
                 experiment.as_ref().map_err(String::clone)
-                    .and_then(|experiment| effective_settings(case, experiment.as_ref()))
+                    .and_then(|experiment| effective_speed_settings(case, experiment.as_ref()))
                     .map(|config| TecplotDetails::new(config, output, dat.as_ref().ok())));
             let tecplot_issue = tools.as_ref().map_err(String::clone)
                 .and_then(|_| details.as_ref().map_err(String::clone))
                 .and_then(|details| check_units(&details.configuration.settings, dat.as_ref().ok())).err();
+            let tecplot_seed_issue = details.as_ref().ok()
+                .and_then(|details| check_streamline_settings(&details.configuration.settings).err());
             let piv_issue = if dat.is_err() {
                 let calculation = effective_calculation(&root, &name);
                 let issues = configuration(&root, &name, calculation.as_ref().map_err(String::as_str));
@@ -297,6 +303,7 @@ pub(crate) async fn inspect_workbench_cases(root: String, cases: Vec<String>) ->
                 dat_count: dat.as_ref().map_or(0, |batch| batch.files.len()),
                 dat_issue: dat.err(),
                 tecplot_issue,
+                tecplot_seed_issue,
                 tecplot_details: details.ok(),
                 piv_issue,
             }
@@ -317,6 +324,9 @@ struct RenderRequest<'a> {
     settings: &'a RuntimeSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_ranges: Option<&'a Ranges>,
+    speed_workflow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<&'a PreviewRequest>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -339,6 +349,76 @@ pub(crate) struct RenderResult {
     template: PathBuf,
 }
 
+#[derive(Serialize)]
+struct PreviewRequest {
+    frame: usize,
+    points: Vec<[f64; 2]>,
+    direction: StreamDirection,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewInfo {
+    frame: usize,
+    total: usize,
+    source: String,
+    bounds: [f64; 4],
+    grid: String,
+    invalid_seeds: Vec<usize>,
+    range: [f64; 2],
+    units: String,
+}
+
+#[derive(Deserialize)]
+struct WorkerPreview {
+    template: PathBuf,
+    preview: PreviewInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreviewResult {
+    #[serde(flatten)]
+    preview: PreviewInfo,
+    picker_png: String,
+    preview_png: String,
+    template: PathBuf,
+}
+
+struct PreviewSession {
+    workspace: JobDirectory,
+    case: PathBuf,
+    template: PathBuf,
+    confirmed_selection: Option<StreamlineSeeds>,
+    input: PreviewInput,
+}
+
+#[derive(PartialEq)]
+struct PreviewInput {
+    settings: RuntimeSettings,
+    sources: Vec<(PathBuf, u64, SystemTime)>,
+    calibration: Option<(u64, SystemTime)>,
+}
+
+impl PreviewInput {
+    fn read(settings: &RuntimeSettings, dat: &DatBatch) -> Result<Self, String> {
+        fn stamp(path: &Path) -> Result<(u64, SystemTime), String> {
+            let meta = fs::metadata(path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
+            Ok((meta.len(), meta.modified().map_err(|error| error.to_string())?))
+        }
+        let total = if settings.limit == 0 { dat.files.len() } else { settings.limit.min(dat.files.len()) };
+        let sources = dat.files[..total].iter().map(|path| {
+            let (size, modified) = stamp(path)?;
+            Ok((path.clone(), size, modified))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let calibration = (settings.physical() && !settings.calibration.is_empty())
+            .then(|| stamp(Path::new(&settings.calibration))).transpose()?;
+        let mut settings = settings.clone();
+        settings.streamline_seeds = None;
+        Ok(Self { settings, sources, calibration })
+    }
+}
+
 fn last_error(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let start = file.metadata().ok()?.len().saturating_sub(8192);
@@ -350,7 +430,116 @@ fn last_error(path: &Path) -> Option<String> {
     Some(error.to_owned())
 }
 
-fn invoke_worker(tools: &RenderTools, root: &Path, request: &RenderRequest<'_>, progress: &Channel<RenderProgress>) -> Result<RenderResult, String> {
+fn check_streamline_settings(settings: &RuntimeSettings) -> Result<(), String> {
+    let selection = settings.streamline_seeds.as_ref().filter(|selection| !selection.points.is_empty())
+        .ok_or("请先在「参数配置 → Tecplot」预览并保存此工况的流线起点。")?;
+    validate_seed_points(&selection.points)?;
+    let units = if settings.physical() { "physical" } else { "pixel" };
+    if selection.units != units {
+        return Err("Tecplot 坐标单位已改变，请重新预览并确认流线起点。".into());
+    }
+    Ok(())
+}
+
+fn selected_case(root: &Path, name: &str) -> Result<PathBuf, String> {
+    case_directories(root)?.into_iter().find_map(|(case, folder)| (case == name).then_some(folder))
+        .ok_or_else(|| "工况目录已不存在或不属于当前实验。".into())
+}
+
+fn preview_file(path: &Path, directory: &Path, max_bytes: Option<u64>) -> Result<(), String> {
+    let valid = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_link(&meta)
+        && meta.len() > 0 && max_bytes.is_none_or(|max| meta.len() <= max));
+    if !valid || !path.starts_with(directory) || !dunce::canonicalize(path).is_ok_and(|actual| actual == path) {
+        return Err("Tecplot 预览文件缺失或无效。".into());
+    }
+    Ok(())
+}
+
+fn preview_image(path: &Path, directory: &Path) -> Result<String, String> {
+    preview_file(path, directory, Some(8 * 1024 * 1024))?;
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Tecplot 预览图片格式无效。".into());
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
+#[tauri::command]
+pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: String, frame: usize,
+    points: Vec<[f64; 2]>, direction: StreamDirection) -> Result<PreviewResult, String> {
+    let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
+    blocking(move || {
+        validate_seed_points(&points)?;
+        let _job = TECPLOT_JOB.try_lock().map_err(|_| "已有 Tecplot 任务正在运行。")?;
+        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再预览。")?;
+        let root = experiment_root(&root)?;
+        let folder = selected_case(&root, &case)?;
+        let configuration = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let settings = &configuration.settings;
+        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        check_units(settings, Some(&dat))?;
+        let input = PreviewInput::read(settings, &dat)?;
+        let total = input.sources.len();
+        if !(1..=total).contains(&frame) {
+            return Err(format!("Tecplot 预览帧必须在 1–{total} 之间。"));
+        }
+        let tools = RenderTools::detect()?;
+        fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+        let cache = dunce::canonicalize(&cache).map_err(|error| error.to_string())?;
+        let workspace = JobDirectory::create(&cache, &format!("tecplot-preview-{}", job_id()?))?;
+        let output = workspace.0.join("output");
+        let preview_request = PreviewRequest { frame, points, direction };
+        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: &tools.exe, settings,
+            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
+        let rendered: WorkerPreview = invoke_worker(&tools, &workspace.0, &request, None)?;
+        let preview = rendered.preview;
+        let picker_png = preview_image(&output.join("picker.png"), &output)?;
+        let preview_png = preview_image(&output.join("preview.png"), &output)?;
+        let template = rendered.template;
+        preview_file(&template, &output, None)?;
+        let confirmed_selection = (preview.invalid_seeds.is_empty() && !preview_request.points.is_empty()).then(|| StreamlineSeeds {
+            units: preview.units.clone(), grid: preview.grid.clone(), points: preview_request.points, direction,
+        });
+        let mut session = TECPLOT_PREVIEW.lock().map_err(|_| "无法保存 Tecplot 预览状态。")?;
+        *session = Some(PreviewSession { workspace, case: folder, template: template.clone(), confirmed_selection, input });
+        Ok(PreviewResult { preview, picker_png, preview_png, template })
+    }).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_tecplot_streamlines(root: String, case: String, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
+    blocking(move || {
+        let root = experiment_root(&root)?;
+        let folder = selected_case(&root, &case)?;
+        if let Some(seeds) = &selection {
+            let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
+            let preview = session.as_ref().filter(|preview| preview.case == folder && preview.confirmed_selection.as_ref() == Some(seeds))
+                .ok_or("请先在当前工况预览这组流线起点，并修正所有无效点。")?;
+            let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+            let dat = choose_dat(&dat_stage(&folder)?, None)?;
+            if preview.input != PreviewInput::read(&config.settings, &dat)? {
+                return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新预览流线起点。".into());
+            }
+        }
+        save_seed_profile(&folder, selection)
+    }).await
+}
+
+#[tauri::command]
+pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf) -> Result<(), String> {
+    blocking(move || {
+        let folder = selected_case(&experiment_root(&root)?, &case)?;
+        let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
+        let preview = session.as_ref().filter(|preview| preview.case == folder && preview.template == template)
+            .ok_or("此 Tecplot 预览已失效，请重新生成。")?;
+        preview_file(&preview.template, &preview.workspace.0, None)?;
+        let exe = detect_tecplot().ok_or("未检测到 Tecplot 360。")?;
+        Command::new(exe).arg(&preview.template).spawn().map_err(|error| format!("无法打开 Tecplot：{error}"))?;
+        Ok(())
+    }).await
+}
+
+fn invoke_worker<T: DeserializeOwned>(tools: &RenderTools, root: &Path, request: &RenderRequest<'_>, progress: Option<&Channel<RenderProgress>>) -> Result<T, String> {
     let io_error = |error| format!("Tecplot 出图任务文件读写失败：{error}");
     fs::write(root.join(WORKER), include_bytes!("tecplot_worker.py")).map_err(io_error)?;
     fs::write(root.join(VORTICITY_STYLE), include_bytes!("tecplot_vorticity_pixel.sty")).map_err(io_error)?;
@@ -372,7 +561,7 @@ fn invoke_worker(tools: &RenderTools, root: &Path, request: &RenderRequest<'_>, 
                         if event.phase == "error" {
                             worker_error.clone_from(&event.message);
                         }
-                        let _ = progress.send(event);
+                        if let Some(progress) = progress { let _ = progress.send(event); }
                     }
                 }
                 Err(error) => {
@@ -403,12 +592,13 @@ pub(crate) async fn run_tecplot_case(
         let directory = experiment_root(&root)?;
         let (_, folder) = case_directories(&directory)?.into_iter().find(|(name, _)| *name == case)
             .ok_or("工况目录已不存在或不属于当前实验。")?;
-        let configuration = effective_settings(&folder, experiment_profile(&directory)?.as_ref())?;
+        let configuration = effective_speed_settings(&folder, experiment_profile(&directory)?.as_ref())?;
         let dat = choose_dat(&dat_stage(&folder)?, dat_path.as_deref())?;
         check_units(&configuration.settings, Some(&dat))?;
         let results = result_stage(&folder)?;
         let details = TecplotDetails::new(configuration, results.clone(), Some(&dat));
         let settings = &details.configuration.settings;
+        check_streamline_settings(settings)?;
         let limit = details.frames.unwrap_or(dat.files.len());
         let sources = &dat.files[..limit];
         let _ = on_progress.send(RenderProgress { phase: "read".into(), completed: 1, total: limit,
@@ -432,8 +622,8 @@ pub(crate) async fn run_tecplot_case(
         let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
         let output = scratch.0.join("output");
         let request = RenderRequest { sources, output: &output, exe: &tools.exe, settings,
-            shared_ranges: settings.shared_ranges.as_ref() };
-        let rendered = invoke_worker(&tools, &scratch.0, &request, &on_progress)?;
+            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: None };
+        let rendered: RenderResult = invoke_worker(&tools, &scratch.0, &request, Some(&on_progress))?;
         let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
         if rendered.files == 0 || rendered.path != output || !directory_exists(&output)?
             || !fs::symlink_metadata(&rendered.template).is_ok_and(|meta| meta.is_file() && !is_link(&meta) && meta.len() > 0)

@@ -10,15 +10,11 @@
 .tecplot-path-controls .button { padding-inline: 0; color: var(--muted); }
 .tecplot-group { display: grid; gap: 10px; min-width: 0; }
 .tecplot-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
-.tecplot-products, .tecplot-radio, .tecplot-range { margin: 0; min-width: 0; border: 0; padding: 0; }
+.tecplot-radio, .tecplot-range { margin: 0; min-width: 0; border: 0; padding: 0; }
 .tecplot-range { border-top: 1px solid var(--line); }
 .tecplot-range legend { padding: 0 8px 0 0; }
 .tecplot-range > .field span { color: var(--muted); font-size: 12px; }
-.tecplot-products {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding-top: 4px;
-}
-.tecplot-products legend, .tecplot-radio legend { margin-bottom: 4px; padding: 0; }
+.tecplot-radio legend { margin-bottom: 4px; padding: 0; }
 .tecplot-radio {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -42,7 +38,6 @@
   border-color: var(--accent);
 }
 .tecplot-radio label:has(:disabled) { cursor: not-allowed; color: var(--muted); opacity: .7; }
-.tecplot-divided, .tecplot-summary { border-top: 1px solid var(--line); padding-top: 13px; }
 .tecplot-center .panel-body { gap: 6px; }
 .tecplot-center .tabs {
   display: grid;
@@ -70,10 +65,9 @@
 .tecplot-details > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .tecplot-details[open] > summary { margin-bottom: 9px; }
 .tecplot-calibration { display: grid; gap: 5px; padding: 8px 10px; background: var(--well); border: 1px solid var(--line); border-radius: 6px; }
-.tecplot-calibration h3, .tecplot-summary h3 { font-size: 13px; margin: 0; }
-.tecplot-summary h3 { margin-bottom: 10px; }
+.tecplot-calibration h3 { font-size: 13px; margin: 0; }
 .tecplot-panel small { color: var(--muted); }
-.tecplot-calibration .info, .tecplot-units, .tecplot-summary .info, .tecplot-location { margin: 0; }
+.tecplot-calibration .info, .tecplot-units, .tecplot-location { margin: 0; }
 .tecplot-location dd { color: var(--text); }
 .tecplot-calibration .info { gap: 4px; }
 .tecplot-calibration .info div { padding-bottom: 3px; }
@@ -99,10 +93,50 @@
 .tecplot-actions small { color: var(--muted); }
 .tecplot-actions [role='alert'] { color: var(--danger); }
 .tecplot-actions .tecplot-global-action { min-width: 132px; }
+.tecplot-seed-toolbar, .tecplot-seed-actions { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.tecplot-seed-toolbar .field { flex: 0 1 150px; }
+.tecplot-seed-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; }
+.tecplot-seed-frames figure { display: grid; justify-items: start; min-width: 0; margin: 0; gap: 5px; }
+.tecplot-seed-frames figcaption { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.tecplot-seed-frames img { display: block; width: auto; max-width: 100%; max-height: 480px; object-fit: contain; }
+.tecplot-seed-picker { position: relative; max-width: 100%; }
+.tecplot-seed-picker img { cursor: crosshair; user-select: none; }
+.tecplot-seed-marker {
+  position: absolute;
+  display: grid;
+  min-width: 16px;
+  height: 16px;
+  padding-inline: 2px;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  border: 1px solid white;
+  border-radius: 10px;
+  background: #1a2836;
+  color: #fff;
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+.tecplot-seed-marker[data-invalid='true'] { background: #a91c2b; }
+.tecplot-seed-panel textarea {
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--well);
+  color: var(--text);
+  font-family: Consolas, monospace;
+}
+.tecplot-seed-import { position: relative; cursor: pointer; }
+.tecplot-seed-import[data-disabled='true'] { opacity: .58; cursor: not-allowed; }
+.tecplot-seed-import:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tecplot-seed-import input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: inherit; }
+.tecplot-seed-panel [role='alert'] { color: var(--danger); }
 @media (max-width: 1000px) {
   .tecplot-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tecplot-layout > :last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 730px) {
   .tecplot-layout { grid-template-columns: minmax(0, 1fr); }
+  .tecplot-seed-frames { grid-template-columns: minmax(0, 1fr); }
 }
