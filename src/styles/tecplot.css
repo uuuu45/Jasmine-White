@@ -133,23 +133,6 @@
 .tecplot-speed-swatches i { flex: 1; }
 .tecplot-speed-swatches i:first-child, .tecplot-speed-swatches i:last-child { flex: .5; }
 .tecplot-speed-swatches > div:last-child { display: flex; flex-direction: column; justify-content: space-between; }
-.tecplot-seed-marker {
-  position: absolute;
-  display: grid;
-  min-width: 16px;
-  height: 16px;
-  padding-inline: 2px;
-  place-items: center;
-  transform: translate(-50%, -50%);
-  border: 1px solid white;
-  border-radius: 10px;
-  background: #1a2836;
-  color: #fff;
-  font-size: 10px;
-  line-height: 1;
-  pointer-events: none;
-}
-.tecplot-seed-marker[data-invalid='true'] { background: #a91c2b; }
 .tecplot-seed-panel textarea {
   resize: vertical;
   padding: 8px 10px;
