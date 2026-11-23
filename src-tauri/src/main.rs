@@ -65,6 +65,7 @@ fn main() {
             tecplot_config::save_tecplot_configuration,
             tecplot_batch::inspect_workbench_cases,
             tecplot_batch::preview_tecplot_case,
+            tecplot_batch::preview_tecplot_field,
             tecplot_batch::save_tecplot_streamlines,
             tecplot_batch::open_tecplot_preview,
             tecplot_batch::run_tecplot_case,

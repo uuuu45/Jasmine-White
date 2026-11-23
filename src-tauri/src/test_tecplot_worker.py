@@ -96,7 +96,7 @@ class InstantColorRangesTest(unittest.TestCase):
 
 
 class SpeedWorkflowTest(unittest.TestCase):
-    def render(self, settings=None, preview=None, blocked=False, points=None):
+    def render(self, settings=None, preview=None, blocked=False, points=None, native_available=True, descending=False):
         macros = []
 
         def native(_exe, stage, commands, _timeout):
@@ -113,17 +113,20 @@ class SpeedWorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, 'run_native', native):
             root = Path(tmp)
             exe = root / 'tec360.exe'
-            exe.touch()
+            if native_available:
+                exe.touch()
             sources = [root / f'输入_{i}.dat' for i in (1, 2)]
+            coordinates = range(3, -1, -1) if descending else range(4)
             for i, source in enumerate(sources):
                 header = ('# x [px] y [px] u [px/frame] v [px/frame]\n'
                           'VARIABLES = "x", "y", "u", "v", "isNaN"\n'
                           'ZONE I=4, J=4, K=1, F=POINT\n')
                 rows = [f'{x} {y} 3 4 {int(blocked and i and x == y == 0)}\n'
-                        for y in range(4) for x in range(4)]
+                        for y in coordinates for x in coordinates]
                 source.write_text(header + ''.join(rows), encoding='ascii')
             request = {
-                'speedWorkflow': True, 'exe': str(exe), 'sources': [str(path) for path in sources],
+                'speedWorkflow': True, 'exe': str(exe) if native_available else None,
+                'sources': [str(path) for path in sources],
                 'output': str(root / 'export'),
                 'settings': {'units': 'pixel', 'mode': 'mean_four', 'products': ['vorticity'],
                              'width': 640, 'chunkSize': 1, 'parallelWorkers': 1, **(settings or {})},
@@ -139,7 +142,9 @@ class SpeedWorkflowTest(unittest.TestCase):
                     macros.clear()
                     request['output'] = str(root / 'batch')
                     result = worker.execute(request)
-            self.assertEqual(sources[0].read_text(encoding='ascii').splitlines()[-1], '3 3 3 4 0')
+            last_coordinate = 0 if descending else 3
+            self.assertEqual(sources[0].read_text(encoding='ascii').splitlines()[-1],
+                             f'{last_coordinate} {last_coordinate} 3 4 0')
             output = Path(result['path'])
             files = {path.relative_to(output).as_posix() for path in output.rglob('*') if path.is_file()}
             index = output / 'frame_index.json'
@@ -159,6 +164,30 @@ class SpeedWorkflowTest(unittest.TestCase):
         self.assertIn('COLORMAPDISTRIBUTION=BANDED', commands)
         self.assertEqual(commands.count('$!STREAMTRACE ADD'), 1)
         self.assertIn('DIRECTION=REVERSE STARTPOS {X=0.5 Y=0.5}', commands)
+
+    def test_embedded_preview_uses_cached_scale_and_normalizes_grid_without_tecplot(self):
+        result, files, macros, _ = self.render(preview={'frame': 2, 'embedded': True, 'range': [0, 8]},
+                                               blocked=True, descending=True, native_available=False)
+        self.assertEqual(result['preview']['source'], '输入_2.dat')
+        self.assertEqual(result['preview']['bounds'], [0, 3, 0, 3])
+        self.assertEqual(result['preview']['range'], (0, 8))
+        self.assertEqual(result['preview']['invalidSeeds'], [])
+        self.assertEqual(files, {'picker.png'})
+        self.assertEqual(macros, [])
+        self.assertNotIn('template', result)
+        field = result['field']
+        self.assertEqual(field['x'], [0, 1, 2, 3])
+        self.assertEqual(field['y'], [0, 1, 2, 3])
+        self.assertEqual(field['u'], [0, *([3] * 15)])
+        self.assertEqual(field['v'], [0, *([4] * 15)])
+        self.assertEqual(field['valid'], [False, *([True] * 15)])
+
+    def test_native_reference_honors_cached_preview_scale(self):
+        result, _, macros, _ = self.render(preview={'frame': 2, 'range': [0, 8]})
+        self.assertEqual(result['preview']['range'], (0, 8))
+        levels = macros[-1].index('  RAWDATA')
+        self.assertEqual(macros[-1][levels + 1], str(worker.SPEED_LEVEL_COUNT))
+        self.assertEqual(macros[-1][levels + 1 + worker.SPEED_LEVEL_COUNT], '8')
 
     def test_speed_only_skips_masked_seed_without_renumbering_frames(self):
         result, files, macros, index = self.render(blocked=True)
