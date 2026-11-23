@@ -6,12 +6,12 @@ import { BatchTaskDetails } from './BatchTaskDetails'
 import { TecplotTaskDetails } from './TecplotTaskDetails'
 import { inspectBatchConfiguration, supportsCheckpoint, type BatchConfiguration, type PivEngine } from '../plugins/python-piv-preview'
 import { CalculationCanvas } from './CalculationCanvas'
-import { phaseRemainingSeconds } from './pivBatchEta'
+import { mergedPivValidation, phaseRemainingSeconds } from './pivBatchEta'
 import { jobLabels, phaseLabels, phases, stepPercent, type BatchJob, type PivBatchModel } from './usePivBatch'
 import { defaults, type Preprocessing, type PreprocessingModel } from './usePivlab'
 import type { Condition, useConditions } from './useConditions'
 import type { Toolchain } from './useToolchain'
-import { maxPivBatchImages, pivBatchImageCount, planWorkbenchCase, workbenchModes, type CasePlan, type CaseReadiness, type WorkbenchMode } from './workbenchPlan'
+import { isValidPivBatchImageCount, pivBatchImageCount, planWorkbenchCase, workbenchModes, type CasePlan, type CaseReadiness, type WorkbenchMode } from './workbenchPlan'
 import { inspectWorkbenchCases, tecplotPercent, tecplotStageLabel } from './workbenchTecplot'
 import '../styles/piv-batch.css'
 
@@ -32,20 +32,36 @@ const workerPreference = 'jasmine-white.piv-batch.matlab-workers'
 const modePreference = 'jasmine-white.workbench.mode'
 const noCases: Condition[] = []
 
+type AnalysisPhase = typeof phases[number]
+type DisplayPhase = Exclude<AnalysisPhase, 'velocityValidation' | 'imageValidation'> | 'validation'
+
+function displayPhase(phase: AnalysisPhase): DisplayPhase {
+  return phase === 'velocityValidation' || phase === 'imageValidation' ? 'validation' : phase
+}
+
+function displayLabel(phase: DisplayPhase) {
+  return phase === 'validation' ? '速度与图像校核' : phaseLabels[phase]
+}
+
+function displayProgress(job: BatchJob | undefined, phase: DisplayPhase) {
+  return phase === 'validation' ? mergedPivValidation(job?.steps.velocityValidation, job?.steps.imageValidation) : job?.steps[phase]
+}
+
 function casePhases(job: BatchJob | undefined, background: boolean, matlabVectors: boolean) {
   return phases.filter(phase => {
+    if (phase === 'imageValidation') return false
     if (phase === 'background') return background
     if (phase !== 'fftSession' && phase !== 'session') return true
     if (!matlabVectors) return false
     if (job?.status !== 'done' || job.steps[phase]) return true
     return phase === 'session' && Boolean(job.result?.sessions)
-  })
+  }).map(displayPhase)
 }
 
-function casePercent(job: BatchJob | undefined, stages: typeof phases) {
+function casePercent(job: BatchJob | undefined, stages: DisplayPhase[]) {
   if (job?.status === 'done') return 100
-  const active = stages.filter(phase => !job?.steps[phase]?.skipped)
-  return active.length ? Math.floor(active.reduce((sum, phase) => sum + stepPercent(job?.steps[phase]), 0) / active.length) : 0
+  const active = stages.map(phase => displayProgress(job, phase)).filter(step => !step?.skipped)
+  return active.length ? Math.floor(active.reduce((sum, step) => sum + stepPercent(step), 0) / active.length) : 0
 }
 
 function Status({ status, label = queueLabels[status] }: { status: keyof typeof queueLabels; label?: string }) {
@@ -91,7 +107,7 @@ function CurrentFlow({ job, name, mode, plan, background, matlabVectors, busy, c
   const chartPercent = job?.tecplot ? 100 : tecplotPercent(job?.tecplotProgress)
   const description = job?.result && job.result.format !== 'dat' ? '已保存 MAT 结果'
     : alreadyHasDat ? '已有可用的 PIVlab DAT'
-      : job?.activePhase && job.status !== 'done' ? phaseLabels[job.activePhase] : '图像预处理 · 矢量计算 · 校核 · 导出 DAT'
+      : job?.activePhase && job.status !== 'done' ? displayLabel(displayPhase(job.activePhase)) : '图像预处理 · 矢量计算 · 校核 · 导出 DAT'
   return <section className="panel piv-run-flow" aria-labelledby="piv-run-flow-title">
     <h2 id="piv-run-flow-title">当前工况执行流程</h2>
     <div className="piv-run-flowline">
@@ -164,14 +180,17 @@ function TaskMonitor({ job, item, status, now, root, visible, images, settings, 
     )
     return () => { active = false }
   }, [visible, tab, root, name, profileKey, job?.configuration, inTecplot])
-  const stage = job?.activePhase
-  const progress = stage ? job?.steps[stage] : undefined
-  const showRemaining = !inTecplot && job?.status === 'running' && progress && !progress.skipped
-    && progress.total > 1 && progress.completed < progress.total
-  const remaining = showRemaining && stage ? phaseRemainingSeconds(job.phaseTiming?.[stage]) : undefined
+  const analysisPhase = job?.activePhase
+  const stage = analysisPhase ? displayPhase(analysisPhase) : undefined
+  const progress = stage ? displayProgress(job, stage) : undefined
+  const work = analysisPhase ? job?.steps[analysisPhase] : undefined
+  const showRemaining = !inTecplot && job?.status === 'running' && work && !work.skipped
+    && work.total > 1 && work.completed < work.total
+  const remaining = showRemaining && analysisPhase ? phaseRemainingSeconds(job.phaseTiming?.[analysisPhase]) : undefined
   const elapsed = (job?.elapsed ?? 0) + (job?.started === undefined ? 0 : (now - job.started) / 1000)
   const stages = casePhases(job, settings.background !== 'off', !engine.python)
-  const percent = inTecplot ? job?.tecplot ? 100 : tecplotPercent(job?.tecplotProgress) : casePercent(job, stages)
+  const percent = inTecplot ? job?.tecplot ? 100 : tecplotPercent(job?.tecplotProgress)
+    : status === 'done' ? 100 : casePercent(job, stages)
   const result = job?.result
   const statusLabel = item?.status === 'error' && !job ? '扫描异常' : undefined
   return <Panel title="任务监控" icon={Activity} className="piv-run-monitor">
@@ -179,30 +198,31 @@ function TaskMonitor({ job, item, status, now, root, visible, images, settings, 
       <div className="piv-run-current"><strong>{name}</strong>{status && <Status status={status} label={statusLabel} />}</div>
       <div className="piv-run-timing">
         <strong>{percent}%</strong>
-        <span>{job?.status === 'done' ? '处理完成' : inTecplot ? tecplotStageLabel(job?.tecplotProgress) : stage ? phaseLabels[stage] : undefined}
+        <span>{status === 'done' ? '处理完成' : inTecplot ? tecplotStageLabel(job?.tecplotProgress) : stage ? displayLabel(stage) : undefined}
           {!inTecplot && job?.status === 'running' && progress && progress.total > 0 && ` · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()}`}
           {inTecplot && job?.status === 'running' && job.tecplotProgress && job.tecplotProgress.total > 0
             && ` · ${job.tecplotProgress.completed.toLocaleString()} / ${job.tecplotProgress.total.toLocaleString()}`}
-          {showRemaining && <span className="piv-run-eta"> · 预计剩余 {remaining === undefined ? '估算中…' : duration(remaining)}</span>}</span>
+          {showRemaining && <span className="piv-run-eta"> · {stage === 'validation' && engine.python ? '当前校核步骤' : ''}预计剩余 {remaining === undefined ? '估算中…' : duration(remaining)}</span>}</span>
         {job?.status && job.status !== 'waiting' && <time>已用时 {duration(elapsed)}</time>}
       </div>
       <PhaseProgress percent={percent} label="工况总进度" />
       {!inTecplot && <ol className="piv-run-stages" aria-label="执行阶段">
         {stages.map(phase => {
-          const step = job?.steps[phase]
+          const step = displayProgress(job, phase)
           const savedSession = (phase === 'fftSession' || phase === 'session') && result?.sessions
+          const recorded = Boolean(step || savedSession || status !== 'done')
           const percent = savedSession ? 100 : stepPercent(step)
           const state = step?.skipped ? 'skipped' : percent === 100 ? 'done'
             : stage === phase && job?.status === 'error' ? 'error'
             : stage === phase && job?.status === 'paused' ? 'paused'
             : job?.status === 'running' && (stage === phase || step && step.total > 0) ? 'current' : 'waiting'
-          const label = phase === 'export' && job?.result && job.result.format !== 'dat' ? '保存 MAT' : phaseLabels[phase]
+          const label = phase === 'export' && job?.result && job.result.format !== 'dat' ? '保存 MAT' : displayLabel(phase)
           return <li key={phase} data-stage={phase} data-state={state} aria-current={stage === phase ? 'step' : undefined}>
             <span className="piv-run-stage-dot" aria-hidden="true">{state === 'done' && <Check size={13} />}
               {state === 'error' && <XCircle size={14} />}{state === 'paused' && <Pause size={12} />}</span>
             <strong>{label}</strong>
-            <small>{state === 'skipped' ? '已跳过' : percent + '%'}</small>
-            {state !== 'skipped' && <PhaseProgress percent={percent} label={label + '进度'} />}
+            <small>{state === 'skipped' ? '已跳过' : recorded ? percent + '%' : '—'}</small>
+            {recorded && state !== 'skipped' && <PhaseProgress percent={percent} label={label + '进度'} />}
           </li>
         })}
       </ol>}
@@ -249,7 +269,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
-  const [limit, setLimit] = useState(String(maxPivBatchImages))
+  const [limit, setLimit] = useState('')
   const [workers, setWorkers] = useState(() => {
     try { return localStorage.getItem(workerPreference) ?? '0' } catch { return '0' }
   })
@@ -294,37 +314,37 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const engine = { python, pythonPreprocessing }
   const queueLocked = model.busy || model.resetting
   const loadingConfiguration = !!root && preprocessing.configuration === undefined && !preprocessing.configurationError
-  const perCase = Number(limit)
+  const perCase = limit === '' ? undefined : Number(limit)
   const matlabWorkers = Number(workers)
   const validWorkers = /^\d+$/.test(workers) && Number.isSafeInteger(matlabWorkers) && matlabWorkers <= 32
-  const validLimit = limit !== '' && Number.isSafeInteger(perCase) && perCase >= 0 && perCase !== 1 && perCase <= maxPivBatchImages
-    && (settings.pairing !== 'pairwise' || perCase % 2 === 0)
+  const validLimit = perCase === undefined || isValidPivBatchImageCount(perCase)
   const planFor = (item: Condition) => planWorkbenchCase(mode, item, byReadiness.get(item.name), currentReadiness?.error)
   const casePlans = new Map(cases.map(item => [item.name, planFor(item)]))
   const usable = (item: Condition) => Boolean(casePlans.get(item.name)?.stage)
   const selectedCases = cases.filter(item => usable(item) && selected.has(item.name))
   const runnableCases = selectedCases.filter(item => {
     const job = jobsByName.get(item.name)
-    return mode !== 'piv' || job?.status !== 'done' || job.images > maxPivBatchImages
+    return mode !== 'piv' || job?.status !== 'done' || job.images !== requestedImages(item.frames)
   })
   const pending = model.pendingJobs.filter(job => (job.mode ?? 'piv') === mode)
   const resumingQueue = selectedCases.length === 0 && pending.length > 0
   function requestedImages(frames: number) {
-    return pivBatchImageCount(frames, perCase, settings.pairing === 'pairwise')
+    return pivBatchImageCount(frames, perCase)
   }
   const planned = runnableCases.flatMap(({ name, frames }) => {
     const plan = casePlans.get(name)
     return plan?.stage ? [{ ...plan, name, images: plan.stage === 'piv' ? requestedImages(frames) : 0 }] : []
   })
-  const storedJob = (name: string) => {
+  const storedJob = ({ name, images }: { name: string; images: number }) => {
     const job = jobsByName.get(name)
-    return job && job.stage !== 'tecplot' && job.images <= maxPivBatchImages
+    return job && job.stage !== 'tecplot' && isValidPivBatchImageCount(job.images) && job.images === images
       && ['waiting', 'paused', 'error'].includes(job.status) ? job : undefined
   }
   const plannedPiv = planned.filter(item => item.stage === 'piv')
-  const needsSettings = plannedPiv.some(item => !storedJob(item.name))
+  const invalidNewPivCount = !resumingQueue && plannedPiv.length > 0 && !validLimit
+  const needsSettings = plannedPiv.some(item => !storedJob(item))
   const workEngines = resumingQueue ? pending.filter(job => job.stage !== 'tecplot').map(job => job.engine)
-    : plannedPiv.map(item => storedJob(item.name)?.engine ?? engine)
+    : plannedPiv.map(item => storedJob(item)?.engine ?? engine)
   function queueStatus(item: Condition) {
     const job = jobsByName.get(item.name)
     if (job && (job.status === 'running' || (job.mode ?? 'piv') === mode || mode === 'piv' && job.result)) {
@@ -366,12 +386,12 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
     || (mode !== 'tecplot' && model.recoveryError) || (model.recovering && mode !== 'tecplot' ? '正在扫描 MATLAB 断点…'
     : model.pausing ? '正在暂停，等待当前批次完成' : model.cancelling ? '当前工况完成后取消剩余队列'
       : needsWorkers && !validWorkers ? 'MATLAB 并行数须为 0 到 32 的整数。'
-        : needsSettings && !validLimit ? `每工况图像数为 0 或 2–${maxPivBatchImages} 张，间隔配对使用偶数。`
+        : invalidNewPivCount ? '每工况图像数至少为 2 张，且必须为偶数。'
           : !snapshot ? (conditions.message?.error ? conditions.message.text : '正在读取工况…')
             : needsSettings && (preprocessing.configurationError || (loadingConfiguration ? '正在读取参数…' : ''))
               || (resumingQueue ? '有未完成的队列。勾选工况可只运行所选项。'
                 : selectedCases.length && !runnableCases.length ? '所选工况已完成，如需重新计算请先重置进度。'
-                  : runnableCases.some(item => storedJob(item.name)?.status === 'error') ? '失败工况将从可用断点继续。'
+                  : plannedPiv.some(item => storedJob(item)?.status === 'error') ? '失败工况将从可用断点继续。'
                     : mode !== 'piv' && !currentReadiness ? '正在检查工况 DAT 和 Tecplot 设置…'
                       : '点击名称查看可运行阶段，勾选工况加入队列。'))
   function choose(names: string[], checked: boolean) {
@@ -412,8 +432,8 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
         <div><dt>PIV 矢量计算</dt><dd>{engineName(readEngine.python)}</dd></div>
       </dl>}
       {mode !== 'tecplot' && <div className="piv-run-limits">
-        <label className="field piv-run-limit"><span>每工况图像数 <small>最多前 {maxPivBatchImages} 张</small></span>
-          <input type="number" min={0} max={maxPivBatchImages} step={settings.pairing === 'pairwise' ? 2 : 1} value={limit}
+        <label className="field piv-run-limit"><span>每工况图像数 <small>留空取可用最大偶数</small></span>
+          <input type="number" min={2} step={2} value={limit} placeholder="自动" aria-invalid={!validLimit}
             onChange={event => setLimit(event.target.value)} disabled={queueLocked} />
         </label>
         {showWorkers && <label className="field piv-run-limit"><span>MATLAB 并行数 <small>0 自动 · 1 串行</small></span>
@@ -485,7 +505,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
         <button type="button" className="button primary" disabled={!root || Boolean(blocked) || queueLocked
           || (mode !== 'tecplot' && model.recovering) || needsWorkers && !validWorkers
           || (!resumingQueue && planned.length === 0)
-          || (needsSettings && (Boolean(preprocessing.configurationError) || loadingConfiguration || preprocessing.saving || !validLimit))}
+          || invalidNewPivCount || (needsSettings && (Boolean(preprocessing.configurationError) || loadingConfiguration || preprocessing.saving))}
           onClick={() => {
             setFocus('')
             if (resumingQueue) void model.resume(matlabWorkers, mode)

@@ -3,7 +3,7 @@ import { analyzeImages, pausePivBatch, recoverMatlabBatches, resetPivCase, suppo
 import type { Trial } from './CalculationCanvas'
 import { samplePhaseTiming, type PhaseTiming } from './pivBatchEta'
 import type { Preprocessing } from './usePivlab'
-import { maxPivBatchImages, type WorkbenchMode, type WorkbenchStage } from './workbenchPlan'
+import { isValidPivBatchImageCount, type WorkbenchMode, type WorkbenchStage } from './workbenchPlan'
 import { inspectWorkbenchCases, renderTecplotCase, type TecplotDetails, type TecplotProgress, type TecplotRanges, type TecplotResult } from './workbenchTecplot'
 
 export const phaseLabels = {
@@ -92,15 +92,15 @@ function queueJobs({ jobs, queue }: ExperimentJobs) {
 
 function restoreJob(job: BatchJob): BatchJob {
   const interrupted = job.status === 'running'
-  const overLimit = job.stage !== 'tecplot' && job.images > maxPivBatchImages
+  const invalidImages = job.stage !== 'tecplot' && !isValidPivBatchImageCount(job.images)
     && ['waiting', 'paused', 'running', 'error'].includes(job.status)
   const saved = job.stage === 'tecplot' || supportsCheckpoint(job.engine)
-  const error = overLimit ? `原任务超过 ${maxPivBatchImages} 张，请重新勾选该工况开始新任务。`
+  const error = invalidImages ? '原任务图像数须为至少 2 张的偶数，请重新勾选工况开始新任务。'
     : interrupted && job.stage === 'tecplot' ? '上次出图中断，可从 Tecplot 重新开始。'
     : interrupted && !saved ? '上次运行已中断，此引擎组合需要重新运行本工况。' : job.error
   return {
     ...job, error,
-    status: overLimit ? 'error' : interrupted ? saved ? 'paused' : 'error' : job.status,
+    status: invalidImages ? 'error' : interrupted ? saved ? 'paused' : 'error' : job.status,
     started: interrupted ? undefined : job.started,
     phaseTiming: undefined,
     activePhase: job.activePhase && Object.hasOwn(phaseLabels, job.activePhase) ? job.activePhase : undefined,
@@ -325,7 +325,8 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     const jobs = cases.flatMap<BatchJob>(item => {
       const previous = known.get(item.name)
       if (previous?.status === 'running') return []
-      if (item.stage === 'piv' && previous && previous.stage !== 'tecplot' && previous.images <= maxPivBatchImages) {
+      if (item.stage === 'piv' && previous && previous.stage !== 'tecplot'
+        && isValidPivBatchImageCount(previous.images) && previous.images === item.images) {
         if (previous?.status === 'done' && mode === 'piv') return []
         if (previous?.status === 'waiting' || previous?.status === 'paused') {
           return [{ ...previous, mode, stage: 'piv' }]

@@ -86,12 +86,10 @@ export function BatchTaskDetails({ expanded, item, images, preprocessing, prepro
           ['首轮有效重叠', overlapText],
           ...(overlapAdjusted ? ([['首轮目标重叠', `${overlap}%`]] satisfies DetailRow[]) : []),
         ]} />
-      <DetailGroup title="速度校核与插补" source={settings ? undefined : unavailable} rows={[
+      <DetailGroup title="速度与图像校核" source={settings ? undefined : unavailable} rows={[
         ['速度 Auto 校验', settings && enabled(settings.velocityAuto)],
         ['局部中值阈值', settings && enabled(settings.localMedian, String(settings.medianThreshold))],
         ['缺失矢量插补', settings && enabled(settings.interpolate)],
-      ]} />
-      <DetailGroup title="图像校核" source={settings ? undefined : unavailable} rows={[
         ['相关阈值', settings && enabled(settings.correlation, String(settings.correlationThreshold))],
       ]} />
     </div> : <dl className="piv-task-summary">

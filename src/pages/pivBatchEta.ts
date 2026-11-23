@@ -1,5 +1,16 @@
 type PhaseCount = { completed: number; total: number; skipped?: boolean }
 
+export function mergedPivValidation(velocity?: PhaseCount, image?: PhaseCount): PhaseCount | undefined {
+  if (!velocity && !image) return undefined
+  if (velocity?.skipped && image?.skipped) return { completed: 0, total: 0, skipped: true }
+  const pairs = Math.max(velocity?.total ?? 0, image?.total ?? 0)
+  const steps = [velocity, image].filter(step => !step?.skipped)
+  return {
+    completed: steps.reduce((sum, step) => sum + (step?.completed ?? 0), 0),
+    total: steps.reduce((sum, step) => sum + (step?.total ?? pairs), 0),
+  }
+}
+
 export type PhaseTiming = {
   firstAt: number
   firstCompleted: number
