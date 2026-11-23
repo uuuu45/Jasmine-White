@@ -7,7 +7,7 @@ use crate::{
     conditions::{blocking, image_names, raw_directory},
     experiment::{directory_exists, stage_name, STAGES},
     mask_editor::native_geometry,
-    piv_batch::{configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
+    piv_batch::{batch_image_prefix, configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
     piv_checkpoint as checkpoint,
     piv_dat::{Engine, RunEngines},
     pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
@@ -73,12 +73,8 @@ async fn analyze(
         let options = effective_calculation(&root, &case)?;
         Progress::step(&on_progress, "read", 0, images);
         let names = image_names(&root, &case)?;
-        if !(2..=names.len()).contains(&images) {
-            return Err("请输入工况内可用的图像数量，至少 2 张。".into());
-        }
-        if preprocessing.pairing == "pairwise" && images % 2 != 0 {
-            return Err("间隔配对需要偶数张图像。".into());
-        }
+        let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
+        let names = batch_image_prefix(&names, images, stride)?;
         Progress::step(&on_progress, "read", images, images);
         let raw = raw_directory(&root, &case)?;
         let case_folder = raw.parent().ok_or("无法读取工况目录。")?;
@@ -92,15 +88,14 @@ async fn analyze(
         }
         let geometry = native_geometry(&root, &case)?;
         let legacy = if geometry.is_none() { load_roi(&root, &case)? } else { None };
-        let files: Vec<_> = names[..images].iter().map(|file| raw.join(file)).collect();
+        let files: Vec<_> = names.iter().map(|file| raw.join(file)).collect();
         let backgrounds: Vec<_> = if preprocessing.background == "off" {
             Vec::new()
         } else {
-            names.iter().map(|file| raw.join(file)).collect()
+            files.clone()
         };
         let job = checkpoint::Checkpoint::open(&stage, &id, "python")?;
         let directory = &job.directory;
-        let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
         let output = dat_stage(case_folder)?;
         let mut request = json!({
             "files": files, "sourceDirectory": raw, "backgroundFiles": backgrounds, "settings": preprocessing,
@@ -114,10 +109,10 @@ async fn analyze(
         if let Some(prepared) = &prepared {
             request["prepared"] = json!(prepared);
         }
-        job.set_signature(&request, if backgrounds.is_empty() { &files } else { &backgrounds }, geometry.as_deref())?;
+        job.set_signature(&request, &files, geometry.as_deref())?;
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         if directory.join("summary.json").is_file() {
-            return finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, engines, &on_progress);
+            return finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, &on_progress);
         }
         fs::write(directory.join("jasmine_vector_trial.py"), include_bytes!("jasmine_vector_trial.py"))
             .map_err(|error| error.to_string())?;
@@ -130,8 +125,7 @@ async fn analyze(
             let complete = prepared.join("complete");
             if !complete.is_file() {
                 checkpoint::clear_pause(&prepared)?;
-                let sources: Vec<_> = names.iter().map(|file| raw.join(file)).collect();
-                prepare_with_matlab(&prepared, &sources, 0, images, &preprocessing, &root, &case,
+                prepare_with_matlab(&prepared, &files, 0, images, &preprocessing, &root, &case,
                     geometry.as_deref(), Some(&job.pause_file()), |progress| {
                         let _ = on_progress.send(Event { progress, preview: None });
                     })?;
@@ -157,6 +151,6 @@ async fn analyze(
         if directory.join("paused.json").is_file() {
             return Ok(BatchOutcome::Paused { paused: true });
         }
-        finish_dat(directory, &output, &id, &names[..images], stride, Some(&job), None, engines, &on_progress)
+        finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, &on_progress)
     }).await
 }
