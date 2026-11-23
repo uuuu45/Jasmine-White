@@ -15,6 +15,7 @@ export interface CaseReadiness {
   datCount: number
   datIssue?: string
   tecplotIssue?: string
+  tecplotSeedIssue?: string | null
   tecplotDetails?: TecplotDetails | null
   pivIssue?: string
 }
@@ -38,6 +39,7 @@ export function planWorkbenchCase(
   if (!readiness) return { reason: readinessError || '正在检查 Tecplot 输入和设置' }
   if (readiness.tecplotIssue) return { reason: readiness.tecplotIssue }
   if (readiness.datPath && readiness.datCount > 0 && !readiness.datIssue) {
+    if (readiness.tecplotSeedIssue) return { reason: readiness.tecplotSeedIssue }
     return { stage: 'tecplot', datPath: readiness.datPath, datCount: readiness.datCount }
   }
   if (mode === 'tecplot' || readiness.datCount > 0) {

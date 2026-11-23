@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from functools import lru_cache
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -28,7 +29,10 @@ PRODUCTS = {
 }
 DEFAULTS = {'speed': (0, 600), 'u': (-600, 600), 'v': (-600, 600), 'vorticity': (-300, 300)}
 PIXEL_DEFAULTS = {'speed': (0, 12), 'u': (-12, 12), 'v': (-12, 12), 'vorticity': (-.09, .09)}
-REQUIRED = {'x', 'y', 'u', 'v', 'isNaN', 'magnitude', 'vorticity'}
+SPEED_INPUT = ('x', 'y', 'u', 'v', 'isNaN')
+SPEED_VARIABLE = 'Velocity Magnitude'
+REQUIRED = {*SPEED_INPUT, 'magnitude', 'vorticity'}
+STREAM_DIRECTIONS = ('both', 'forward', 'reverse')
 VORTICITY_MASK = 'vorticityIsNaN'
 GRADIENTS = {'vorticity', 'divergence', 'shear_rate', 'simple_strain'}
 STYLE = Path(__file__).with_name('tecplot_vorticity_pixel.sty')
@@ -39,6 +43,7 @@ class Frame:
     names: tuple
     shape: tuple
     data: np.ndarray
+    velocity_scale: float = 1.0
 
     def column(self, name):
         return self.data[:, self.names.index(name)]
@@ -52,21 +57,29 @@ class Frame:
         return (self.column('isNaN') == 0) & np.isfinite(self.column('u')) & np.isfinite(self.column('v'))
 
     def write(self, path, units):
-        exported = np.where(np.isfinite(self.data), self.data, 0)
-        blanked = ~self.valid
-        if VORTICITY_MASK not in self.names:
-            blanked |= ~np.isfinite(self.column('vorticity'))
-        exported[:, self.names.index('isNaN')] = blanked
+        with path.open('w', encoding='ascii') as stream:
+            self.write_header(stream, units)
+            self.write_zone(stream)
+
+    def write_header(self, stream, units):
         coordinate, velocity, gradient = ('px', 'px/frame', '1/frame') if units == 'pixel' else ('mm', 'mm/s', '1/s')
         units_by_column = dict.fromkeys(GRADIENTS, gradient)
         units_by_column.update(x=coordinate, y=coordinate, u=velocity, v=velocity, magnitude=velocity,
                                uncertainty_map=velocity, Q_criterion=f'{gradient}^2')
-        with path.open('w', encoding='ascii') as stream:
-            stream.write(f'# BATCH_UNITS: {coordinate} {velocity}\n')
-            stream.write('# ' + ' '.join(f'{name} [{units_by_column.get(name, "-")}]' for name in self.names) + '\n')
-            stream.write('VARIABLES = ' + ', '.join(f'"{name}"' for name in self.names) + '\n')
-            stream.write(f'ZONE I={self.shape[1]}, J={self.shape[0]}, K=1, F=POINT\n')
-            np.savetxt(stream, exported, fmt='%.15g')
+        units_by_column[SPEED_VARIABLE] = velocity
+        stream.write(f'# BATCH_UNITS: {coordinate} {velocity}\n')
+        stream.write('# ' + ' '.join(f'{name} [{units_by_column.get(name, "-")}]' for name in self.names) + '\n')
+        stream.write('VARIABLES = ' + ', '.join(f'"{name}"' for name in self.names) + '\n')
+
+    def write_zone(self, stream, index=None):
+        exported = np.where(np.isfinite(self.data), self.data, 0)
+        blanked = ~self.valid
+        if 'vorticity' in self.names and VORTICITY_MASK not in self.names:
+            blanked |= ~np.isfinite(self.column('vorticity'))
+        exported[:, self.names.index('isNaN')] = blanked
+        title = '' if index is None else f' T="{frame_stem(index)}",'
+        stream.write(f'ZONE{title} I={self.shape[1]}, J={self.shape[0]}, K=1, F=POINT\n')
+        np.savetxt(stream, exported, fmt='%.15g')
 
 
 def progress(phase, completed, total, message=None, ranges=None):
@@ -78,7 +91,7 @@ def progress(phase, completed, total, message=None, ranges=None):
     print(json.dumps(event), flush=True)
 
 
-def read_frame(path, units, calibration):
+def read_frame(path, units, calibration, speed_only=False):
     with path.open(encoding='utf-8-sig') as stream:
         header = []
         for _ in range(100):
@@ -94,7 +107,8 @@ def read_frame(path, units, calibration):
         header = ''.join(header)
         variables = re.search(r'^\s*VARIABLES\s*=\s*([^\r\n]+)', header, re.I | re.M)
         names = tuple(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', variables[1])) if variables else ()
-        if not REQUIRED.issubset(names) or len(set(names)) != len(names):
+        required = set(SPEED_INPUT) if speed_only else REQUIRED
+        if not required.issubset(names) or len(set(names)) != len(names):
             raise ValueError(f'{path.name} 缺少必需的 PIVlab 变量或变量重复。')
         dims = [re.search(rf'\b{axis}\s*=\s*(\d+)', zone, re.I) for axis in 'IJK']
         if (not re.search(r'\b(?:F|DATAPACKING)\s*=\s*POINT\b', zone, re.I)
@@ -102,9 +116,14 @@ def read_frame(path, units, calibration):
             raise ValueError(f'{path.name} 必须包含一个二维 POINT 网格。')
         shape = (int(dims[1][1]), int(dims[0][1]))
         data = np.loadtxt(stream, ndmin=2)
-    frame = Frame(names, shape, data)
-    if min(shape) < 2 or data.shape != (math.prod(shape), len(names)) or np.isinf(data).any():
+    if min(shape) < 2 or data.shape != (math.prod(shape), len(names)):
         raise ValueError(f'{path.name} 的网格尺寸或数据列无效。')
+    if speed_only:
+        data = data[:, [names.index(name) for name in SPEED_INPUT]]
+        names = SPEED_INPUT
+    elif np.isinf(data).any():
+        raise ValueError(f'{path.name} 的数据含有无穷大。')
+    frame = Frame(names, shape, data)
     if not np.isfinite(frame.coordinates).all() or np.any(np.ptp(frame.coordinates, axis=0) <= 0):
         raise ValueError(f'{path.name} 的网格坐标无效。')
     if not frame.valid.any():
@@ -135,8 +154,21 @@ def read_frame(path, units, calibration):
                    uncertainty_map=velocity, Q_criterion=gradient**2)
     for index, name in enumerate(names):
         data[:, index] *= factors.get(name, 1)
-    if np.isinf(data).any():
+    if np.isinf(data).any() and not speed_only:
         raise ValueError(f'{path.name} 校准后数值溢出。')
+    frame.velocity_scale = velocity
+    return frame
+
+
+def read_speed_frame(path, units, calibration):
+    frame = read_frame(path, units, calibration, speed_only=True)
+    with np.errstate(over='ignore', invalid='ignore'):
+        speed = np.hypot(frame.column('u'), frame.column('v'))
+    frame.column('isNaN')[:] = ~(frame.valid & np.isfinite(speed))
+    if not frame.valid.any():
+        raise ValueError(f'{path.name} 没有可用的有限速度大小。')
+    frame.names = (*frame.names, SPEED_VARIABLE)
+    frame.data = np.column_stack((frame.data, speed))
     return frame
 
 
@@ -298,18 +330,20 @@ def range_upper(values, mode):
     return float(np.quantile(values, .99) if mode == 'auto_robust' else values.max())
 
 
-def sample_instant_ranges(sources, first, products, units, calibration, mode, postprocess=None):
+def sample_instant_ranges(sources, first, products, units, calibration, mode, postprocess=None,
+                          reader=read_frame):
     positions = sample_positions(len(sources))
     total = len(positions)
     progress('sample', 0, total, f'抽样 {total}/{len(sources)} 帧计算瞬态色标。')
     peaks = {}
     for count, index in enumerate(positions, 1):
-        frame = first if index == 0 else read_frame(sources[index], units, calibration)
+        frame = first if index == 0 else reader(sources[index], units, calibration)
         if index != 0 and postprocess:
             frame = postprocess(frame)
         valid = frame.valid
         for product in products:
-            column = frame.column(PRODUCTS[product][1])
+            variable = SPEED_VARIABLE if product == 'speed' and SPEED_VARIABLE in frame.names else PRODUCTS[product][1]
+            column = frame.column(variable)
             values = np.abs(column[valid & np.isfinite(column)])
             if values.size:
                 # Use the highest frame statistic so quiet frames cannot hide a strong frame.
@@ -393,6 +427,46 @@ def plot_commands(frame, product, limits, units, mean):
     return commands
 
 
+def speed_plot_commands(grid, limits, units, points, direction, zone=1):
+    low, high = limits
+    coordinate, velocity = ('px', 'px/frame') if units == 'pixel' else ('mm', 'mm/s')
+    xmin, xmax, ymin, ymax = grid.bounds
+    levels = np.linspace(low, high, 13)
+    return [
+        '$!PLOTTYPE = CARTESIAN2D', f'$!ACTIVEFIELDMAPS = [{zone}]',
+        '$!GLOBALTWODVECTOR UVAR=3 VVAR=4',
+        '$!TWODAXIS VIEWPORTPOSITION {X1=14 X2=73 Y1=12 Y2=88}',
+        '$!TWODAXIS DEPXTOYRATIO=1',
+        f'$!TWODAXIS XDETAIL {{VARNUM=1 RANGEMIN={xmin:.15g} RANGEMAX={xmax:.15g} ISREVERSED=NO TITLE {{TITLEMODE=USETEXT TEXT="x ({coordinate})"}}}}',
+        f'$!TWODAXIS YDETAIL {{VARNUM=2 RANGEMIN={ymin:.15g} RANGEMAX={ymax:.15g} ISREVERSED=YES TITLE {{TITLEMODE=USETEXT TEXT="y ({coordinate})"}}}}',
+        '$!VIEW FIT',
+        '$!FIELDLAYERS SHOWCONTOUR=YES SHOWVECTOR=NO SHOWMESH=NO SHOWSHADE=NO SHOWEDGE=NO SHOWSCATTER=NO',
+        '$!BLANKING VALUE {INCLUDE=YES VALUEBLANKCELLMODE=ANYCORNER CONSTRAINT 1 {INCLUDE=YES RELOP=GREATERTHAN VARA=5 VALUECUTOFF=0.5}}',
+        f'$!FIELDMAP [{zone}] CONTOUR {{SHOW=YES CONTOURTYPE=FLOOD FLOODCOLORING=GROUP1 USELIGHTINGEFFECT=NO}}',
+        '$!GLOBALCONTOUR 1 VAR=6 COLORMAPNAME="Diverging - Blue/Red"',
+        f'$!GLOBALCONTOUR 1 LEGEND {{SHOW=YES ANCHORALIGNMENT=TOPLEFT XYPOS {{X=77 Y=88}} '
+        f'BOX {{BOXTYPE=NONE}} NUMBERTEXTSHAPE {{HEIGHT=1.8}} HEADER {{USECUSTOMTEXT=YES CUSTOMTEXT="{velocity}"}}}}',
+        '$!GLOBALCONTOUR 1 COLORCUTOFF {INCLUDEMIN=NO INCLUDEMAX=NO}',
+        '$!GLOBALCONTOUR 1 COLORMAPFILTER {COLORMAPDISTRIBUTION=BANDED REVERSECOLORMAP=NO COLORMAPCYCLES=1 COLORMAPOVERRIDEACTIVE=NO}',
+        '$!CONTOURLEVELS NEW', '  CONTOURGROUP=1', '  RAWDATA', str(len(levels)),
+        *(f'{value:.15g}' for value in levels),
+        '$!ATTACHTEXT TEXT="__existing_title_cleanup__"',
+        '$!PICK ADDALL SELECTTEXT=YES', '$!PICK CLEAR',
+        '$!ATTACHTEXT ANCHORPOS {X=14 Y=96} TEXT="Velocity Magnitude"',
+        *streamtrace_commands(points, direction),
+    ]
+
+
+def streamtrace_commands(points, direction):
+    return [
+        '$!STREAMTRACE DELETEALL',
+        '$!STREAMATTRIBUTES COLOR=BLACK OBEYSOURCEZONEBLANKING=YES',
+        '$!STREAMTRACELAYERS SHOW=YES' if points else '$!STREAMTRACELAYERS SHOW=NO',
+        *(f'$!STREAMTRACE ADD STREAMTYPE=TWODLINE DIRECTION={direction.upper()} STARTPOS {{X={x:.15g} Y={y:.15g}}}'
+          for x, y in points),
+    ]
+
+
 class NativeError(RuntimeError):
     pass
 
@@ -401,10 +475,14 @@ class LicenseError(NativeError):
     pass
 
 
+def write_macro(macro, commands):
+    macro.write_text('\n'.join(['#!MC 1410', "$!VARSET |ROOT| = '|MACROFILEPATH|'",
+                                 *commands, '']), encoding='mbcs' if os.name == 'nt' else 'utf-8')
+
+
 def run_native(exe, stage, commands, timeout):
     macro = stage / 'export.mcr'
-    macro.write_text('\n'.join(['#!MC 1410', "$!VARSET |ROOT| = '|MACROFILEPATH|'",
-                                *commands, '$!QUIT', '']), encoding='mbcs' if os.name == 'nt' else 'utf-8')
+    write_macro(macro, [*commands, '$!QUIT'])
     try:
         result = subprocess.run([str(exe), '-b', '-p', str(macro)], cwd=stage, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors='replace', timeout=timeout,
@@ -501,28 +579,132 @@ def frame_stem(index):
     return f'frame_{index:05d}'
 
 
+@dataclass(frozen=True)
+class SpeedGrid:
+    x: np.ndarray
+    y: np.ndarray
+    reverse_x: bool
+    reverse_y: bool
+    key: str
+
+    @classmethod
+    def from_frame(cls, frame, units):
+        xx, yy = (frame.column(name).reshape(frame.shape) for name in ('x', 'y'))
+        x, y = xx[0], yy[:, 0]
+        if not (np.array_equal(xx, np.broadcast_to(x, xx.shape))
+                and np.array_equal(yy, np.broadcast_to(y[:, None], yy.shape))):
+            raise ValueError('速度流线需要矩形 PIV 网格。')
+        reverse_x, reverse_y = bool(x[0] > x[-1]), bool(y[0] > y[-1])
+        x = x[::-1] if reverse_x else x
+        y = y[::-1] if reverse_y else y
+        if np.any(np.diff(x) <= 0) or np.any(np.diff(y) <= 0):
+            raise ValueError('速度流线的 PIV 网格坐标必须严格递增或递减。')
+        digest = hashlib.sha256(units.encode('ascii'))
+        digest.update(np.asarray(frame.shape, dtype='<i8').tobytes())
+        digest.update(np.asarray(frame.velocity_scale, dtype='<f8').tobytes())
+        for axis in (x, y):
+            digest.update(np.asarray(axis, dtype='<f8').tobytes())
+        return cls(x, y, reverse_x, reverse_y, digest.hexdigest())
+
+    @property
+    def bounds(self):
+        return [float(value) for value in (self.x[0], self.x[-1], self.y[0], self.y[-1])]
+
+    def rows(self, data):
+        rows = data.reshape((len(self.y), len(self.x)))
+        return rows[::(-1 if self.reverse_y else 1), ::(-1 if self.reverse_x else 1)]
+
+    def cells(self, x, y):
+        col = (np.searchsorted(self.x, x, side='right') - 1).clip(0, len(self.x) - 2)
+        row = (np.searchsorted(self.y, y, side='right') - 1).clip(0, len(self.y) - 2)
+        dx = (x - self.x[col]) / (self.x[col + 1] - self.x[col])
+        dy = (y - self.y[row]) / (self.y[row + 1] - self.y[row])
+        return row, col, dx, dy
+
+    def corners(self, data, row, col):
+        field = self.rows(data)
+        return field[row, col], field[row, col + 1], field[row + 1, col], field[row + 1, col + 1]
+
+    def interpolate(self, data, row, col, dx, dy):
+        a, b, c, d = self.corners(data, row, col)
+        return (a * (1 - dx) + b * dx) * (1 - dy) + (c * (1 - dx) + d * dx) * dy
+
+    def invalid_seeds(self, frame, points):
+        if not points:
+            return []
+        x, y = np.asarray(points).T
+        xmin, xmax, ymin, ymax = self.bounds
+        inside = (xmin < x) & (x < xmax) & (ymin < y) & (y < ymax)
+        row, col, dx, dy = self.cells(x.clip(xmin, xmax), y.clip(ymin, ymax))
+        unblanked = np.logical_and.reduce(self.corners(frame.valid, row, col))
+        u, v = (self.interpolate(np.where(frame.valid, frame.column(name), 0), row, col, dx, dy)
+                for name in ('u', 'v'))
+        return np.flatnonzero(~(inside & unblanked & ((u != 0) | (v != 0)))).tolist()
+
+
+def seed_points(value):
+    if not isinstance(value, list) or len(value) > 256 or any(
+        not isinstance(point, list) or len(point) != 2 or any(
+            type(coordinate) not in (int, float) or not math.isfinite(coordinate) for coordinate in point
+        ) for point in value
+    ):
+        raise ValueError('流线起点需为最多 256 组有效的 X、Y 坐标。')
+    return value
+
+
+def seed_direction(settings):
+    direction = settings.get('direction', 'both')
+    if direction not in STREAM_DIRECTIONS:
+        raise ValueError('未知的流线积分方向。')
+    return direction
+
+
+def write_picker(path, frame, grid, limits):
+    xmin, xmax, ymin, ymax = grid.bounds
+    width, height = (max(2, round(900 * length / max(xmax - xmin, ymax - ymin)))
+                     for length in (xmax - xmin, ymax - ymin))
+    x, y = np.meshgrid(np.linspace(xmin, xmax, width), np.linspace(ymin, ymax, height))
+    row, col, dx, dy = grid.cells(x, y)
+    valid = np.logical_and.reduce(grid.corners(frame.valid, row, col))
+    values = grid.interpolate(np.where(frame.valid, frame.column(SPEED_VARIABLE), limits[0]), row, col, dx, dy)
+    # This raster covers only the data domain. Tecplot draws the separate finished preview.
+    colors = np.asarray([(33, 102, 172), (67, 147, 195), (146, 197, 222), (209, 229, 240),
+                         (247, 247, 247), (253, 219, 199), (244, 165, 130), (214, 96, 77), (178, 24, 43)])
+    bands = (np.clip((values - limits[0]) / (limits[1] - limits[0]), 0, 1) * 12).astype(int)
+    palette = np.column_stack([np.interp(np.linspace(0, 1, 13), np.linspace(0, 1, len(colors)), color)
+                               for color in colors.T]).astype(np.uint8)
+    image = palette[bands]
+    image[~valid] = (236, 238, 242)
+    Image.fromarray(image).save(path)
+
+
 def render_chunk(exe, sources, output, templates, ranges, qualities, save_lpk, mean,
-                 units, calibration, layout, panels, timeout, postprocess=None):
+                 units, calibration, layout, panels, timeout, postprocess=None, speed=None):
     with tempfile.TemporaryDirectory(prefix='jasmine_tec_batch_') as temporary:
         stage = Path(temporary)
         frames = []
         for index, source, prepared in sources:
-            frame = prepared if prepared is not None else read_frame(source, units, calibration)
-            if prepared is None and postprocess:
-                frame = postprocess(frame)
+            if speed is not None:
+                frame, grid, points = speed.prepare(index, source, prepared)
+            else:
+                frame = prepared if prepared is not None else read_frame(source, units, calibration)
+                if prepared is None and postprocess:
+                    frame = postprocess(frame)
             dataset = frame_stem(index) + '.dat'
             frame.write(stage / dataset, units)
-            frames.append((index, frame, dataset))
+            commands = speed_plot_commands(grid, ranges['speed'], units, points, speed.direction) if speed else None
+            frames.append((index, frame, dataset, commands))
         commands = []
         pngs, lpks = [], []
         for product_index, (product, template) in enumerate(templates.items()):
             folder = output / PRODUCTS[product][0]
-            for i, (index, frame, dataset) in enumerate(frames):
+            for i, (index, frame, dataset, speed_commands) in enumerate(frames):
                 if i == 0:
                     commands.extend(template_commands(stage, template, product_index, dataset))
                 else:
                     commands.extend(read_dataset(dataset, replace=True))
-                commands.extend(plot_commands(frame, product, ranges[product], units, mean))
+                commands.extend(speed_commands if speed_commands is not None else
+                                plot_commands(frame, product, ranges[product], units, mean))
                 commands.append('$!REDRAWALL')
                 stem = f'mean_{product}' if mean else frame_stem(index)
                 native_stem = f'p{product_index}_{i:05d}'
@@ -647,6 +829,178 @@ def render_all(chunks, workers, render, product_count):
     return images
 
 
+@dataclass
+class SpeedRendering:
+    units: str
+    calibration: tuple | None
+    points: list
+    direction: str
+    grid_key: str
+    skipped: dict
+
+    def prepare(self, index, source, frame=None):
+        frame = frame if frame is not None else read_speed_frame(source, self.units, self.calibration)
+        grid = SpeedGrid.from_frame(frame, self.units)
+        if grid.key != self.grid_key:
+            raise ValueError(f'第 {index} 帧 {source.name} 的网格、单位或校准已变更，请重新预览并确认流线起点。')
+        invalid = grid.invalid_seeds(frame, self.points)
+        if len(invalid) == len(self.points):
+            raise ValueError(f'第 {index} 帧 {source.name} 的流线起点全部无效：{self.points}。请重新预览并调整起点。')
+        if invalid:
+            self.skipped[index] = invalid
+        return frame, grid, [point for i, point in enumerate(self.points) if i not in invalid]
+
+
+def build_speed_layout(exe, output, frame, grid, limits, units, points, direction, width, timeout, custom=None):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='jasmine_tec_speed_') as temporary:
+        stage = Path(temporary)
+        frame.write(stage / 'speed.dat', units)
+        commands = template_commands(stage, custom, 0, 'speed.dat') if custom else read_dataset('speed.dat')
+        commands.extend(speed_plot_commands(grid, limits, units, points, direction))
+        commands.extend(save_layout('speed.lpk'))
+        if width:
+            commands.extend(['$!REDRAWALL', *export_png('preview.png', width)])
+        run_native(exe, stage, commands, timeout)
+        verify_lpk(stage / 'speed.lpk')
+        shutil.copyfile(stage / 'speed.lpk', output)
+        if width:
+            publish_png(stage / 'preview.png', output.parent / 'preview.png', width)
+
+
+def speed_preview(exe, output, sources, frame, preview, limits, units, calibration, timeout, custom):
+    index = integer(preview, 'frame', 1, maximum=len(sources))
+    source = sources[index - 1]
+    if index != 1:
+        frame = read_speed_frame(source, units, calibration)
+    grid = SpeedGrid.from_frame(frame, units)
+    points = seed_points(preview.get('points', []))
+    direction = seed_direction(preview)
+    invalid = grid.invalid_seeds(frame, points)
+    selected = [point for i, point in enumerate(points) if i not in invalid]
+    layout = output / 'preview.lpk'
+    build_speed_layout(exe, layout, frame, grid, limits, units, selected, direction, 960, timeout, custom)
+    write_picker(output / 'picker.png', frame, grid, limits)
+    return dict(path=str(output), files=2, template=str(layout), preview={
+        'frame': index, 'total': len(sources), 'source': source.name, 'bounds': grid.bounds,
+        'grid': grid.key, 'invalidSeeds': invalid, 'range': limits, 'units': units,
+    })
+
+
+def build_speed_zones(exe, output, frames, speed, limits, timeout):
+    zone_seeds = []
+    with tempfile.TemporaryDirectory(prefix='jasmine_tec_zones_') as temporary:
+        stage = Path(temporary)
+        commands = []
+        with (stage / 'zones.dat').open('w', encoding='ascii') as stream:
+            for index, source, prepared in frames:
+                frame, grid, points = speed.prepare(index, source, prepared)
+                if index == 1:
+                    frame.write_header(stream, speed.units)
+                    commands = [*read_dataset('zones.dat'),
+                                *speed_plot_commands(grid, limits, speed.units, points, speed.direction)]
+                frame.write_zone(stream, index)
+                zone_seeds.append(points)
+        commands.extend([
+            f'$!FIELDMAP [1-{len(frames)}] CONTOUR {{SHOW=YES CONTOURTYPE=FLOOD FLOODCOLORING=GROUP1 USELIGHTINGEFFECT=NO}}',
+            *save_layout('speed_zones.lpk'),
+        ])
+        run_native(exe, stage, commands, timeout)
+        verify_lpk(stage / 'speed_zones.lpk')
+        output.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(stage / 'speed_zones.lpk', output / 'speed_zones.lpk')
+    if not speed.skipped:
+        return 1
+
+    # A layout stores the initial seed set. Reapply each zone's valid subset when masks change.
+    export = [
+        '# Adjust the output name, frame rate and width before playing this macro again.',
+        '$!OPENLAYOUT "|ROOT|/speed_zones.lpk"',
+        '$!EXPORTSETUP EXPORTFORMAT=MPEG4 EXPORTFNAME="|ROOT|/speed_zones_retrace.mp4"',
+        '$!EXPORTSETUP ANIMATIONSPEED=12 IMAGEWIDTH=1920',
+    ]
+    for index, points in enumerate(zone_seeds, 1):
+        export.extend([f'$!ACTIVEFIELDMAPS = [{index}]', *streamtrace_commands(points, speed.direction),
+                       '$!REDRAWALL', '$!EXPORTSTART EXPORTREGION=CURRENTFRAME' if index == 1 else '$!EXPORTNEXTFRAME'])
+    write_macro(output / 'export_speed_zones.mcr', [*export, '$!EXPORTFINISH'])
+    return 2
+
+
+def execute_speed(request):
+    settings = request['settings']
+    output = Path(request['output']).absolute()
+    exe = Path(request['exe'])
+    limit = integer(settings, 'limit', 0, 0)
+    sources = [Path(path) for path in request['sources']][:limit or None]
+    units = settings.get('units', 'pixel')
+    if units not in ('pixel', 'physical'):
+        raise ValueError('未知的 Tecplot 单位。')
+    if not sources or not exe.is_file():
+        raise ValueError('Tecplot 出图需要有效的 DAT 输入和 tec360.exe。')
+    calibration = read_calibration(settings.get('calibration')) if units == 'physical' else None
+    first = read_speed_frame(sources[0], units, calibration)
+    timeout = integer(settings, 'timeoutSeconds', 600)
+    use_shared = settings.get('scaleMode') == 'shared'
+    mode = 'manual' if use_shared else settings.get('instantRangeMode', 'auto_robust')
+    if mode == 'manual':
+        ranges = get_ranges(settings, request.get('sharedRanges') if use_shared else None, ['speed'], units)
+    elif mode in ('auto_robust', 'auto_full'):
+        ranges = sample_instant_ranges(sources, first, ['speed'], units, calibration, mode, reader=read_speed_frame)
+    else:
+        raise ValueError('未知的 Tecplot 色标方式。')
+    custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')
+    custom = Path(custom) if custom else None
+    preview = request.get('preview')
+    if preview is not None:
+        return speed_preview(exe, output, sources, first, preview, ranges['speed'], units, calibration, timeout, custom)
+
+    stored = settings.get('streamlineSeeds') or {}
+    points = seed_points(stored.get('points', []))
+    if not points or not stored.get('grid') or stored.get('units') != units:
+        raise ValueError('出图前请预览当前 DAT 批次并确认流线起点及单位。')
+    speed = SpeedRendering(units, calibration, points, seed_direction(stored), stored['grid'], {})
+    _, grid, first_points = speed.prepare(1, sources[0], first)
+    qualities = [(tag, integer(settings, key, default, maximum=8000))
+                 for toggle, tag, key, default in (('normalPng', 'png', 'width', 1920),
+                                                  ('highPng', 'png_high', 'highWidth', 3840))
+                 if settings.get(toggle, toggle == 'normalPng')]
+    save_lpk = bool(settings.get('saveLpk'))
+    native_zones = bool(settings.get('nativeZones'))
+    if not (qualities or save_lpk or native_zones):
+        raise ValueError('请选择 PNG、逐帧 LPK 或 Tecplot 多区布局。')
+
+    progress('template', 0, 1, '从首帧生成速度和流线 LPK 模板。')
+    template = output / 'template' / f'speed_{units}.lpk'
+    build_speed_layout(exe, template, first, grid, ranges['speed'], units, first_points, speed.direction, 0, timeout, custom)
+    progress('template', 1, 1)
+    frames = [(1, sources[0], first), *((index, path, None) for index, path in enumerate(sources[1:], 2))]
+    files = 0
+    if qualities or save_lpk:
+        chunk_size = integer(settings, 'chunkSize', 25)
+        chunks = [frames[start:start + chunk_size] for start in range(0, len(frames), chunk_size)]
+        workers = worker_count(integer(settings, 'parallelWorkers', 0, 0, 32))
+
+        def render(chunk):
+            return render_chunk(exe, chunk, output, {'speed': template}, ranges, qualities, save_lpk, False,
+                                units, calibration, 'independent', None, timeout, speed=speed)
+
+        files += render_all(chunks, workers, render, 1)
+    if native_zones:
+        progress('render', len(frames) if files else 0, len(frames), '打包 Tecplot 多区布局。')
+        files += build_speed_zones(exe, output / 'native_zones', frames, speed, ranges['speed'], timeout)
+    index = []
+    for number, source, _ in frames:
+        item = {'frame': frame_stem(number), 'source': source.name}
+        if number in speed.skipped:
+            item['skippedSeeds'] = speed.skipped[number]
+        index.append(item)
+    (output / 'frame_index.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    if speed.skipped:
+        progress('render', len(frames), len(frames), f'{len(speed.skipped)} 帧跳过了部分位于遮罩、域外或零速的起点。')
+    progress('done', len(frames), len(frames))
+    return dict(path=str(output), files=files, template=str(template))
+
+
 def vorticity_processing(settings, products):
     if 'vorticity' not in products:
         return None
@@ -663,6 +1017,8 @@ def vorticity_processing(settings, products):
 
 
 def execute(request):
+    if request.get('speedWorkflow'):
+        return execute_speed(request)
     settings = request['settings']
     output = Path(request['output']).absolute()
     exe = Path(request['exe'])

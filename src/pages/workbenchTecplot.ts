@@ -6,10 +6,36 @@ export const tecplotProductLabels = { speed: '速度大小 + 流线', u: 'U 速�
 type TecplotProduct = keyof typeof tecplotProductLabels
 export type TecplotRangeMode = 'manual' | 'auto_robust' | 'auto_full'
 export type TecplotRanges = Partial<Record<TecplotProduct, [number, number]>>
+export type TecplotUnits = 'pixel' | 'physical'
+export type TecplotPoint = [number, number]
+export type TecplotDirection = 'both' | 'forward' | 'reverse'
+export interface TecplotSeedSelection {
+  units: TecplotUnits
+  grid: string
+  points: TecplotPoint[]
+  direction: TecplotDirection
+}
+
+export interface TecplotPreview {
+  frame: number
+  total: number
+  source: string
+  bounds: [number, number, number, number]
+  grid: string
+  invalidSeeds: number[]
+  range: [number, number]
+  units: TecplotUnits
+  pickerPng: string
+  previewPng: string
+  template: string
+}
+
+export const tecplotDirections: Record<TecplotDirection, string> = { both: '双向', forward: '正向', reverse: '反向' }
+
 type TecplotRunSettings = {
   mode: 'instant_four' | 'mean_four'
   products: TecplotProduct[]
-  units: 'pixel' | 'physical'
+  units: TecplotUnits
   template: string
   instantTemplates: Partial<Record<TecplotProduct, string>>
   calibration: string
@@ -30,6 +56,8 @@ type TecplotRunSettings = {
   chunkSize: number
   timeoutSeconds: number
   parallelWorkers: number
+  streamlineSeeds?: TecplotSeedSelection | null
+  nativeZones?: boolean
 }
 
 export interface TecplotDetails {
@@ -55,6 +83,7 @@ export interface TecplotResult {
 }
 
 const stageLabels: Record<string, string> = {
+  awaitSeeds: '等待确认流线起点',
   read: '检查 DAT 网格与单位',
   sample: '抽样计算色标',
   prepare: '准备出图数据',

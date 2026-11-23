@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use tauri::WebviewWindow;
 use tauri_plugin_dialog::DialogExt;
@@ -19,6 +20,32 @@ use crate::{
 const PROFILE: &str = "tecplot.json";
 const MAX_JSON_SIZE: u64 = 64 * 1024;
 const TEMPLATE_EXTENSIONS: &[&str] = &["lpk", "lay", "tpl", "sty"];
+static PROFILE_WRITE: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StreamDirection {
+    #[default]
+    Both,
+    Forward,
+    Reverse,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StreamlineSeeds {
+    pub units: String,
+    pub grid: String,
+    pub points: Vec<[f64; 2]>,
+    pub direction: StreamDirection,
+}
+
+pub(crate) fn validate_seed_points(points: &[[f64; 2]]) -> Result<(), String> {
+    if points.len() > 256 || points.iter().flatten().any(|point| !point.is_finite()) {
+        return Err("最多可配置 256 个有限的流线起点坐标。".into());
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,13 +205,13 @@ fn default_ranges(units: &str) -> Ranges {
         .map(|(name, range)| (name.to_owned(), range)).collect()
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RuntimeSettings {
     version: u32,
     template: String,
     instant_templates: BTreeMap<String, String>,
-    calibration: String,
+    pub(crate) calibration: String,
     mode: String,
     products: Vec<String>,
     units: String,
@@ -209,6 +236,8 @@ pub(crate) struct RuntimeSettings {
     vorticity_smoothing_strength: f64,
     vorticity_wide_difference: bool,
     vorticity_difference_step: usize,
+    pub(crate) streamline_seeds: Option<StreamlineSeeds>,
+    native_zones: bool,
     #[serde(skip)]
     pub(crate) shared_ranges: Option<Ranges>,
 }
@@ -242,6 +271,8 @@ impl Default for RuntimeSettings {
             vorticity_smoothing_strength: 0.2,
             vorticity_wide_difference: false,
             vorticity_difference_step: 2,
+            streamline_seeds: None,
+            native_zones: false,
             shared_ranges: None,
         }
     }
@@ -311,20 +342,41 @@ pub(crate) struct EffectiveSettings {
     pub(crate) settings: RuntimeSettings,
 }
 
-pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Result<EffectiveSettings, String> {
+pub(crate) fn effective_speed_settings(case: &Path, experiment: Option<&Value>) -> Result<EffectiveSettings, String> {
+    effective_settings(case, experiment, true)
+}
+
+fn instant_speed_ranges(profile: &Value, units: &str, inherited_units: &str) -> Option<Value> {
+    let active = profile.get("rangeProfiles").and_then(|ranges| ranges.get(format!("instant:{units}")));
+    let legacy = (profile.get("mode").and_then(Value::as_str).unwrap_or("instant_four") == "instant_four"
+        && profile.get("units").and_then(Value::as_str).unwrap_or(inherited_units) == units)
+        .then(|| profile.get("ranges")).flatten();
+    active.and_then(|ranges| ranges.get("speed")).or_else(|| legacy.and_then(|ranges| ranges.get("speed")))
+        .map(|speed| serde_json::json!({"speed": speed}))
+}
+
+fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool) -> Result<EffectiveSettings, String> {
     let case_profile = read_profile(case)?;
     let overrides = settings_value(case_profile.as_ref())?;
     let has_overrides = overrides.keys().any(|key| !matches!(key.as_str(),
         "version" | "inputDir" | "outputDir" | "overlay" | "rangeProfiles"));
-    let (source, path) = if has_overrides {
-        (SettingsSource::Case, Some(case.join(PROFILE)))
-    } else if experiment.is_some() {
-        (SettingsSource::Experiment, case.parent().map(|root| root.join("00_config").join(PROFILE)))
-    } else {
-        (SettingsSource::BuiltIn, None)
-    };
     let mut merged = settings_value(experiment)?;
     merged.extend(overrides);
+    if speed_only {
+        merged.insert("mode".into(), Value::String("instant_four".into()));
+        merged.insert("products".into(), serde_json::json!(["speed"]));
+        for key in ["figureLayout", "rangeMode", "vorticitySmoothing", "vorticitySmoothingStrength",
+            "vorticityWideDifference", "vorticityDifferenceStep", "streamlineSeeds"] {
+            merged.remove(key);
+        }
+        if let Some(selection) = case_profile.as_ref().and_then(|profile| profile.get("streamlineSeeds")) {
+            merged.insert("streamlineSeeds".into(), selection.clone());
+        }
+        let speed_template = case_profile.as_ref().and_then(|profile| profile.pointer("/instantTemplates/speed"))
+            .or_else(|| experiment.and_then(|profile| profile.pointer("/instantTemplates/speed")));
+        merged.insert("instantTemplates".into(), speed_template.map_or_else(|| serde_json::json!({}),
+            |value| serde_json::json!({"speed": value})));
+    }
     let merged = Value::Object(merged);
     let mut settings = runtime_profile(Some(&merged))?;
     let same_experiment_units = experiment.is_some_and(|profile| {
@@ -333,14 +385,17 @@ pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Res
     });
     let kind = if settings.mode == "mean_four" { "mean" } else { "instant" };
     let range_key = format!("{kind}:{}", settings.units);
-    let experiment_ranges = experiment.and_then(|profile| {
+    let inherited_units = experiment.and_then(|profile| profile.get("units")).and_then(Value::as_str).unwrap_or("pixel");
+    let experiment_speed = speed_only.then(|| experiment.and_then(|profile| instant_speed_ranges(profile, &settings.units, "pixel"))).flatten();
+    let case_speed = speed_only.then(|| case_profile.as_ref().and_then(|profile| instant_speed_ranges(profile, &settings.units, inherited_units))).flatten();
+    let experiment_ranges = if speed_only { experiment_speed.as_ref() } else { experiment.and_then(|profile| {
         if same_experiment_units {
             profile.get("ranges")
         } else {
             profile.get("rangeProfiles").and_then(|profiles| profiles.get(&range_key))
         }
-    });
-    let case_ranges = case_profile.as_ref().and_then(|profile| profile.get("ranges"));
+    }) };
+    let case_ranges = if speed_only { case_speed.as_ref() } else { case_profile.as_ref().and_then(|profile| profile.get("ranges")) };
     settings.ranges = configured_ranges(case_ranges.or(experiment_ranges), &settings.units)?;
     if settings.mode == "instant_four" {
         if settings.scale_mode == "shared" {
@@ -357,6 +412,13 @@ pub(crate) fn effective_settings(case: &Path, experiment: Option<&Value>) -> Res
         }
     }
     settings.validate()?;
+    let (source, path) = if has_overrides || (case_speed.is_some() && settings.scale_mode != "shared") {
+        (SettingsSource::Case, Some(case.join(PROFILE)))
+    } else if experiment.is_some() {
+        (SettingsSource::Experiment, case.parent().map(|root| root.join("00_config").join(PROFILE)))
+    } else {
+        (SettingsSource::BuiltIn, None)
+    };
     Ok(EffectiveSettings { source, path, settings })
 }
 
@@ -397,7 +459,7 @@ impl RuntimeSettings {
         {
             return Err("请选择有效且不重复的瞬态出图变量。".into());
         }
-        if !(self.normal_png || self.high_png || self.save_lpk)
+        if !(self.normal_png || self.high_png || self.save_lpk || self.native_zones)
             || (self.normal_png && !(1..=8000).contains(&self.width))
             || (self.high_png && !(1..=8000).contains(&self.high_width))
             || self.chunk_size == 0 || self.timeout_seconds == 0 || self.parallel_workers > 32
@@ -418,7 +480,7 @@ impl RuntimeSettings {
         if manual {
             let ranges = self.shared_ranges.as_ref().unwrap_or(&self.ranges);
             if selected.iter().any(|key| ranges.get(*key).is_none_or(|[low, high]|
-                !(low.is_finite() && high.is_finite() && low < high)))
+                !(low.is_finite() && high.is_finite() && low < high && (*key != "speed" || *low >= 0.0))))
             {
                 return Err("所选变量的 Tecplot 色标下限必须小于上限。".into());
             }
@@ -461,34 +523,73 @@ pub async fn load_tecplot_configuration(root: String, case: Option<String>) -> R
 pub async fn save_tecplot_configuration(
     root: String,
     case: Option<String>,
-    settings: Value,
+    mut settings: Value,
 ) -> Result<Profile, String> {
     blocking(move || {
-        let data = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
-        if !settings.is_object() || data.len() as u64 > MAX_JSON_SIZE {
-            return Err("Tecplot 配置格式或大小无效。".into());
-        }
+        let _lock = PROFILE_WRITE.lock().map_err(|_| "无法锁定 Tecplot 配置。")?;
         let directory = profile_directory(&root, case.as_deref())?;
-        if !directory_exists(&directory)? {
-            match fs::create_dir(&directory) {
-                Ok(()) => (),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && directory_exists(&directory)? => (),
-                Err(error) => return Err(error.to_string()),
-            }
+        let data = settings.as_object_mut().ok_or("Tecplot 配置格式无效。")?;
+        data.remove("streamlineSeeds");
+        if let Some(seeds) = read_profile(&directory)?.and_then(|profile| profile.get("streamlineSeeds").cloned()) {
+            data.insert("streamlineSeeds".into(), seeds);
         }
-        let temp = JobDirectory::create(&directory, &format!(".tecplot-{}", job_id()?))?;
-        let pending = temp.0.join(PROFILE);
-        let path = directory.join(PROFILE);
-        fs::write(&pending, data).map_err(|error| error.to_string())?;
-        fs::rename(&pending, &path).map_err(|error| format!("无法保存 {}：{error}", path.display()))?;
-        Ok(Profile { path, settings })
+        write_profile(&directory, settings)
     }).await
+}
+
+pub(crate) fn save_seed_profile(directory: &Path, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
+    let _lock = PROFILE_WRITE.lock().map_err(|_| "无法锁定 Tecplot 配置。")?;
+    let original = read_profile(directory)?;
+    let mut settings = settings_value(original.as_ref())?;
+    if let Some(seeds) = selection {
+        settings.insert("streamlineSeeds".into(), serde_json::to_value(seeds).map_err(|error| error.to_string())?);
+    } else {
+        settings.remove("streamlineSeeds");
+    }
+    write_profile(directory, Value::Object(settings))
+}
+
+fn write_profile(directory: &Path, settings: Value) -> Result<Profile, String> {
+    let data = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
+    if data.len() as u64 > MAX_JSON_SIZE {
+        return Err("Tecplot 配置大小无效。".into());
+    }
+    if !directory_exists(directory)? {
+        match fs::create_dir(directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && directory_exists(directory)? => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let temp = JobDirectory::create(directory, &format!(".tecplot-{}", job_id()?))?;
+    let pending = temp.0.join(PROFILE);
+    let path = directory.join(PROFILE);
+    fs::write(&pending, data).map_err(|error| error.to_string())?;
+    fs::rename(&pending, &path).map_err(|error| format!("无法保存 {}：{error}", path.display()))?;
+    Ok(Profile { path, settings })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn speed_workflow_uses_instant_range_without_rewriting_the_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-speed-{}", job_id()?))?;
+        let case = fixture.0.join("case");
+        fs::create_dir(&case)?;
+        let old = json!({"mode":"mean_four", "products":["u"], "units":"physical",
+            "ranges":{"speed":[0,900]}, "rangeProfiles":{"instant:physical":{"speed":[0,300]}},
+            "instantRangeMode":"manual", "vorticitySmoothing":true, "vorticitySmoothingStrength": ""});
+        fs::write(case.join(PROFILE), serde_json::to_vec(&old)?)?;
+        let active = effective_speed_settings(&case, None)?.settings;
+        assert_eq!(active.mode, "instant_four");
+        assert_eq!(active.products, ["speed"]);
+        assert_eq!(active.ranges["speed"], [0.0, 300.0]);
+        assert_eq!(read_profile(&case)?, Some(old));
+        Ok(())
+    }
 
     #[test]
     fn resolves_sparse_case_settings_and_reports_their_source() -> Result<(), Box<dyn std::error::Error>> {
@@ -502,7 +603,7 @@ mod tests {
         });
 
         fs::write(case.join(PROFILE), br#"{"version":1,"limit":12,"vorticitySmoothing":false,"vorticityDifferenceStep":2}"#)?;
-        let current = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
+        let current = serde_json::to_value(effective_settings(&case, Some(&experiment), false)?)?;
         assert_eq!(current["source"], "case");
         assert_eq!(current["settings"]["width"], 1600);
         assert_eq!(current["settings"]["limit"], 12);
@@ -511,15 +612,15 @@ mod tests {
         assert_eq!(current["settings"]["vorticityWideDifference"], true);
         assert_eq!(current["settings"]["vorticityDifferenceStep"], 2);
         fs::write(case.join(PROFILE), br#"{"vorticityDifferenceStep":0}"#)?;
-        assert!(effective_settings(&case, Some(&experiment)).is_err());
+        assert!(effective_settings(&case, Some(&experiment), false).is_err());
 
         fs::write(case.join(PROFILE), br#"{"version":1}"#)?;
-        let inherited = serde_json::to_value(effective_settings(&case, Some(&experiment))?)?;
+        let inherited = serde_json::to_value(effective_settings(&case, Some(&experiment), false)?)?;
         assert_eq!(inherited["source"], "experiment");
         assert_eq!(inherited["settings"]["limit"], 50);
         assert_eq!(inherited["settings"]["vorticitySmoothing"], true);
         assert_eq!(inherited["settings"]["vorticityDifferenceStep"], 3);
-        assert_eq!(serde_json::to_value(effective_settings(&case, None)?)?["source"], "builtIn");
+        assert_eq!(serde_json::to_value(effective_settings(&case, None, false)?)?["source"], "builtIn");
         Ok(())
     }
 
@@ -529,15 +630,15 @@ mod tests {
         let case = fixture.0.join("case");
         fs::create_dir(&case)?;
         let global = json!({ "products": ["vorticity"], "ranges": { "vorticity": [-0.09, 0.09] } });
-        assert_eq!(effective_settings(&case, Some(&global))?.settings.instant_range_mode, "auto_robust");
+        assert_eq!(effective_settings(&case, Some(&global), false)?.settings.instant_range_mode, "auto_robust");
 
         fs::write(case.join(PROFILE), br#"{"version":1,"ranges":{"vorticity":[-0.2,0.2]}}"#)?;
-        let legacy = effective_settings(&case, Some(&global))?;
+        let legacy = effective_settings(&case, Some(&global), false)?;
         assert_eq!(legacy.settings.instant_range_mode, "manual");
         assert_eq!(legacy.settings.ranges["vorticity"], [-0.2, 0.2]);
 
         fs::write(case.join(PROFILE), br#"{"version":1,"instantRangeMode":"auto_full","ranges":{"vorticity":[0,0]}}"#)?;
-        assert_eq!(effective_settings(&case, Some(&global))?.settings.instant_range_mode, "auto_full");
+        assert_eq!(effective_settings(&case, Some(&global), false)?.settings.instant_range_mode, "auto_full");
         Ok(())
     }
 }

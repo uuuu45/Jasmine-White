@@ -95,6 +95,92 @@ class InstantColorRangesTest(unittest.TestCase):
         self.assertTrue(all(path.isascii() for path in files), files)
 
 
+class SpeedWorkflowTest(unittest.TestCase):
+    def render(self, settings=None, preview=None, blocked=False, points=None):
+        macros = []
+
+        def native(_exe, stage, commands, _timeout):
+            macros.append(commands)
+            width = 0
+            for command in commands:
+                if command.startswith('$!SAVELAYOUT "|ROOT|/'):
+                    (stage / command.split('|ROOT|/')[1].rstrip('"')).write_bytes(b'#!PK')
+                if command.startswith('$!EXPORTSETUP IMAGEWIDTH='):
+                    width = int(command.split('=')[1])
+                if command.startswith('$!EXPORTSETUP EXPORTFNAME="|ROOT|/'):
+                    Image.new('RGB', (width, width)).save(stage / command.split('|ROOT|/')[1].rstrip('"'))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, 'run_native', native):
+            root = Path(tmp)
+            exe = root / 'tec360.exe'
+            exe.touch()
+            sources = [root / f'输入_{i}.dat' for i in (1, 2)]
+            for i, source in enumerate(sources):
+                header = ('# x [px] y [px] u [px/frame] v [px/frame]\n'
+                          'VARIABLES = "x", "y", "u", "v", "isNaN"\n'
+                          'ZONE I=4, J=4, K=1, F=POINT\n')
+                rows = [f'{x} {y} 3 4 {int(blocked and i and x == y == 0)}\n'
+                        for y in range(4) for x in range(4)]
+                source.write_text(header + ''.join(rows), encoding='ascii')
+            request = {
+                'speedWorkflow': True, 'exe': str(exe), 'sources': [str(path) for path in sources],
+                'output': str(root / 'export'),
+                'settings': {'units': 'pixel', 'mode': 'mean_four', 'products': ['vorticity'],
+                             'width': 640, 'chunkSize': 1, 'parallelWorkers': 1, **(settings or {})},
+            }
+            with contextlib.redirect_stdout(io.StringIO()):
+                if preview is not None:
+                    result = worker.execute({**request, 'preview': preview})
+                else:
+                    prepared = worker.execute({**request, 'preview': {'frame': 1, 'points': [], 'direction': 'both'}})
+                    request['settings']['streamlineSeeds'] = {'units': 'pixel', 'grid': prepared['preview']['grid'],
+                                                              'direction': 'both',
+                                                              'points': points or [[0.5, 0.5], [2.5, 2.5]]}
+                    macros.clear()
+                    request['output'] = str(root / 'batch')
+                    result = worker.execute(request)
+            self.assertEqual(sources[0].read_text(encoding='ascii').splitlines()[-1], '3 3 3 4 0')
+            output = Path(result['path'])
+            files = {path.relative_to(output).as_posix() for path in output.rglob('*') if path.is_file()}
+            index = output / 'frame_index.json'
+            return result, files, macros, json.loads(index.read_text(encoding='utf-8')) if index.is_file() else None
+
+    def test_preview_binds_velocity_and_uses_true_magnitude_and_valid_points(self):
+        result, files, macros, _ = self.render(preview={'frame': 2, 'points': [[0.5, 0.5], [-1, 1]], 'direction': 'reverse'})
+        self.assertEqual(result['preview']['bounds'], [0, 3, 0, 3])
+        self.assertEqual(result['preview']['range'], (0, 5))
+        self.assertEqual(result['preview']['invalidSeeds'], [1])
+        self.assertEqual(result['preview']['source'], '输入_2.dat')
+        self.assertEqual(files, {'picker.png', 'preview.png', 'preview.lpk'})
+        commands = '\n'.join(macros[-1])
+        self.assertLess(commands.index('UVAR=3 VVAR=4'), commands.index('ISREVERSED=YES'))
+        self.assertLess(commands.index('ISREVERSED=YES'), commands.index('GLOBALCONTOUR 1 VAR=6'))
+        self.assertIn('Diverging - Blue/Red', commands)
+        self.assertIn('COLORMAPDISTRIBUTION=BANDED', commands)
+        self.assertEqual(commands.count('$!STREAMTRACE ADD'), 1)
+        self.assertIn('DIRECTION=REVERSE STARTPOS {X=0.5 Y=0.5}', commands)
+
+    def test_speed_only_skips_masked_seed_without_renumbering_frames(self):
+        result, files, macros, index = self.render(blocked=True)
+        self.assertEqual(files, {'template/speed_pixel.lpk', 'frame_index.json',
+                                 '01_speed_streamlines/png_640px/frame_00001.png',
+                                 '01_speed_streamlines/png_640px/frame_00002.png'})
+        self.assertEqual(result['files'], 2)
+        self.assertEqual([frame['source'] for frame in index], ['输入_1.dat', '输入_2.dat'])
+        self.assertEqual(index[1]['skippedSeeds'], [0])
+        self.assertEqual(sum(cmd.startswith('$!STREAMTRACE ADD') for cmd in macros[-1]), 1)
+
+    def test_all_confirmed_seeds_invalid_identifies_the_frame(self):
+        with self.assertRaisesRegex(ValueError, r'第 2 帧 输入_2.dat.*\[\[0.5, 0.5\]\]'):
+            self.render(blocked=True, points=[[0.5, 0.5]])
+
+    def test_native_zone_package_includes_frame_specific_export_macro_when_seeds_change(self):
+        result, files, _, _ = self.render(settings={'nativeZones': True}, blocked=True)
+        self.assertIn('native_zones/speed_zones.lpk', files)
+        self.assertIn('native_zones/export_speed_zones.mcr', files)
+        self.assertEqual(result['files'], 4)
+
+
 class VorticityPostprocessingTest(unittest.TestCase):
     def frame(self, size=9):
         y, x = np.mgrid[:size, :size] * 8.

@@ -1,7 +1,7 @@
 import { Check, XCircle } from 'lucide-react'
 import type { BatchJob } from './usePivBatch'
 import type { CaseReadiness } from './workbenchPlan'
-import { tecplotProductLabels, type TecplotDetails } from './workbenchTecplot'
+import { tecplotDirections, tecplotProductLabels, type TecplotDetails } from './workbenchTecplot'
 
 const sources = { builtIn: '软件默认', experiment: '全局设置', case: '单工况配置' }
 const datUnits = { pixel: '像素单位', si: '物理单位（m、m/s）', millimetres: '物理单位（mm、mm/s）' }
@@ -66,6 +66,7 @@ export function TecplotTaskDetails({ job, readiness, issue }: {
     settings.normalPng && `普通 PNG · ${settings.width} px`,
     settings.highPng && `高分辨 PNG · ${settings.highWidth} px`,
     settings.saveLpk && 'LPK',
+    settings.nativeZones && '多 zone 布局',
   ].filter(Boolean).join('、') : ''
   const origin = job?.mode === 'chain' && job.result ? 'PIV 已完成，进入 Tecplot' : '从已有 DAT 开始出图'
   const missing = planned ? readiness ? '未能读取有效的 Tecplot 配置。' : '正在读取工况的 Tecplot 配置…'
@@ -93,6 +94,9 @@ export function TecplotTaskDetails({ job, readiness, issue }: {
           <div><dt>出图变量</dt><dd>{products.map(product => tecplotProductLabels[product]).join('、')}</dd></div>
           <div><dt>输出格式</dt><dd>{outputFormats}</dd></div>
           <div><dt>色标</dt><dd>{!mean && settings.scaleMode === 'shared' ? '全局色标' : rangeModes[rangeMode ?? 'manual']}</dd></div>
+          {'streamlineSeeds' in settings && <div><dt>流线起点</dt><dd>{settings.streamlineSeeds
+            ? `${settings.streamlineSeeds.points.length} 个 · ${tecplotDirections[settings.streamlineSeeds.direction]}`
+            : '待确认。请在参数配置 → Tecplot 选择工况并保存起点。'}</dd></div>}
           {job?.tecplotRanges && products.map(product => {
             const range = job.tecplotRanges?.[product]
             return range && <div key={product}><dt>{tecplotProductLabels[product]}</dt>

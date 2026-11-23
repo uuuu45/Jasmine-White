@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `3.5.0`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.0.0`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -32,11 +32,9 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
    工况的状态、日志和输出列表独立保存。点击工况名称只查看任务监控，点击方框才勾选。点击「开始运行」后，未运行的所选工况从头开始，失败或暂停的尽量从各自的断点继续，已完成的不会重复运行。
    在任务监控中选定工况，点击「重置进度」并确认后，将删除该工况由工作站生成的断点、预处理及矢量缓存、日志、Session 和 Tecplot DAT。不会删除原图、共享配置、ROI / Mask、其他工况或未标记为软件导出的文件。
    「MATLAB 并行数」用于 FFT 和校核。`0` 根据本机资源自动分配，`1` 串行，`2–32` 请求相应数量的 MATLAB 工作进程。工作站分块读取图像，并调用已安装的 PIVlab 执行 FFT 和校核。没有 Parallel Computing Toolbox 或进程池无法启动时，日志会注明并回退到串行。启用图像相关性校核时，速度校核和插补在同一遍执行，继续使用已保存的过滤参数。
-6. 在「参数配置 → Tecplot」点击「全局设置」，将当前参数应用为本实验的默认值。选择工况后，点击「单工况配置」只保存该工况的差异。未单独配置的工况自动使用全局设置。要取消某工况的自定义，点击「恢复继承全局」，再点击「单工况配置」。模板留空时，工作站用该工况第一个有效 DAT 生成 LPK。瞬态涡量图使用无叠加，Tecplot 并发默认 `0`（自动）。出图写入工况的 `03_result`，每次运行保留独立目录，所选图种、PNG 分辨率和 LPK 分目录保存。
-   瞬态按工况出图时，默认随机抽取所选 DAT 的 5%，按每帧有效数值的 P99 估计色标，整段序列共用同一范围。可选「全范围」使用抽样帧的极值，或改用手动范围。「使用实验统一色标」继续使用全局范围。
-   「批次与高级设置 → 涡量后处理」可分别启用二维速度平滑和自定义涡量差分半径。平滑强度为 0.01–1，建议起点 0.2。差分半径为单侧 1–8 个矢量网格，默认 2。比如 8 px 网格上半径 2 表示两侧各取 16 px。两项都默认关闭，可保存为全局设置或用单工况配置覆盖。
-   后处理使用已有 DAT，两项同时启用时先平滑速度再对速度求导。瞬态自动色标使用处理后的涡量。时均模式先计算时均速度，再做平滑和差分。涡量差分取点跨越 Mask 或超出有效网格时留空。原始 DAT、Session 和其他出图变量保留原样。
-7. 在「运行工作站」选择执行流程。仅 Tecplot 出图需要已有的有效 DAT。PIV → Tecplot 会直接使用已有 DAT，缺少 DAT 时先检查原图和 PIV 配置，再从 PIV 开始。使用物理单位处理像素 DAT 时需要有效的空间与时间校准。Tecplot 任务详情显示配置来源、选用帧数、出图参数、执行阶段和输出路径。新任务保留开始出图时实际采用的配置，并显示抽样计算出的瞬态色标。不可选的工况会显示原因。
+6. 在「参数配置 → Tecplot」保存实验全局设置或单工况出图设置。新任务输出瞬态速度大小云图和二维流线。选择有 DAT 的工况，生成代表帧，在左图点选或填入数据坐标 X/Y。生成带流线的 Tecplot 预览，确认无无效点后保存。也可打开预览 LPK 在 Tecplot 中用 `Add Streamtrace` 手工补点。切换单位、校准或网格后重新确认流线。
+   速度大小由同一套 U/V 计算，Y 轴仅反转显示，云图使用蓝红分段色标。按工况默认抽取所选 DAT 的 5%，取样本各帧有效速度 P99 的最大值估计统一色标。可用抽样极值或通过「使用实验统一色标」保存实验手动范围。使用物理单位处理像素 DAT 时需要有效的空间与时间校准。
+7. 在「运行工作站」选择「仅 Tecplot 出图」或「PIV → Tecplot」。仅出图使用已有 DAT 和工况种子。串联流程缺少 DAT 时先算 PIV，再准备 Tecplot。后续帧会在相同数据坐标重新生成流线，某帧没有可用种子时当批结果停止发布。运行结果保存到工况 `03_result` 的独立批次，可在「图像转视频」扫描 PNG 序列并编码为 MP4。
 
 ### 工作站输出命名
 
@@ -44,12 +42,12 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | --- | --- |
 | MATLAB / Python 矢量 DAT | 工况 `02_tecplot/` 或其批次子目录下的 `PIVlab_0001.dat`、`PIVlab_0002.dat` 等。 |
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
-| Tecplot 瞬态图与布局 | `03_result/Tecplot_01/` 下按图种分目录。PNG 为 `png_<宽度>px/frame_00001.png` 或 `png_high_<宽度>px/frame_00001.png`，布局为 `lpk/frame_00001.lpk`。 |
-| Tecplot 时均图与布局 | 对应图种目录下的 `mean_speed`、`mean_u`、`mean_v` 和 `mean_vorticity`，扩展名为 `.png` 或 `.lpk`。四图组合名为 `mean_four.png`，保存在 `00_combined/` 下相应的 PNG 分辨率目录。 |
-| Tecplot 模板与瞬态帧索引 | `template/vorticity_pixel.lpk` 或 `template/vorticity_physical.lpk`。瞬态结果的 `frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
+| Tecplot 速度流线图与布局 | `03_result/Tecplot_01/01_speed_streamlines/` 下的 `png_<宽度>px/frame_00001.png`、`png_high_<宽度>px/frame_00001.png` 或 `lpk/frame_00001.lpk`。 |
+| Tecplot 模板与瞬态帧索引 | `template/speed_pixel.lpk` 或 `template/speed_physical.lpk`，`frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
+| Tecplot 多 zone 布局 | 可选 `native_zones/speed_zones.lpk`，从 `Animate → Zones` 导出。若有帧跳过部分种子，同目录的 `export_speed_zones.mcr` 可逐帧重新添加有效种子并导出。 |
 | H.264 MP4 | 原图视频用 `raw_<工况>.mp4`，Tecplot 视频用 `tecplot_<工况>_<图种>_<分辨率>.mp4`。同名时追加 `_02`、`_03` 等短序号。默认保存到实验的 `01_raw_videos/` 或 `02_tecplot_videos/`，也可以选择其他输出目录。 |
 
-Tecplot 图种目录依次为 `01_speed_streamlines`、`02_u_velocity`、`03_v_velocity` 和 `04_vorticity`。瞬态编号按每次出图使用的 DAT 顺序从 1 开始，跨并行分块连续。Tecplot 批次按 `Tecplot_01`、`Tecplot_02` 命名。预处理与校核缓存保存在任务工作区供运行与恢复，成功发布后删除中间数据，保留用于核验和重试的任务记录，Windows 默认隐藏断点目录。
+Tecplot 瞬态按 DAT 顺序从 1 编号，跨并行分块连续。批次按 `Tecplot_01`、`Tecplot_02` 命名。历史批次仍可查看和转视频。预处理与校核缓存保存在任务工作区供运行与恢复，成功发布后删除中间数据，保留用于核验和重试的任务记录，Windows 默认隐藏断点目录。
 
 ### ROI / Mask 编辑环境
 
