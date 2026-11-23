@@ -13,6 +13,7 @@ import type { TecplotProfile } from './tecplotSpeedSettings'
 const imageSource = (content: string) => `data:image/png;base64,${content}`
 const pointText = (points: TecplotPoint[]) => points.map(([x, y]) => `${x}, ${y}`).join('\n')
 const axisNumber = new Intl.NumberFormat('en', { maximumSignificantDigits: 6 })
+let previewQueue: Promise<void> = Promise.resolve()
 
 type FieldPreview = Omit<TecplotPreview, 'invalidSeeds' | 'previewPng' | 'template'> & {
   field: TecplotFieldGrid
@@ -146,6 +147,7 @@ export function TecplotStreamlineEditor({ root, name, selection, disabled, nativ
   const [direction, setDirection] = useState<TecplotDirection>(selection?.direction ?? 'both')
   const [coordinates, setCoordinates] = useState(() => pointText(selection?.points ?? []))
   const [frame, setFrame] = useState<number | ''>(1)
+  const [reload, setReload] = useState(0)
   const [pending, setPending] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<{ text: string; error?: boolean }>()
@@ -160,21 +162,31 @@ export function TecplotStreamlineEditor({ root, name, selection, disabled, nativ
   const canPreview = typeof frame === 'number' && Number.isInteger(frame) && frame >= 1 && (!preview || frame <= preview.total)
   const locked = disabled || pending || busy
 
-  async function previewFrame() {
-    if (locked || !canPreview || typeof frame !== 'number') return
-    setPending(true)
-    setMessage(undefined)
-    setNative(undefined)
-    try {
-      const preview = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, frame })
-      setPreview(preview)
-      setFrame(preview.frame)
-    } catch (error) {
-      setMessage({ text: String(error), error: true })
-    } finally {
-      setPending(false)
+  useEffect(() => {
+    if (disabled || !canPreview || typeof frame !== 'number') return
+    let superseded = false
+    const timer = window.setTimeout(() => {
+      // The backend reads one preview at a time, including during a case change.
+      previewQueue = previewQueue.then(async () => {
+        if (superseded) return
+        setPending(true)
+        setMessage(undefined)
+        setNative(undefined)
+        try {
+          const rendered = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, frame })
+          if (!superseded) setPreview(rendered)
+        } catch (error) {
+          if (!superseded) setMessage({ text: String(error), error: true })
+        } finally {
+          setPending(false)
+        }
+      })
+    }, 250)
+    return () => {
+      superseded = true
+      window.clearTimeout(timer)
     }
-  }
+  }, [root, name, frame, disabled, canPreview, reload])
 
   async function saveSelection(clear: boolean) {
     if (locked || (!clear && (!preview || !matchesFrame || !traces.result || !points.length || invalid.length || issue))) return
@@ -248,14 +260,14 @@ export function TecplotStreamlineEditor({ root, name, selection, disabled, nativ
   return <Panel title="流线起点" className="tecplot-panel tecplot-seed-panel">
     <div className="tecplot-seed-toolbar">
       <label className="field"><span>预览帧{preview ? `（共 ${preview.total} 帧）` : ''}</span>
-        <input type="number" min={1} max={preview?.total} step={1} value={frame} disabled={locked}
+        <input type="number" min={1} max={preview?.total} step={1} value={frame} disabled={disabled || busy}
           onChange={event => setFrame(event.target.value === '' ? '' : event.target.valueAsNumber)} />
       </label>
       <label className="field"><span>积分方向</span><select value={direction} disabled={locked}
         onChange={event => setDirection(event.target.value as TecplotDirection)}>
         {Object.entries(tecplotDirections).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
-      <button type="button" className="button" disabled={locked || !canPreview} onClick={() => void previewFrame()}>
+      <button type="button" className="button" disabled={locked || !canPreview} onClick={() => setReload(value => value + 1)}>
         {preview ? <RefreshCw size={16} /> : <Crosshair size={16} />}
         {pending ? '正在读取预览帧…' : preview ? (matchesFrame ? '重新加载当前帧' : '加载所选帧') : '生成预览'}
       </button>
@@ -269,12 +281,6 @@ export function TecplotStreamlineEditor({ root, name, selection, disabled, nativ
             <div className="tecplot-seed-picker" data-enabled={matchesFrame && !locked && !issue}>
               <img src={imageSource(preview.pickerPng)} alt="速度场点选图。也可在下方输入 X、Y 坐标。" onClick={addPoint} draggable={false} />
               <StreamlineOverlay bounds={bounds} lines={traces.lines} />
-              {points.map(([x, y], index) => {
-                const [left, right, top, bottom] = bounds
-                if (x < left || x > right || y < top || y > bottom) return null
-                return <span aria-hidden="true" className="tecplot-seed-marker" data-invalid={invalid.includes(index)} key={index}
-                  style={{ left: `${100 * (x - left) / (right - left)}%`, top: `${100 * (y - top) / (bottom - top)}%` }}>{index + 1}</span>
-              })}
             </div>
             <CoordinateAxis label={`X (${coordinateUnit})`} low={bounds[0]} high={bounds[1]} />
           </div>
@@ -311,10 +317,11 @@ export function TecplotStreamlineEditor({ root, name, selection, disabled, nativ
       {Boolean(selection?.points.length) && <button type="button" className="button" disabled={locked || Boolean(points.length) || Boolean(issue)}
         onClick={() => void saveSelection(true)}>清除已保存起点</button>}
     </div>
-    <small>{disabled ? '修改出图参数后，请先保存配置再生成预览。' : preview && !matchesFrame
-      ? '点击「加载所选帧」切换预览。'
+    <small>{disabled ? '修改出图参数后，请先保存配置再生成预览。' : !canPreview
+      ? `请输入 ${preview ? `1–${preview.total} 之间的` : '大于或等于 1 的'}整数帧号。`
+      : preview && !matchesFrame ? '帧号更改后自动加载。'
       : preview ? `点击图中有效区域添加起点，流线即时更新。已保存 ${selection?.points.length ?? 0} 个点。`
-        : '生成速度云图后，可直接在图上点选起点。'}</small>
+        : '读取速度云图后，可直接在图上点选起点。'}</small>
     {comparison && <small>两种渲染使用同一速度场和种子。积分细节和箭头位置可能略有差异。</small>}
     {message && <small role={message.error ? 'alert' : 'status'}>{message.text}</small>}
     <details className="tecplot-details"><summary>Tecplot 内手动加流线</summary>
