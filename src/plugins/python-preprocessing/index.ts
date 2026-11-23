@@ -16,7 +16,8 @@ export const pythonPreprocessing = {
 export interface PreviewImage extends CaseImage { histogram: number[] }
 export interface PreviewFrame { name: string; raw: PreviewImage; processed: PreviewImage }
 export interface PreviewProgress { phase: 'background' | 'frames'; completed: number; total: number }
-interface PreviewResult { frames: PreviewFrame[]; backgrounds: PreviewImage[] }
+export interface BackgroundSample { used: number; available: number }
+interface PreviewResult { frames: PreviewFrame[]; backgrounds: PreviewImage[]; backgroundSample?: BackgroundSample }
 
 export function previewPreprocessing(
   python: boolean, root: string, name: string, settings: Preprocessing, report: (progress: PreviewProgress) => void,

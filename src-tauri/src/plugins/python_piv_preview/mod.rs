@@ -72,9 +72,9 @@ async fn analyze(
         preprocessing.validate()?;
         let options = effective_calculation(&root, &case)?;
         Progress::step(&on_progress, "read", 0, images);
-        let names = image_names(&root, &case)?;
+        let available = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&names, images)?;
+        let names = batch_image_prefix(&available, images)?;
         Progress::step(&on_progress, "read", images, images);
         let raw = raw_directory(&root, &case)?;
         let case_folder = raw.parent().ok_or("无法读取工况目录。")?;
@@ -92,7 +92,7 @@ async fn analyze(
         let backgrounds: Vec<_> = if preprocessing.background == "off" {
             Vec::new()
         } else {
-            files.clone()
+            available.iter().map(|name| raw.join(name)).collect()
         };
         let job = checkpoint::Checkpoint::open(&stage, &id, "python")?;
         let directory = &job.directory;
@@ -109,7 +109,8 @@ async fn analyze(
         if let Some(prepared) = &prepared {
             request["prepared"] = json!(prepared);
         }
-        job.set_signature(&request, &files, geometry.as_deref())?;
+        let sources = if backgrounds.is_empty() { &files } else { &backgrounds };
+        job.set_signature(&request, sources, geometry.as_deref())?;
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         if directory.join("summary.json").is_file() {
             return finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, &on_progress);
@@ -125,7 +126,7 @@ async fn analyze(
             let complete = prepared.join("complete");
             if !complete.is_file() {
                 checkpoint::clear_pause(&prepared)?;
-                prepare_with_matlab(&prepared, &files, 0, images, &preprocessing, &root, &case,
+                prepare_with_matlab(&prepared, sources, 0, images, &preprocessing, &root, &case,
                     geometry.as_deref(), Some(&job.pause_file()), |progress| {
                         let _ = on_progress.send(Event { progress, preview: None });
                     })?;

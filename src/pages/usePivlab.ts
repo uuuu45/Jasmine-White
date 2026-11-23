@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { previewPreprocessing, type PreviewFrame, type PreviewImage, type PreviewProgress } from '../plugins/python-preprocessing'
+import { previewPreprocessing, type BackgroundSample, type PreviewFrame, type PreviewImage, type PreviewProgress } from '../plugins/python-preprocessing'
 
 export interface Preprocessing {
   pairing: 'adjacent' | 'pairwise'
@@ -25,6 +25,7 @@ interface PreviewJob {
   settings: Preprocessing
   frames: PreviewFrame[]
   backgrounds: PreviewImage[]
+  backgroundSample?: BackgroundSample
   progress?: PreviewProgress
   status: 'running' | 'done' | 'failed'
   error: string

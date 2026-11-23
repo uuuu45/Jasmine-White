@@ -321,9 +321,10 @@ def main():
     files, settings = request['files'], request['settings']
     groups = 2 if settings['pairing'] == 'pairwise' else 1
     prepared = request.get('prepared')
-    background_files = files[:len(files) // groups * groups] if settings['background'] != 'off' and not prepared else []
     start = request.get('firstFrame', 0)
     calculation = request.get('calculation')
+    sources = files if calculation else request.get('backgroundFiles', files)
+    background_files = sources[:len(sources) // groups * groups] if settings['background'] != 'off' and not prepared else []
     preview_files = files[start:start+2] if calculation else files[:10]
     total = len(background_files) + len(preview_files)
     completed = 0

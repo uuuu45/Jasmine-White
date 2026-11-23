@@ -428,11 +428,12 @@ pub(crate) async fn analyze_pivlab_batch(
         let options = effective_calculation(&root, &case)?;
         Progress::step(&on_progress, "read", 0, images);
         let raw = raw_directory(&root, &case)?;
-        let names = image_names(&root, &case)?;
+        let available = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&names, images)?;
+        let names = batch_image_prefix(&available, images)?;
+        let sources = if preprocessing.background == "off" { names } else { &available[..] };
         Progress::step(&on_progress, "read", images, images);
-        let files: Vec<_> = names.iter().map(|name| raw.join(name)).collect();
+        let files: Vec<_> = sources.iter().map(|name| raw.join(name)).collect();
         let folder = raw.parent().ok_or("无法读取工况目录。")?;
         let stage = folder.join(stage_name(folder, STAGES[1].0, STAGES[1].1)?);
         if !directory_exists(&stage)? {
@@ -455,7 +456,7 @@ pub(crate) async fn analyze_pivlab_batch(
         let legacy = if geometry.is_none() { batch_roi(&root, &case)? } else { None };
         let session_output = stage.join("session").join(&id);
         let mut request = json!({
-            "files": files, "names": names, "sourceDirectory": raw, "destination": directory,
+            "files": files, "names": sources, "sourceDirectory": raw, "destination": directory,
             "hasRoi": legacy.is_some(), "nativeGeometry": geometry.is_some(),
             "analysis": &options.settings, "analysisImages": images, "preprocessing": preprocessing,
         });
