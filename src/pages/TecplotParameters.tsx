@@ -326,7 +326,7 @@ export function TecplotParameters({ root, cases, unavailable }: {
       </div>
     </div>
     <Actions className="tecplot-actions" hint={<span title={(name ? caseProfile : profiles[root])?.path} role={message?.error ? 'alert' : undefined}>
-      {message?.text || unavailable}
+      {message?.text || (unavailable && `Tecplot 批量出图 · ${unavailable}`)}
     </span>}>
       <button type="button" className="button" disabled={busy || !drafts[key]} onClick={resetDraft}>
         <RotateCcw size={16} />还原修改
@@ -341,7 +341,7 @@ export function TecplotParameters({ root, cases, unavailable }: {
       </button>
     </Actions>
     {name && !loading && !readError && <TecplotStreamlineEditor key={caseKey + JSON.stringify(stored)} root={root} name={name}
-      selection={caseProfile?.settings.streamlineSeeds} disabled={!desktop || Boolean(drafts[key]) || busy}
+      selection={caseProfile?.settings.streamlineSeeds} disabled={!desktop || Boolean(drafts[key]) || busy} nativeUnavailable={unavailable}
       onSaved={profile => recordProfile(caseKey, profile)} />}
   </>
 }

@@ -27,6 +27,7 @@ const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
 const REQUIRED_VARIABLES: [&str; 5] = ["x", "y", "u", "v", "isNaN"];
 pub(crate) static TECPLOT_JOB: Mutex<()> = Mutex::new(());
 static TECPLOT_PREVIEW: Mutex<Option<PreviewSession>> = Mutex::new(None);
+static TECPLOT_FIELD_PREVIEW: Mutex<Option<FieldPreviewSession>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -320,7 +321,7 @@ fn result_stage(case: &Path) -> Result<PathBuf, String> {
 struct RenderRequest<'a> {
     sources: &'a [PathBuf],
     output: &'a Path,
-    exe: &'a Path,
+    exe: Option<&'a Path>,
     settings: &'a RuntimeSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_ranges: Option<&'a Ranges>,
@@ -354,9 +355,12 @@ struct PreviewRequest {
     frame: usize,
     points: Vec<[f64; 2]>,
     direction: StreamDirection,
+    embedded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<[f64; 2]>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PreviewInfo {
     frame: usize,
@@ -367,6 +371,8 @@ struct PreviewInfo {
     invalid_seeds: Vec<usize>,
     range: [f64; 2],
     units: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    palette: Vec<[u8; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +389,70 @@ pub(crate) struct PreviewResult {
     picker_png: String,
     preview_png: String,
     template: PathBuf,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct StreamlineField {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    u: Vec<f64>,
+    v: Vec<f64>,
+    valid: Vec<bool>,
+}
+
+impl StreamlineField {
+    fn validate(&self) -> Result<(), String> {
+        let sized = self.x.len().checked_mul(self.y.len()).is_some_and(|size|
+            self.u.len() == size && self.v.len() == size && self.valid.len() == size);
+        let ordered = [&self.x, &self.y].into_iter().all(|axis|
+            axis.len() > 1 && axis.iter().all(|value| value.is_finite()) && axis.windows(2).all(|pair| pair[0] < pair[1]));
+        if !sized || !ordered || self.u.iter().chain(&self.v).any(|value| !value.is_finite()) {
+            return Err("速度场预览数据无效。".into());
+        }
+        Ok(())
+    }
+
+    fn has_valid_seed(&self, [x, y]: [f64; 2]) -> bool {
+        fn interval(axis: &[f64], coordinate: f64) -> Option<(usize, f64)> {
+            if !coordinate.is_finite() || coordinate <= axis[0] || coordinate >= *axis.last()? {
+                return None;
+            }
+            let index = axis.partition_point(|value| *value <= coordinate) - 1;
+            Some((index, (coordinate - axis[index]) / (axis[index + 1] - axis[index])))
+        }
+        let Some(((col, dx), (row, dy))) = interval(&self.x, x).zip(interval(&self.y, y)) else {
+            return false;
+        };
+        let base = row * self.x.len() + col;
+        let next = base + self.x.len();
+        if ![base, base + 1, next, next + 1].into_iter().all(|index| self.valid[index]) {
+            return false;
+        }
+        let interpolate = |values: &[f64]| (values[base] * (1.0 - dx) + values[base + 1] * dx) * (1.0 - dy)
+            + (values[next] * (1.0 - dx) + values[next + 1] * dx) * dy;
+        interpolate(&self.u) != 0.0 || interpolate(&self.v) != 0.0
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerFieldPreview {
+    preview: PreviewInfo,
+    field: StreamlineField,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FieldPreviewResult {
+    #[serde(flatten)]
+    preview: PreviewInfo,
+    picker_png: String,
+    field: StreamlineField,
+}
+
+struct FieldPreviewSession {
+    case: PathBuf,
+    input: PreviewInput,
+    result: FieldPreviewResult,
 }
 
 struct PreviewSession {
@@ -488,10 +558,21 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let cache = dunce::canonicalize(&cache).map_err(|error| error.to_string())?;
         let workspace = JobDirectory::create(&cache, &format!("tecplot-preview-{}", job_id()?))?;
         let output = workspace.0.join("output");
-        let preview_request = PreviewRequest { frame, points, direction };
-        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: &tools.exe, settings,
+        let range = {
+            let cache = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
+            if let Some(session) = cache.as_ref().filter(|session| session.case == folder) {
+                if session.input != input || session.result.preview.frame != frame {
+                    return Err("预览帧、DAT 或配置发生变化，请重新加载内置预览再对照。".into());
+                }
+                Some(session.result.preview.range)
+            } else {
+                None
+            }
+        };
+        let preview_request = PreviewRequest { frame, points, direction, embedded: false, range };
+        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: Some(&tools.exe), settings,
             shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
-        let rendered: WorkerPreview = invoke_worker(&tools, &workspace.0, &request, None)?;
+        let rendered: WorkerPreview = invoke_worker(&tools.python, &workspace.0, &request, None)?;
         let preview = rendered.preview;
         let picker_png = preview_image(&output.join("picker.png"), &output)?;
         let preview_png = preview_image(&output.join("preview.png"), &output)?;
@@ -507,18 +588,67 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
 }
 
 #[tauri::command]
+pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize) -> Result<FieldPreviewResult, String> {
+    let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
+    blocking(move || {
+        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再读取速度场。")?;
+        let root = experiment_root(&root)?;
+        let folder = selected_case(&root, &case)?;
+        let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let settings = &config.settings;
+        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        check_units(settings, Some(&dat))?;
+        let input = PreviewInput::read(settings, &dat)?;
+        let total = input.sources.len();
+        if !(1..=total).contains(&frame) {
+            return Err(format!("预览帧必须在 1–{total} 之间。"));
+        }
+        let mut cache_session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
+        let cached = cache_session.as_ref().filter(|session| session.case == folder && session.input == input);
+        if let Some(previous) = cached.filter(|session| session.result.preview.frame == frame) {
+            return Ok(previous.result.clone());
+        }
+        let preview_request = PreviewRequest { frame, points: Vec::new(), direction: StreamDirection::Both,
+            embedded: true, range: cached.map(|session| session.result.preview.range) };
+        fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+        let workspace = JobDirectory::create(&cache, &format!("tecplot-field-{}", job_id()?))?;
+        let output = workspace.0.join("output");
+        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: None, settings,
+            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
+        let rendered: WorkerFieldPreview = invoke_worker(&crate::builtin_python::executable()?, &workspace.0, &request, None)?;
+        rendered.field.validate()?;
+        let result = FieldPreviewResult { preview: rendered.preview, picker_png: preview_image(&output.join("picker.png"), &output)?,
+            field: rendered.field };
+        *cache_session = Some(FieldPreviewSession { case: folder, input, result: result.clone() });
+        Ok(result)
+    }).await
+}
+
+#[tauri::command]
 pub(crate) async fn save_tecplot_streamlines(root: String, case: String, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
     blocking(move || {
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
         if let Some(seeds) = &selection {
-            let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
-            let preview = session.as_ref().filter(|preview| preview.case == folder && preview.confirmed_selection.as_ref() == Some(seeds))
-                .ok_or("请先在当前工况预览这组流线起点，并修正所有无效点。")?;
+            validate_seed_points(&seeds.points)?;
             let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
             let dat = choose_dat(&dat_stage(&folder)?, None)?;
-            if preview.input != PreviewInput::read(&config.settings, &dat)? {
-                return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新预览流线起点。".into());
+            let input = PreviewInput::read(&config.settings, &dat)?;
+            let local = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
+            if let Some(session) = local.as_ref().filter(|session| session.case == folder) {
+                if session.input != input || session.result.preview.grid != seeds.grid || session.result.preview.units != seeds.units {
+                    return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
+                }
+                if seeds.points.is_empty() || !seeds.points.iter().all(|&point| session.result.field.has_valid_seed(point)) {
+                    return Err("请移除遮罩内、域外或零速的起点后重新保存。".into());
+                }
+            } else {
+                let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
+                let preview = session.as_ref().filter(|preview| preview.case == folder && preview.confirmed_selection.as_ref() == Some(seeds))
+                    .ok_or("请先加载当前工况的速度场，再保存流线起点。")?;
+                if preview.input != input {
+                    return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
+                }
             }
         }
         save_seed_profile(&folder, selection)
@@ -528,10 +658,16 @@ pub(crate) async fn save_tecplot_streamlines(root: String, case: String, selecti
 #[tauri::command]
 pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf) -> Result<(), String> {
     blocking(move || {
-        let folder = selected_case(&experiment_root(&root)?, &case)?;
+        let root = experiment_root(&root)?;
+        let folder = selected_case(&root, &case)?;
         let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
         let preview = session.as_ref().filter(|preview| preview.case == folder && preview.template == template)
             .ok_or("此 Tecplot 预览已失效，请重新生成。")?;
+        let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        if preview.input != PreviewInput::read(&config.settings, &dat)? {
+            return Err("DAT 或配置发生变化，请重新加载内置预览再打开 Tecplot。".into());
+        }
         preview_file(&preview.template, &preview.workspace.0, None)?;
         let exe = detect_tecplot().ok_or("未检测到 Tecplot 360。")?;
         Command::new(exe).arg(&preview.template).spawn().map_err(|error| format!("无法打开 Tecplot：{error}"))?;
@@ -539,7 +675,7 @@ pub(crate) async fn open_tecplot_preview(root: String, case: String, template: P
     }).await
 }
 
-fn invoke_worker<T: DeserializeOwned>(tools: &RenderTools, root: &Path, request: &RenderRequest<'_>, progress: Option<&Channel<RenderProgress>>) -> Result<T, String> {
+fn invoke_worker<T: DeserializeOwned>(python: &Path, root: &Path, request: &RenderRequest<'_>, progress: Option<&Channel<RenderProgress>>) -> Result<T, String> {
     let io_error = |error| format!("Tecplot 出图任务文件读写失败：{error}");
     fs::write(root.join(WORKER), include_bytes!("tecplot_worker.py")).map_err(io_error)?;
     fs::write(root.join(VORTICITY_STYLE), include_bytes!("tecplot_vorticity_pixel.sty")).map_err(io_error)?;
@@ -547,7 +683,7 @@ fn invoke_worker<T: DeserializeOwned>(tools: &RenderTools, root: &Path, request:
     fs::write(&request_file, serde_json::to_vec(request).map_err(|error| error.to_string())?).map_err(io_error)?;
     let stderr_path = root.join("stderr.log");
     let stderr = File::create(&stderr_path).map_err(io_error)?;
-    let mut child = hidden_command(&tools.python)
+    let mut child = hidden_command(python)
         .args(["-I", "-B", "-u", "-X", "utf8"])
         .arg(root.join(WORKER)).arg(request_file)
         .current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr)
@@ -621,9 +757,9 @@ pub(crate) async fn run_tecplot_case(
         let id = job_id()?;
         let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
         let output = scratch.0.join("output");
-        let request = RenderRequest { sources, output: &output, exe: &tools.exe, settings,
+        let request = RenderRequest { sources, output: &output, exe: Some(&tools.exe), settings,
             shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: None };
-        let rendered: RenderResult = invoke_worker(&tools, &scratch.0, &request, Some(&on_progress))?;
+        let rendered: RenderResult = invoke_worker(&tools.python, &scratch.0, &request, Some(&on_progress))?;
         let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
         if rendered.files == 0 || rendered.path != output || !directory_exists(&output)?
             || !fs::symlink_metadata(&rendered.template).is_ok_and(|meta| meta.is_file() && !is_link(&meta) && meta.len() > 0)
@@ -653,6 +789,21 @@ fn publish_render(output: &Path, results: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_field_validates_seeds_without_running_tecplot() {
+        let mut field = StreamlineField {
+            x: vec![0.0, 2.0, 4.0], y: vec![0.0, 2.0],
+            u: vec![1.0; 6], v: vec![0.0; 6], valid: vec![true; 6],
+        };
+        assert!(field.has_valid_seed([1.0, 1.0]));
+        assert!(!field.has_valid_seed([0.0, 1.0]));
+        field.valid[2] = false;
+        assert!(!field.has_valid_seed([3.0, 1.0]));
+        assert!(field.has_valid_seed([1.0, 1.0]));
+        field.u.fill(0.0);
+        assert!(!field.has_valid_seed([1.0, 1.0]));
+    }
 
     const FRAME: &str = concat!(
         "# conversion factor xy (px -> m): 1, conversion factor uv (px/frame -> m/s): 1\n",

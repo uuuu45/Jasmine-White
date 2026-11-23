@@ -33,6 +33,14 @@ SPEED_INPUT = ('x', 'y', 'u', 'v', 'isNaN')
 SPEED_VARIABLE = 'Velocity Magnitude'
 REQUIRED = {*SPEED_INPUT, 'magnitude', 'vorticity'}
 STREAM_DIRECTIONS = ('both', 'forward', 'reverse')
+SPEED_LEVEL_COUNT = 13
+# Tecplot 360 EX 2024 R1 Diverging - Blue/Red, sampled from a 13-level banded contour.
+SPEED_PALETTE = (
+    (33, 102, 172), (65, 133, 188), (98, 164, 204), (143, 192, 219),
+    (193, 220, 235), (221, 235, 242), (238, 243, 245), (248, 241, 236),
+    (251, 228, 214), (251, 207, 184), (244, 169, 136), (234, 129, 94),
+    (206, 77, 68), (178, 24, 43),
+)
 VORTICITY_MASK = 'vorticityIsNaN'
 GRADIENTS = {'vorticity', 'divergence', 'shear_rate', 'simple_strain'}
 STYLE = Path(__file__).with_name('tecplot_vorticity_pixel.sty')
@@ -330,15 +338,15 @@ def range_upper(values, mode):
     return float(np.quantile(values, .99) if mode == 'auto_robust' else values.max())
 
 
-def sample_instant_ranges(sources, first, products, units, calibration, mode, postprocess=None,
-                          reader=read_frame):
+def sample_instant_ranges(sources, prepared, products, units, calibration, mode, postprocess=None,
+                          reader=read_frame, prepared_index=0):
     positions = sample_positions(len(sources))
     total = len(positions)
     progress('sample', 0, total, f'抽样 {total}/{len(sources)} 帧计算瞬态色标。')
     peaks = {}
     for count, index in enumerate(positions, 1):
-        frame = first if index == 0 else reader(sources[index], units, calibration)
-        if index != 0 and postprocess:
+        frame = prepared if index == prepared_index else reader(sources[index], units, calibration)
+        if index != prepared_index and postprocess:
             frame = postprocess(frame)
         valid = frame.valid
         for product in products:
@@ -431,7 +439,7 @@ def speed_plot_commands(grid, limits, units, points, direction, zone=1):
     low, high = limits
     coordinate, velocity = ('px', 'px/frame') if units == 'pixel' else ('mm', 'mm/s')
     xmin, xmax, ymin, ymax = grid.bounds
-    levels = np.linspace(low, high, 13)
+    levels = np.linspace(low, high, SPEED_LEVEL_COUNT)
     return [
         '$!PLOTTYPE = CARTESIAN2D', f'$!ACTIVEFIELDMAPS = [{zone}]',
         '$!GLOBALTWODVECTOR UVAR=3 VVAR=4',
@@ -667,14 +675,10 @@ def write_picker(path, frame, grid, limits):
     row, col, dx, dy = grid.cells(x, y)
     valid = np.logical_and.reduce(grid.corners(frame.valid, row, col))
     values = grid.interpolate(np.where(frame.valid, frame.column(SPEED_VARIABLE), limits[0]), row, col, dx, dy)
-    # This raster covers only the data domain. Tecplot draws the separate finished preview.
-    colors = np.asarray([(33, 102, 172), (67, 147, 195), (146, 197, 222), (209, 229, 240),
-                         (247, 247, 247), (253, 219, 199), (244, 165, 130), (214, 96, 77), (178, 24, 43)])
-    bands = (np.clip((values - limits[0]) / (limits[1] - limits[0]), 0, 1) * 12).astype(int)
-    palette = np.column_stack([np.interp(np.linspace(0, 1, 13), np.linspace(0, 1, len(colors)), color)
-                               for color in colors.T]).astype(np.uint8)
-    image = palette[bands]
-    image[~valid] = (236, 238, 242)
+    levels = np.linspace(*limits, SPEED_LEVEL_COUNT)
+    bands = np.searchsorted(levels, values, side='right')
+    image = np.asarray(SPEED_PALETTE, dtype=np.uint8)[bands]
+    image[~valid] = (255, 255, 255)
     Image.fromarray(image).save(path)
 
 
@@ -868,23 +872,29 @@ def build_speed_layout(exe, output, frame, grid, limits, units, points, directio
             publish_png(stage / 'preview.png', output.parent / 'preview.png', width)
 
 
-def speed_preview(exe, output, sources, frame, preview, limits, units, calibration, timeout, custom):
-    index = integer(preview, 'frame', 1, maximum=len(sources))
-    source = sources[index - 1]
-    if index != 1:
-        frame = read_speed_frame(source, units, calibration)
+def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom):
     grid = SpeedGrid.from_frame(frame, units)
+    details = {
+        'frame': index + 1, 'total': len(sources), 'source': sources[index].name, 'bounds': grid.bounds,
+        'grid': grid.key, 'invalidSeeds': [], 'range': limits, 'units': units, 'palette': SPEED_PALETTE,
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    write_picker(output / 'picker.png', frame, grid, limits)
+    if preview.get('embedded') is True:
+        valid = frame.valid
+        field = dict(x=grid.x.tolist(), y=grid.y.tolist(), valid=grid.rows(valid).ravel().tolist())
+        for component in ('u', 'v'):
+            field[component] = grid.rows(np.where(valid, frame.column(component), 0)).ravel().tolist()
+        return dict(path=str(output), files=1, preview=details, field=field)
+
     points = seed_points(preview.get('points', []))
     direction = seed_direction(preview)
     invalid = grid.invalid_seeds(frame, points)
     selected = [point for i, point in enumerate(points) if i not in invalid]
     layout = output / 'preview.lpk'
     build_speed_layout(exe, layout, frame, grid, limits, units, selected, direction, 960, timeout, custom)
-    write_picker(output / 'picker.png', frame, grid, limits)
-    return dict(path=str(output), files=2, template=str(layout), preview={
-        'frame': index, 'total': len(sources), 'source': source.name, 'bounds': grid.bounds,
-        'grid': grid.key, 'invalidSeeds': invalid, 'range': limits, 'units': units,
-    })
+    details['invalidSeeds'] = invalid
+    return dict(path=str(output), files=2, template=str(layout), preview=details)
 
 
 def build_speed_zones(exe, output, frames, speed, limits, timeout):
@@ -929,30 +939,42 @@ def build_speed_zones(exe, output, frames, speed, limits, timeout):
 def execute_speed(request):
     settings = request['settings']
     output = Path(request['output']).absolute()
-    exe = Path(request['exe'])
     limit = integer(settings, 'limit', 0, 0)
     sources = [Path(path) for path in request['sources']][:limit or None]
     units = settings.get('units', 'pixel')
     if units not in ('pixel', 'physical'):
         raise ValueError('未知的 Tecplot 单位。')
-    if not sources or not exe.is_file():
+    preview = request.get('preview')
+    embedded = preview is not None and preview.get('embedded') is True
+    exe = Path(request['exe']) if request.get('exe') else None
+    if not sources:
+        raise ValueError('Tecplot 预览与出图需要有效的 DAT 输入。')
+    if not embedded and (exe is None or not exe.is_file()):
         raise ValueError('Tecplot 出图需要有效的 DAT 输入和 tec360.exe。')
     calibration = read_calibration(settings.get('calibration')) if units == 'physical' else None
-    first = read_speed_frame(sources[0], units, calibration)
+    index = 0 if preview is None else integer(preview, 'frame', 1, maximum=len(sources)) - 1
+    first = read_speed_frame(sources[index], units, calibration)
     timeout = integer(settings, 'timeoutSeconds', 600)
     use_shared = settings.get('scaleMode') == 'shared'
     mode = 'manual' if use_shared else settings.get('instantRangeMode', 'auto_robust')
-    if mode == 'manual':
+    cached_range = preview.get('range') if preview is not None else None
+    if cached_range is not None:
+        if (not isinstance(cached_range, list) or len(cached_range) != 2
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in cached_range)
+                or not 0 <= cached_range[0] < cached_range[1]):
+            raise ValueError('速度预览缓存的色标范围无效。')
+        ranges = {'speed': tuple(cached_range)}
+    elif mode == 'manual':
         ranges = get_ranges(settings, request.get('sharedRanges') if use_shared else None, ['speed'], units)
     elif mode in ('auto_robust', 'auto_full'):
-        ranges = sample_instant_ranges(sources, first, ['speed'], units, calibration, mode, reader=read_speed_frame)
+        ranges = sample_instant_ranges(sources, first, ['speed'], units, calibration, mode,
+                                       reader=read_speed_frame, prepared_index=index)
     else:
         raise ValueError('未知的 Tecplot 色标方式。')
     custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')
     custom = Path(custom) if custom else None
-    preview = request.get('preview')
     if preview is not None:
-        return speed_preview(exe, output, sources, first, preview, ranges['speed'], units, calibration, timeout, custom)
+        return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom)
 
     stored = settings.get('streamlineSeeds') or {}
     points = seed_points(stored.get('points', []))
