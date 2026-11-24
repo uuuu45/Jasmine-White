@@ -28,10 +28,12 @@ export function samplePhaseTiming(timing: PhaseTiming | undefined, { completed, 
   return { ...timing, latestAt: now, completed }
 }
 
-export function phaseRemainingSeconds(timing?: PhaseTiming): number | undefined {
-  if (!timing) return undefined
+export function phaseRemainingSeconds(timing?: PhaseTiming, now = timing?.latestAt): number | undefined {
+  if (!timing || now === undefined) return undefined
   const elapsed = (timing.latestAt - timing.firstAt) / 1000
   const processed = timing.completed - timing.firstCompleted
   if (elapsed < 2 || processed < 2) return undefined
-  return Math.ceil((timing.total - timing.completed) * elapsed / processed)
+  const secondsSinceSample = Math.max(0, now - timing.latestAt) / 1000
+  const remaining = Math.ceil((timing.total - timing.completed) * elapsed / processed - secondsSinceSample)
+  return remaining > 0 ? remaining : undefined
 }

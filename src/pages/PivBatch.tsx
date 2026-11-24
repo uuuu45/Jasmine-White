@@ -183,10 +183,13 @@ function TaskMonitor({ job, item, status, now, root, visible, images, settings, 
   const analysisPhase = job?.activePhase
   const stage = analysisPhase ? displayPhase(analysisPhase) : undefined
   const progress = stage ? displayProgress(job, stage) : undefined
-  const work = analysisPhase ? job?.steps[analysisPhase] : undefined
-  const showRemaining = !inTecplot && job?.status === 'running' && work && !work.skipped
+  const tecplotProgress = job?.tecplotProgress
+  const work = inTecplot ? (tecplotProgress?.phase === 'render' ? tecplotProgress : undefined)
+    : analysisPhase ? job?.steps[analysisPhase] : undefined
+  const pivTiming = analysisPhase ? job?.phaseTiming?.[analysisPhase] : undefined
+  const showRemaining = job?.status === 'running' && work && (!('skipped' in work) || !work.skipped)
     && work.total > 1 && work.completed < work.total
-  const remaining = showRemaining && analysisPhase ? phaseRemainingSeconds(job.phaseTiming?.[analysisPhase]) : undefined
+  const remaining = showRemaining ? (inTecplot ? phaseRemainingSeconds(job.tecplotTiming, now) : phaseRemainingSeconds(pivTiming)) : undefined
   const elapsed = (job?.elapsed ?? 0) + (job?.started === undefined ? 0 : (now - job.started) / 1000)
   const stages = casePhases(job, settings.background !== 'off', !engine.python)
   const percent = inTecplot ? job?.tecplot ? 100 : tecplotPercent(job?.tecplotProgress)
@@ -202,7 +205,7 @@ function TaskMonitor({ job, item, status, now, root, visible, images, settings, 
           {!inTecplot && job?.status === 'running' && progress && progress.total > 0 && ` · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()}`}
           {inTecplot && job?.status === 'running' && job.tecplotProgress && job.tecplotProgress.total > 0
             && ` · ${job.tecplotProgress.completed.toLocaleString()} / ${job.tecplotProgress.total.toLocaleString()}`}
-          {showRemaining && <span className="piv-run-eta"> · {stage === 'validation' && engine.python ? '当前校核步骤' : ''}预计剩余 {remaining === undefined ? '估算中…' : duration(remaining)}</span>}</span>
+          {showRemaining && <span className="piv-run-eta"> · {!inTecplot && stage === 'validation' && engine.python ? '当前校核步骤' : ''}预计剩余 {remaining === undefined ? '估算中…' : duration(remaining)}</span>}</span>
         {job?.status && job.status !== 'waiting' && <time>已用时 {duration(elapsed)}</time>}
       </div>
       <PhaseProgress percent={percent} label="工况总进度" />

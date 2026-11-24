@@ -89,6 +89,7 @@ const stageLabels: Record<string, string> = {
   prepare: '准备出图数据',
   template: '准备 LPK 模板',
   render: '正在批量出图',
+  zones: '正在打包多区布局',
   publish: '已保存出图文件',
   done: '准备发布出图文件',
 }
@@ -100,7 +101,7 @@ export function tecplotStageLabel(progress?: TecplotProgress) {
 export function tecplotPercent(progress?: TecplotProgress) {
   if (progress?.phase === 'publish') return 100
   if (progress?.phase === 'done') return 99
-  if (progress?.phase !== 'render' || progress.total < 1) return 0
+  if (!progress || progress.total < 1 || (progress.phase !== 'render' && progress.phase !== 'zones')) return 0
   return Math.min(99, Math.floor(100 * progress.completed / progress.total))
 }
 
