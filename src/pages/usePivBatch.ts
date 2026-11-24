@@ -34,6 +34,7 @@ export type BatchJob = Input & {
   datPath?: string
   datCount?: number
   tecplotProgress?: TecplotProgress
+  tecplotTiming?: PhaseTiming
   tecplotDetails?: TecplotDetails
   tecplotRanges?: TecplotRanges
   tecplot?: TecplotResult
@@ -103,6 +104,7 @@ function restoreJob(job: BatchJob): BatchJob {
     status: invalidImages ? 'error' : interrupted ? saved ? 'paused' : 'error' : job.status,
     started: interrupted ? undefined : job.started,
     phaseTiming: undefined,
+    tecplotTiming: undefined,
     activePhase: job.activePhase && Object.hasOwn(phaseLabels, job.activePhase) ? job.activePhase : undefined,
     steps: Object.fromEntries(Object.entries(job.steps ?? {}).filter(([phase]) => Object.hasOwn(phaseLabels, phase))),
   }
@@ -129,7 +131,7 @@ function restore(): History {
 function persist(history: History) {
   try {
     const saved = Object.fromEntries(Object.entries(history)
-      .map(([root, entry]) => [root, { ...entry, jobs: entry.jobs.map(job => ({ ...job, preview: undefined, phaseTiming: undefined, log: job.log.slice(-200) })) }]))
+      .map(([root, entry]) => [root, { ...entry, jobs: entry.jobs.map(job => ({ ...job, preview: undefined, phaseTiming: undefined, tecplotTiming: undefined, log: job.log.slice(-200) })) }]))
     localStorage.setItem(storageKey, JSON.stringify(saved))
   } catch { /* The per-case checkpoint remains on disk. */ }
 }
@@ -231,7 +233,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
         async function runTecplot(datPath: string, datCount: number) {
           current.current = { ...job, stage: 'tecplot', datPath, datCount }
           update(id, previous => ({ ...previous, stage: 'tecplot', datPath, datCount,
-            tecplotDetails: undefined, tecplotProgress: undefined, tecplotRanges: undefined }), true)
+            tecplotDetails: undefined, tecplotProgress: undefined, tecplotTiming: undefined, tecplotRanges: undefined }), true)
           const [readiness] = await inspectWorkbenchCases(root, [name])
           if (readiness?.tecplotSeedIssue) {
             const message = readiness.tecplotSeedIssue
@@ -241,7 +243,9 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
             return
           }
           const result = await renderTecplotCase(root, name, datPath, ({ details, ranges, ...progress }) => {
+            const receivedAt = Date.now()
             update(id, previous => ({ ...previous, tecplotProgress: progress,
+              tecplotTiming: progress.phase === 'render' ? samplePhaseTiming(previous.tecplotTiming, progress, receivedAt) : undefined,
               tecplotDetails: details ?? previous.tecplotDetails,
               tecplotRanges: ranges ?? previous.tecplotRanges,
               log: progress.message ? [...previous.log, ...timestamped(progress.message)] : previous.log,

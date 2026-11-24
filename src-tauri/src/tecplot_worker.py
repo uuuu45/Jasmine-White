@@ -1034,7 +1034,7 @@ def execute_speed(request):
 
         files += render_all(chunks, workers, render, 1)
     if native_zones:
-        progress('render', len(frames) if files else 0, len(frames), '打包 Tecplot 多区布局。')
+        progress('zones', len(frames) if files else 0, len(frames), '打包 Tecplot 多区布局。')
         files += build_speed_zones(exe, output / 'native_zones', frames, speed, ranges['speed'], timeout)
     index = []
     for number, source, _ in frames:
@@ -1043,9 +1043,8 @@ def execute_speed(request):
             item['skippedSeeds'] = speed.skipped[number]
         index.append(item)
     (output / 'frame_index.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    if speed.skipped:
-        progress('render', len(frames), len(frames), f'{len(speed.skipped)} 帧自动跳过了无法生成流线的起点。')
-    progress('done', len(frames), len(frames))
+    skipped_message = f'{len(speed.skipped)} 帧自动跳过了无法生成流线的起点。' if speed.skipped else None
+    progress('done', len(frames), len(frames), skipped_message)
     return dict(path=str(output), files=files, template=str(template))
 
 
