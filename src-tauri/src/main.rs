@@ -18,17 +18,25 @@ mod tecplot_config;
 mod toolchain;
 mod video;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+
 fn main() {
     let mut context = tauri::generate_context!();
     let build_profile = local_build_webview_dir();
-    if build_profile.is_some() {
-        if let Some(window) = context
-            .config_mut()
-            .app
-            .windows
-            .iter_mut()
-            .find(|window| window.label == "main")
-        {
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "main")
+    {
+        // Show the window only after Tauri has attached the close handler.
+        window.visible = false;
+        if build_profile.is_some() {
             window.create = false;
         }
     }
@@ -39,7 +47,7 @@ fn main() {
         .plugin(plugins::python_preprocessing::init())
         .plugin(plugins::python_piv_preview::init())
         .setup(move |app| {
-            if let Some(directory) = build_profile {
+            let window = if let Some(directory) = build_profile {
                 let window = app
                     .config()
                     .app
@@ -49,8 +57,11 @@ fn main() {
                     .ok_or("main window configuration is missing")?;
                 tauri::WebviewWindowBuilder::from_config(app, window)?
                     .data_directory(directory)
-                    .build()?;
-            }
+                    .build()?
+            } else {
+                app.get_webview_window("main").ok_or("main window is missing")?
+            };
+            window.show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -95,22 +106,46 @@ fn main() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let Ok(_tecplot) = tecplot_batch::TECPLOT_JOB.try_lock() else {
+                if window.label() == "main" {
                     api.prevent_close();
-                    return;
-                };
-                if piv_checkpoint::pause_for_close().unwrap_or(false) {
-                    api.prevent_close();
-                    let window = window.clone();
-                    std::thread::spawn(move || {
-                        piv_checkpoint::wait_for_pause();
-                        let _ = window.destroy();
-                    });
+                    confirm_exit(window);
                 }
             }
         })
         .run(context)
         .expect("failed to launch Jasmine White");
+}
+
+fn confirm_exit(window: &tauri::Window) {
+    if EXIT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let window = window.clone();
+    window.dialog().message("确定要退出 Jasmine White 吗？")
+        .title("确认退出")
+        .parent(&window)
+        .buttons(MessageDialogButtons::OkCancelCustom("确认退出".into(), "取消".into()))
+        .show(move |confirmed| {
+            if !confirmed {
+                EXIT_PENDING.store(false, Ordering::Release);
+            } else if let Err(error) = close_workstation(&window) {
+                window.dialog().message(error)
+                    .title("暂时无法退出")
+                    .parent(&window)
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| EXIT_PENDING.store(false, Ordering::Release));
+            }
+        });
+}
+
+fn close_workstation(window: &tauri::Window) -> Result<(), String> {
+    let _tecplot = tecplot_batch::TECPLOT_JOB.try_lock()
+        .map_err(|_| "Tecplot 正在处理任务，请等待完成后再退出。")?;
+    if piv_checkpoint::pause_for_close().map_err(|error| format!("无法保存 PIV 断点：{error}"))? {
+        // The native dialog callback runs off the UI thread.
+        piv_checkpoint::wait_for_pause();
+    }
+    window.destroy().map_err(|error| error.to_string())
 }
 
 fn local_build_webview_dir() -> Option<std::path::PathBuf> {
