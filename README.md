@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.2.0`，采用 Tauri 2、React、TypeScript 和 Rust。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.2.1`，采用 Tauri 2、React、TypeScript 和 Rust。
 
 ## 当前可用功能
 
@@ -44,7 +44,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
 | Tecplot 速度流线图与布局 | `03_result/Tecplot_01/01_speed_streamlines/` 下的 `png_<宽度>px/frame_00001.png`、`png_high_<宽度>px/frame_00001.png` 或 `lpk/frame_00001.lpk`。 |
 | Tecplot 模板与瞬态帧索引 | `template/speed_pixel.lpk` 或 `template/speed_physical.lpk`，`frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
-| Tecplot 多 zone 布局 | 可选 `native_zones/speed_zones.lpk`，从 `Animate → Zones` 导出。若有帧跳过部分种子，同目录的 `export_speed_zones.mcr` 可逐帧重新添加有效种子并导出。 |
+| Tecplot 多 zone 布局 | 可选 `native_zones/speed_zones.lpk`，每帧 DAT 对应一个 zone，可在 Tecplot 的 `Animate → Zones` 播放或导出。有起点被跳过时，同目录的 `export_speed_zones.mcr` 可按帧重建有效流线并导出。 |
 | H.264 MP4 | 原图视频用 `raw_<工况>.mp4`，Tecplot 视频用 `tecplot_<工况>_<图种>_<分辨率>.mp4`。同名时追加 `_02`、`_03` 等短序号。默认保存到实验的 `01_raw_videos/` 或 `02_tecplot_videos/`，也可以选择其他输出目录。 |
 
 Tecplot 瞬态按 DAT 顺序从 1 编号，跨并行分块连续。批次按 `Tecplot_01`、`Tecplot_02` 命名。历史批次仍可查看和转视频。预处理与校核缓存保存在任务工作区供运行与恢复，成功发布后删除中间数据，保留用于核验和重试的任务记录，Windows 默认隐藏断点目录。

@@ -195,7 +195,7 @@ export function TecplotStreamlineEditor({ root, name, units, caseSelection, expe
     }
   }, [root, name, frame, disabled, canPreview, reload])
 
-  const canSave = !locked && matchesFrame && Boolean(traces.result && points.length && !issue && !invalid.length)
+  const canSave = !locked && matchesFrame && points.length > 0 && !issue
 
   async function saveSelection(global: boolean, clear = false) {
     if (locked || (!clear && !canSave)) return
@@ -311,7 +311,7 @@ export function TecplotStreamlineEditor({ root, name, units, caseSelection, expe
     </label>
     {issue && <small role="alert">{issue}</small>}
     {traces.error && <small role="alert">{traces.error}</small>}
-    {invalid.length > 0 && <small role="alert">起点 {invalid.map(index => index + 1).join('、')} 在当前帧无法生成流线，请调整坐标。</small>}
+    {matchesFrame && invalid.length > 0 && <small role="status">当前帧自动跳过 {invalid.length} 个无法生成流线的起点。</small>}
     {(unitsChanged || gridChanged) && <small role="status">单位、网格或校准与已保存起点不同。请按当前 {coordinateUnit} 坐标检查起点位置，再次保存以确认。</small>}
     <div className="tecplot-seed-actions">
       <button type="button" className="button primary" disabled={!canSave}
