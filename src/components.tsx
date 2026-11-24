@@ -60,7 +60,7 @@ export function Action({ children, primary, danger, icon: Icon }: {
 export function Actions({ children, hint = '操作将在业务接入后可用', className = '' }: {
   children: ReactNode; hint?: ReactNode; className?: string
 }) {
-  return <div className={`actions ${className}`}><small>{hint}</small><div className="row">{children}</div></div>
+  return <div className={`actions ${className}`}>{hint != null && <small>{hint}</small>}<div className="row">{children}</div></div>
 }
 
 export function Tabs<T extends string>({ items, value, onChange, label }: {

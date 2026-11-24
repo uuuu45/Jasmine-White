@@ -14,7 +14,7 @@ use tauri::{ipc::Channel, AppHandle, Manager};
 use crate::{
     conditions::{blocking, case_directories, experiment_root, extension},
     experiment::{directory_exists, is_link, publish_export, stage_name, RESULTS_STAGE},
-    piv_batch::{configuration, dat_stage},
+    piv_batch::{configuration, dat_stage, Progress},
     piv_dat::{frame_number, nested_id, published_marker},
     piv_tecplot_preview,
     pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
@@ -237,7 +237,9 @@ pub(crate) struct PivPreviewReady {
 }
 
 #[tauri::command]
-pub(crate) async fn prepare_tecplot_piv_preview(root: String, case: String, preprocessing: Settings) -> Result<PivPreviewReady, String> {
+pub(crate) async fn prepare_tecplot_piv_preview(
+    root: String, case: String, preprocessing: Settings, on_progress: Channel<Progress>,
+) -> Result<PivPreviewReady, String> {
     blocking(move || {
         let _preview = piv_tecplot_preview::PREVIEW_JOB.try_lock().map_err(|_| "已有 MATLAB 预览正在生成。")?;
         let _piv = PIV_JOB.try_lock().map_err(|_| "请等待当前 PIVlab 任务完成后再生成预览。")?;
@@ -246,7 +248,9 @@ pub(crate) async fn prepare_tecplot_piv_preview(root: String, case: String, prep
         if let Ok(formal) = choose_dat(&dat_stage(&folder)?, None) {
             return Ok(PivPreviewReady { frames: formal.files.len(), matlab_preview: false });
         }
-        let path = piv_tecplot_preview::generate(&root, &case, &preprocessing, |path| read_batch(path, true).is_ok())?;
+        let path = piv_tecplot_preview::generate(&root, &case, &preprocessing, |path| read_batch(path, true).is_ok(), |progress| {
+            let _ = on_progress.send(progress);
+        })?;
         let preview = read_batch(&path, true)?;
         Ok(PivPreviewReady { frames: preview.files.len(), matlab_preview: true })
     }).await

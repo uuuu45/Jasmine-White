@@ -277,7 +277,7 @@ export function Conditions({ model }: { model: ReturnType<typeof useConditions> 
       </Panel>
     </div>
 
-    <Actions hint={snapshot ? '仅清理所选工况中不含文件或链接的目录' : '读取实验目录后可管理工况'}>
+    <Actions hint={null}>
       <button className="button danger" type="button" disabled={!model.desktop || !selected.size || Boolean(busy) || model.path.trim() !== snapshot?.root}
         onClick={model.requestCleanup}><Trash2 size={16} aria-hidden="true" />删除所选空工况</button>
     </Actions>

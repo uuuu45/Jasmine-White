@@ -39,7 +39,7 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    fn new(phase: &str, completed: usize, total: usize) -> Self {
+    pub(crate) fn new(phase: &str, completed: usize, total: usize) -> Self {
         Self { phase: phase.into(), completed, total, elapsed_seconds: 0.0, skipped: false,
             configuration: None, output_path: None, message: None }
     }

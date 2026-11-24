@@ -2,7 +2,6 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { LogOut, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import jasmineFlower from './assets/jasmine-flower.png'
 import './styles/exit-dialog.css'
 
 export function ExitDialog() {
@@ -60,16 +59,12 @@ export function ExitDialog() {
   return <dialog className="exit-dialog" ref={dialog} aria-labelledby="exit-question"
     onCancel={event => { event.preventDefault(); cancel() }}>
     <header className="exit-dialog-header">
-      <span className="exit-dialog-brand"><img src={jasmineFlower} width={23} height={23} alt="" /></span>
-      <strong>Jasmine White</strong>
+      <span className="exit-dialog-icon"><LogOut size={21} strokeWidth={1.7} aria-hidden="true" /></span>
+      <h2 id="exit-question">确定要退出 Jasmine White 吗？</h2>
       <button className="exit-dialog-close" type="button" aria-label="关闭" aria-disabled={pending} onClick={cancel}>
         <X size={18} strokeWidth={1.7} aria-hidden="true" />
       </button>
     </header>
-    <div className="exit-dialog-body">
-      <span className="exit-dialog-icon"><LogOut size={26} strokeWidth={1.7} aria-hidden="true" /></span>
-      <h2 id="exit-question">确定要退出 Jasmine White 吗？</h2>
-    </div>
     {error && <p className="exit-dialog-error" role="alert">{error}</p>}
     <footer className="exit-dialog-actions">
       <button ref={cancelButton} type="button" aria-disabled={pending} onClick={cancel}>取消</button>

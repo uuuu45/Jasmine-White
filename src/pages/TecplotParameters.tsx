@@ -1,7 +1,9 @@
 import { useEffect, useId, useMemo, useState } from 'react'
-import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { CircleAlert, CircleCheck, FolderOpen, RotateCcw, Save } from 'lucide-react'
 import { Actions, Panel, Tabs, Toggle } from '../components'
+import type { AnalysisPhase, AnalysisProgress, BatchEvent } from '../plugins/python-piv-preview'
+import { phaseLabels, stepPercent, type BatchJob } from './usePivBatch'
 import type { Condition } from './useConditions'
 import type { Preprocessing } from './usePivlab'
 import { TecplotStreamlineEditor } from './TecplotStreamlineEditor'
@@ -23,6 +25,20 @@ type Calibration = {
   warnings: string[]
 }
 type Inspection = { issues: string[]; calibration: Calibration | null }
+type PreviewStep = Pick<AnalysisProgress, 'completed' | 'total'> & { phase: AnalysisPhase }
+
+function PreviewProgress({ status, starting, step }: { status: string; starting: string; step?: PreviewStep }) {
+  const label = step ? phaseLabels[step.phase] : starting
+  const percent = step && stepPercent(step)
+  return <div className="tecplot-preview-progress">
+    <small role="status">{status}</small>
+    <div className="tecplot-preview-progress-label">
+      <small>{label}</small>
+      {step && <small>{step.completed} / {step.total} · {percent}%</small>}
+    </div>
+    <progress aria-label={label} value={percent} max={100} />
+  </div>
+}
 
 function PathInput({ id, label, value, kind, placeholder, onChange, onError }: {
   id?: string; label: string; value: string; kind: PathKind; placeholder: string
@@ -103,9 +119,9 @@ function validate(settings: TecplotSettings, range: [Numeric, Numeric]) {
   return ''
 }
 
-export function TecplotParameters({ root, cases, unavailable, active, preprocessing, batchBusy, previewUnavailable }: {
+export function TecplotParameters({ root, cases, unavailable, active, preprocessing, batchBusy, runningBatch, previewUnavailable }: {
   root: string; cases: Condition[]; unavailable: string; active: boolean
-  preprocessing: Preprocessing; batchBusy: boolean; previewUnavailable: string
+  preprocessing: Preprocessing; batchBusy: boolean; runningBatch?: BatchJob; previewUnavailable: string
 }) {
   const [caseModeRoot, setCaseModeRoot] = useState<string>()
   const global = caseModeRoot !== root
@@ -129,8 +145,10 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
   const [busy, setBusy] = useState(false)
   const [selection, setSelection] = useState<{ root: string; names: string[] }>()
-  const [generation, setGeneration] = useState<{ root: string; pending: boolean; text: string; errors: string[] }>()
+  const [generation, setGeneration] = useState<{ root: string; pending: boolean; text: string; errors: string[]; step?: PreviewStep }>()
   const generating = generation?.pending === true
+  const batchPhase = runningBatch?.activePhase
+  const batchStep = batchPhase && runningBatch?.steps[batchPhase]
   const selected = selection?.root === root ? selection.names : []
   const previewCases = cases.filter(item => item.frames >= 2 && !item.dat)
   const requestedCases = previewCases.filter(item => selected.includes(item.name))
@@ -269,10 +287,17 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     const errors: string[] = []
     const results: string[] = []
     for (const [index, item] of requestedCases.entries()) {
-      setGeneration({ root, pending: true, text: `MATLAB 预览 ${index + 1}/${requestedCases.length} · ${item.name}`, errors: [...errors] })
+      const text = `MATLAB 预览 ${index + 1}/${requestedCases.length} · ${item.name}`
+      setGeneration({ root, pending: true, text, errors: [...errors] })
+      const onProgress = new Channel<BatchEvent>()
+      onProgress.onmessage = step => {
+        if (!('completed' in step) || step.skipped || !step.total || !Object.hasOwn(phaseLabels, step.phase)) return
+        setGeneration(previous => previous?.root === root && previous.pending && previous.text === text
+          ? { ...previous, step } : previous)
+      }
       try {
         const result = await invoke<{ frames: number; matlabPreview: boolean }>('prepare_tecplot_piv_preview', {
-          root, case: item.name, preprocessing,
+          root, case: item.name, preprocessing, onProgress,
         })
         results.push(`${item.name} · ${result.frames} 帧${result.matlabPreview ? '预览' : '正式'} DAT`)
       } catch (error) {
@@ -329,7 +354,6 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
           <div><dt>DAT 来源</dt><dd title={current?.path}>{grid?.matlabPreview ? 'MATLAB 预览 DAT'
             : current?.dat || grid ? '正式 DAT' : '待加载预览 DAT'}</dd></div>
         </dl>
-        <small>{global ? '全局参数及起点供未单独设置的工况继承。' : '更改只保存到选中的工况。'}</small>
       </Panel>
 
       <Panel title="Tecplot 设置" className="tecplot-panel tecplot-center">
@@ -403,7 +427,6 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
         </div>
         <Toggle checked={draft.saveLpk} onChange={saveLpk => update({ saveLpk })}>逐帧保存 LPK</Toggle>
         <Toggle checked={draft.nativeZones} onChange={nativeZones => update({ nativeZones })}>生成 Tecplot 多 zone 布局</Toggle>
-        <small>将当前工况的各帧放进一个 LPK 文件，每帧一个 zone。可在 Tecplot 中用 Animate → Zones 播放或导出。只用 PNG 转视频时可关闭。</small>
         {draft.nativeZones && <small>如果生成了 export_speed_zones.mcr，可用它逐帧重建流线并导出视频。</small>}
       </Panel>
     </div>
@@ -431,7 +454,13 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
         {generating ? '正在生成…' : '生成前 10 帧预览 DAT'}
       </button>
       {previewUnavailable && <small>{previewUnavailable}</small>}
-      {generation?.root === root && generation.text && <small role="status">{generation.text}</small>}
+      {generation?.root === root && generating
+        ? <PreviewProgress status={generation.text} starting="正在准备预览 DAT" step={generation.step} />
+        : batchBusy && previewCases.length > 0 && <PreviewProgress
+          status={runningBatch ? `等待 PIVlab 任务完成 · ${runningBatch.name}` : '等待当前批处理完成'}
+          starting="预览 DAT 暂未开始"
+          step={batchPhase && batchStep && !batchStep.skipped && batchStep.total > 0 ? { ...batchStep, phase: batchPhase } : undefined} />}
+      {generation?.root === root && !generating && generation.text && <small role="status">{generation.text}</small>}
       {generation?.root === root && generation.errors.length > 0 && <ul role="alert">
         {generation.errors.map(error => <li key={error}>{error}</li>)}
       </ul>}
