@@ -163,3 +163,7 @@
   overflow: auto;
   margin-bottom: 10px;
 }
+.tecplot-preview-progress { display: grid; gap: 6px; padding-block: 4px; }
+.tecplot-preview-progress-label { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.tecplot-preview-progress-label small:last-child { font-variant-numeric: tabular-nums; }
+.tecplot-preview-progress progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); }

@@ -6,6 +6,7 @@ import { PivCalculation } from './PivCalculation'
 import { PivPreprocessing } from './PivPreprocessing'
 import { TecplotParameters } from './TecplotParameters'
 import { defaults, type PreprocessingModel } from './usePivlab'
+import type { BatchJob } from './usePivBatch'
 import type { useConditions } from './useConditions'
 import type { Toolchain } from './useToolchain'
 
@@ -13,8 +14,9 @@ const tools = ['PIVlab', 'Tecplot'] as const
 const views = ['图像与预处理', 'ROI 与 Mask', '计算与校验'] as const
 type View = typeof views[number]
 
-export function Parameters({ root, toolchain, model, conditions, batchBusy, previewEnabled, trialEnabled }: {
+export function Parameters({ root, toolchain, model, conditions, batchBusy, runningBatch, previewEnabled, trialEnabled }: {
   root: string; toolchain: Toolchain; model: PreprocessingModel; conditions: ReturnType<typeof useConditions>; batchBusy: boolean; previewEnabled: boolean; trialEnabled: boolean
+  runningBatch?: BatchJob
 }) {
   const snapshot = conditions.snapshot?.root === root ? conditions.snapshot : null
   const cases = snapshot?.cases ?? []
@@ -67,7 +69,7 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
     </div>
     {tecplotOpened && <div className="tab-content" hidden={tool !== 'Tecplot'}>
       <TecplotParameters root={root} cases={cases} unavailable={tecMissing} active={tool === 'Tecplot'}
-        preprocessing={model.configuration?.settings ?? defaults} batchBusy={batchBusy}
+        preprocessing={model.configuration?.settings ?? defaults} batchBusy={batchBusy} runningBatch={runningBatch}
         previewUnavailable={matlabUnavailable || model.configurationError
           || (model.configuration === undefined || model.saving ? '正在读取预处理参数。' : '')} />
     </div>}

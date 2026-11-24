@@ -91,15 +91,6 @@ small { color: var(--muted); font-size: 12px; }
   font-weight: 650;
 }
 
-.sidebar-foot {
-  margin: auto 16px 0;
-  padding: 16px 3px;
-  border-top: 1px solid var(--nav-line);
-  color: var(--nav-muted);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
 .topbar, .statusbar {
   min-width: 0;
   display: flex;
@@ -135,7 +126,6 @@ small { color: var(--muted); font-size: 12px; }
   border-radius: 50%;
   background: var(--good);
 }
-.sidebar-foot .status-dot { background: var(--nav-accent); }
 
 .workspace-background-layer {
   grid-area: 2 / 2 / 3 / 3;
@@ -150,6 +140,7 @@ small { color: var(--muted); font-size: 12px; }
   position: absolute;
   inset-inline-end: clamp(12px, 3.5vw, 54px);
   bottom: calc(58px + var(--background-offset));
+  translate: var(--background-horizontal-offset) 0;
   width: min(43%, 450px);
   height: min(58%, 420px);
   container-type: size;
@@ -192,7 +183,6 @@ small { color: var(--muted); font-size: 12px; }
 .page-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .page-icon { width: 44px; height: 44px; color: var(--accent); background: var(--accent-wash); border: 1px solid var(--line); }
 .page-heading h1 { font-size: 25px; font-weight: 650; line-height: 1.28; }
-.page-heading p { color: var(--muted); font-size: 13px; margin-top: 3px; }
 
 .context {
   display: flex;
@@ -409,7 +399,6 @@ td { padding: 0; }
   text-align: left;
 }
 .theme-options button[aria-pressed='true'] { background: var(--accent-wash); border-color: var(--accent); }
-.theme-options small { display: block; }
 .swatch { display: flex; overflow: hidden; height: 30px; width: 37px; border-radius: 4px; flex-shrink: 0; border: 1px solid var(--line); }
 .swatch i { flex: 1; }
 .swatch-C { --swatch-a: #1d2738; --swatch-b: #f3f6fb; --swatch-c: #477bd1; }
@@ -420,10 +409,9 @@ td { padding: 0; }
 .swatch i:last-child { background: var(--swatch-c); }
 .background-gallery {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 156px));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 120px), 156px));
   gap: 12px;
   width: 100%;
-  max-width: 660px;
   min-inline-size: 0;
   margin: 0;
   padding: 0;
@@ -448,14 +436,16 @@ td { padding: 0; }
   align-items: end;
   height: 88px;
 }
-.background-option > span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; padding: 4px 9px; background: var(--panel); }
-.background-option svg { color: var(--accent); }
+.background-option > span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 6px; padding: 4px 9px; background: var(--panel); }
+.background-option-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.background-option svg { color: var(--accent); flex: none; }
 .background-gallery:disabled { opacity: .6; }
 .background-gallery:disabled .background-option { cursor: not-allowed; }
 .background-opacity { max-width: 324px; }
 .background-opacity span { display: flex; justify-content: space-between; gap: 12px; }
 .background-opacity input { width: 100%; margin-inline: 0; }
 .background-import-error { color: var(--danger); }
+.background-rename input { width: min(100%, 240px); }
 .background-placement {
   display: grid;
   gap: 10px;
@@ -480,7 +470,7 @@ td { padding: 0; }
 @media (max-width: 980px) {
   :root { --sidebar-width: 65px; }
   .brand { min-height: 68px; padding: 11px; }
-  .brand > strong, .nav-title, .nav-group button span, .sidebar-foot { display: none; }
+  .brand > strong, .nav-title, .nav-group button span { display: none; }
   .nav-group { padding: 0 8px; margin-bottom: 13px; }
   .nav-group button { justify-content: center; padding-inline: 0; }
   .parameters-layout { grid-template-columns: minmax(155px, 1fr) minmax(0, 2fr); }
@@ -507,7 +497,6 @@ td { padding: 0; }
   .brand { min-height: 65px; padding-block: 10px; }
   .nav-group { margin-bottom: 12px; }
   .nav-group button { min-height: 36px; }
-  .sidebar-foot { padding-block: 8px; }
   .workspace { row-gap: 12px; padding-block: 12px 0; }
   .actions { padding-block: 8px; }
   .canvas-surface { min-height: clamp(190px, 42vh, 270px); }

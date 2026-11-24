@@ -94,9 +94,9 @@ function TaskOutput({ result, sessions, tecplot, datPath, datCount }: Pick<Batch
   </dl> : '暂无输出文件'}</div>
 }
 
-function CurrentFlow({ job, name, mode, plan, background, matlabVectors, busy, cancelling, pausing }: {
+function CurrentFlow({ job, name, mode, plan, background, matlabVectors, cancelling, pausing }: {
   job?: BatchJob; name?: string; mode: WorkbenchMode; plan?: CasePlan; background: boolean
-  matlabVectors: boolean; busy: boolean; cancelling: boolean; pausing: boolean
+  matlabVectors: boolean; cancelling: boolean; pausing: boolean
 }) {
   const inTecplot = job?.stage === 'tecplot'
   const alreadyHasDat = inTecplot || plan?.stage === 'tecplot'
@@ -108,6 +108,8 @@ function CurrentFlow({ job, name, mode, plan, background, matlabVectors, busy, c
   const description = job?.result && job.result.format !== 'dat' ? '已保存 MAT 结果'
     : alreadyHasDat ? '已有可用的 PIVlab DAT'
       : job?.activePhase && job.status !== 'done' ? displayLabel(displayPhase(job.activePhase)) : '图像预处理 · 矢量计算 · 校核 · 导出 DAT'
+  const note = pausing ? '正在保存断点' : cancelling ? '当前工况结束后取消剩余队列'
+    : job?.status === 'paused' || job?.status === 'error' && job.recovered ? '可从断点继续' : ''
   return <section className="panel piv-run-flow" aria-labelledby="piv-run-flow-title">
     <h2 id="piv-run-flow-title">当前工况执行流程</h2>
     <div className="piv-run-flowline">
@@ -143,9 +145,7 @@ function CurrentFlow({ job, name, mode, plan, background, matlabVectors, busy, c
         </div>
       </div>
     </div>
-    <div className="piv-run-flow-note"><Info size={14} aria-hidden="true" />
-      {pausing ? '正在保存断点' : job?.status === 'paused' || job?.status === 'error' && job.recovered ? '可从断点继续' : cancelling ? '当前工况结束后取消剩余队列' : busy ? '当前工况结束后继续下一工况' : '所选工况按队列顺序执行'}
-    </div>
+    {note && <div className="piv-run-flow-note"><Info size={14} aria-hidden="true" />{note}</div>}
   </section>
 }
 
@@ -396,7 +396,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
                 : selectedCases.length && !runnableCases.length ? '所选工况已完成，如需重新计算请先重置进度。'
                   : plannedPiv.some(item => storedJob(item)?.status === 'error') ? '失败工况将从可用断点继续。'
                     : mode !== 'piv' && !currentReadiness ? '正在检查工况 DAT 和 Tecplot 设置…'
-                      : '点击名称查看可运行阶段，勾选工况加入队列。'))
+                      : ''))
   function choose(names: string[], checked: boolean) {
     setSelected(previous => {
       const result = new Set(previous)
@@ -454,7 +454,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
     <CurrentFlow job={flowJob} name={flowJob?.name ?? inspectedName} background={background}
       mode={flowJob?.mode ?? mode} plan={flowJob && flowJob.name !== inspectedName ? casePlans.get(flowJob.name) : monitoredPlan}
       matlabVectors={!flowEngine.python}
-      busy={model.busy && !!running} cancelling={model.cancelling && !!running} pausing={model.pausing} />
+      cancelling={model.cancelling && !!running} pausing={model.pausing} />
     <div className="piv-run-layout">
       <Panel title="工况队列" icon={Layers3} className="piv-run-queue">
         <div className="piv-run-filters">
@@ -523,7 +523,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
         <button type="button" className="button danger" disabled={model.resetting || model.cancelling || model.pausing || !model.pendingJobs.length}
           onClick={model.cancelRemaining}><XCircle size={16} aria-hidden="true" />取消剩余队列</button>
       </div>
-      <small className="piv-run-action-hint" role="status"><Info size={15} aria-hidden="true" />{hint}</small>
+      {hint && <small className="piv-run-action-hint" role="status"><Info size={15} aria-hidden="true" />{hint}</small>}
     </div>
     {resetCase && <dialog className="panel case-dialog" ref={resetDialog} aria-labelledby="piv-reset-heading"
       onCancel={event => { event.preventDefault(); if (!model.resetting) setResetCase(null) }}>

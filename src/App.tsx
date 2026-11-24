@@ -22,18 +22,18 @@ import { pythonPivPreview } from './plugins/python-piv-preview'
 import { pythonPreprocessing } from './plugins/python-preprocessing'
 import { themes, type Theme } from './themes'
 import {
-  defaultBackgroundPlacement, readWorkspaceBackground, saveWorkspaceBackground, workspacePortraits, type WorkspacePortrait,
+  defaultBackgroundPlacement, readWorkspaceBackground, saveWorkspaceBackground, workspacePortraits, type CustomPortrait,
 } from './workspaceBackground'
-import { readCustomPortrait } from './workspacePortraitFile'
+import { readCustomPortraits } from './workspacePortraitFile'
 
 const modules = [
-  { id: 'experiment', label: '实验准备', description: '配置实验目录与工况生成参数', icon: FlaskConical },
-  { id: 'conditions', label: '工况管理', description: '查看实验工况、采集信息与处理状态', icon: Layers3 },
-  { id: 'parameters', label: '参数配置', description: '配置 PIVlab 分析与 Tecplot 出图', icon: SlidersHorizontal },
-  { id: 'run', label: '运行工作站', description: '按工况串行处理', icon: Gauge },
-  { id: 'video', label: '图像转视频', description: '选择图片序列并配置视频导出', icon: Clapperboard },
-  { id: 'archive', label: '归档清理', description: '核对 DAT 文件、结果图与可释放空间', icon: Archive },
-  { id: 'settings', label: '设置', description: '管理工作站外观、插件与工具链', icon: Settings2 },
+  { id: 'experiment', label: '实验准备', icon: FlaskConical },
+  { id: 'conditions', label: '工况管理', icon: Layers3 },
+  { id: 'parameters', label: '参数配置', icon: SlidersHorizontal },
+  { id: 'run', label: '运行工作站', icon: Gauge },
+  { id: 'video', label: '图像转视频', icon: Clapperboard },
+  { id: 'archive', label: '归档清理', icon: Archive },
+  { id: 'settings', label: '设置', icon: Settings2 },
 ] as const
 
 type Module = typeof modules[number]
@@ -53,17 +53,17 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
   }, [restorePlugins])
   const [theme, setTheme] = useState<Theme>('E')
   const [background, setBackground] = useState(readWorkspaceBackground)
-  const [customPortrait, setCustomPortrait] = useState<WorkspacePortrait | null>(null)
+  const [customPortraits, setCustomPortraits] = useState<CustomPortrait[]>([])
   useEffect(() => {
     let active = true
-    void readCustomPortrait().then(saved => {
-      if (active) setCustomPortrait(current => current ?? saved)
+    void readCustomPortraits().then(saved => {
+      if (active) setCustomPortraits(current => [...saved.filter(item => !current.some(portrait => portrait.id === item.id)), ...current])
     }, () => { /* Built-in portraits stay available. */ })
     return () => { active = false }
   }, [])
   useEffect(() => saveWorkspaceBackground(background), [background])
   const showBackground = background.enabled && background.opacity > 0
-  const portraits = customPortrait ? [...workspacePortraits, customPortrait] : workspacePortraits
+  const portraits = [...workspacePortraits, ...customPortraits]
   const portrait = portraits.find(option => option.id === background.portrait) ?? workspacePortraits[0]
   const placement = background.placements[portrait.id] ?? defaultBackgroundPlacement
   const experiment = useExperimentPreparation()
@@ -83,13 +83,13 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
     setTheme(next)
   }
 
-  function selectImportedPortrait(next: WorkspacePortrait) {
-    setCustomPortrait(next)
-    setBackground(current => ({
-      ...current,
-      portrait: next.id,
-      placements: { ...current.placements, [next.id]: defaultBackgroundPlacement },
-    }))
+  function addImportedPortraits(imported: CustomPortrait[]) {
+    setCustomPortraits(current => [...current.filter(item => !imported.some(portrait => portrait.id === item.id)), ...imported])
+    setBackground(current => ({ ...current, portrait: imported[imported.length - 1].id }))
+  }
+
+  function updatePortraitName(next: CustomPortrait) {
+    setCustomPortraits(current => current.map(item => item.id === next.id ? next : item))
   }
 
   function navigate(item: Module) {
@@ -115,7 +115,6 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       </nav>
       {plugins.entries.map(({ id, enabled, sidebar: Sidebar }) => enabled && Sidebar &&
         <Suspense key={id} fallback={null}><Sidebar /></Suspense>)}
-      <div className="sidebar-foot"><span className="status-dot" />界面原型</div>
     </aside>
 
     <header className="topbar">
@@ -134,6 +133,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
     {showBackground && <div className="workspace-background-layer" aria-hidden="true">
       <div className="workspace-background" data-align={placement.alignment} style={{
         opacity: background.opacity / 100,
+        '--background-horizontal-offset': `${placement.horizontalOffset}px`,
         '--background-offset': `${placement.offset}px`,
       } as CSSProperties}>
         <PortraitArtwork portrait={portrait} placement={placement} />
@@ -144,16 +144,19 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       hidden={item.id !== current.id} data-portrait={showBackground || undefined}>
       <div className="page-heading">
         <span className="page-icon"><item.icon size={23} strokeWidth={1.65} aria-hidden="true" /></span>
-        <div><h1>{item.label}</h1><p>{item.description}</p></div>
+        <h1>{item.label}</h1>
       </div>
       {item.id === 'experiment' && <Experiment model={experiment} />}
       {item.id === 'conditions' && <Conditions model={conditions} />}
-      {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions} batchBusy={batch.busy} previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
+      {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions}
+        batchBusy={batch.busy} runningBatch={batch.jobs.find(job => job.status === 'running' && job.stage !== 'tecplot')}
+        previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
       {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
       {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} />}
       {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} background={background}
-        portraits={portraits} selectedPortrait={portrait.id} changeBackground={setBackground} onImport={selectImportedPortrait}
+        portraits={portraits} selectedPortrait={portrait.id} changeBackground={setBackground}
+        onImport={addImportedPortraits} onRename={updatePortraitName}
         plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
     </main>)}
 

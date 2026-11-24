@@ -4,7 +4,7 @@ import { CircleCheck, Palette, Puzzle, RotateCw, Search, Wrench } from 'lucide-r
 import { Actions, Panel, Tabs } from '../components'
 import type { PluginManager } from '../plugins/usePlugins'
 import { themes, type Theme } from '../themes'
-import type { PortraitId, WorkspaceBackground, WorkspacePortrait } from '../workspaceBackground'
+import type { CustomPortrait, PortraitId, WorkspaceBackground, WorkspacePortrait } from '../workspaceBackground'
 import '../styles/plugin-settings.css'
 
 import { BackgroundSettings } from './BackgroundSettings'
@@ -67,10 +67,11 @@ function PluginSettings({ plugins, restartingBlocked }: { plugins: PluginManager
   </section>
 }
 
-export function Settings({ theme, applyTheme, background, portraits, selectedPortrait, changeBackground, onImport, plugins, toolchain, restartingBlocked, openPlugins }: {
+export function Settings({ theme, applyTheme, background, portraits, selectedPortrait, changeBackground, onImport, onRename, plugins, toolchain, restartingBlocked, openPlugins }: {
   theme: Theme; applyTheme: (value: Theme) => void
   background: WorkspaceBackground; changeBackground: (value: WorkspaceBackground) => void
-  portraits: readonly WorkspacePortrait[]; selectedPortrait: PortraitId; onImport: (portrait: WorkspacePortrait) => void
+  portraits: readonly WorkspacePortrait[]; selectedPortrait: PortraitId
+  onImport: (portraits: CustomPortrait[]) => void; onRename: (portrait: CustomPortrait) => void
   plugins: PluginManager; toolchain: Toolchain; restartingBlocked: boolean; openPlugins: boolean
 }) {
   const [tab, setTab] = useState<typeof settings[number]>(openPlugins ? '插件管理' : '背景设置')
@@ -83,13 +84,13 @@ export function Settings({ theme, applyTheme, background, portraits, selectedPor
           {themes.map(option => <button key={option.id} type="button" aria-pressed={theme === option.id}
             onClick={() => applyTheme(option.id)}>
             <span className={`swatch swatch-${option.id}`} aria-hidden="true"><i /><i /><i /></span>
-            <span><strong>{option.id} · {option.label}</strong><small>{option.english}</small></span>
+            <strong>{option.id} · {option.label}</strong>
           </button>)}
         </div>
       </Panel>
       <BackgroundSettings background={background} portraits={portraits} selected={selectedPortrait}
-        changeBackground={changeBackground} onImport={onImport} />
-      <Actions hint="修改即时生效"><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button></Actions>
+        changeBackground={changeBackground} onImport={onImport} onRename={onRename} />
+      <Actions hint={null}><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button></Actions>
     </> : tab === '插件管理' ? <PluginSettings plugins={plugins} restartingBlocked={restartingBlocked} /> : <ToolchainSettings model={toolchain} />}
   </>
 }

@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.6.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.8.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -134,8 +134,8 @@ Windows 应用与 NSIS 安装程序使用用户选定的青色重绘图标。鼠
 
 界面侧栏的品牌标志取自胸针上的白茉莉花。[透明 PNG](src/assets/jasmine-flower.png)
 
-「设置 → 背景设置 → 背景图库」可选白茉莉、卷轴、双人立绘，也可导入一张本地 PNG、JPG 或 WebP（最大 20 MB）。默认以 38% 不透明度在工作区右下角显示白茉莉。
+「设置 → 背景设置 → 背景图库」内置红巾旧梦、罄竹难书和苦命鸳鸯，也可批量导入本地 PNG、JPG 或 WebP（每张最大 20 MB）。导入的图片可分别重命名。默认以 38% 不透明度在工作区右下角显示红巾旧梦。
 
-每张图可分别设置左右镜像、上下翻转、左或右对齐，以及上下偏移。对齐以 PNG 等图片的可见内容为准，偏移正值上移、负值下移。「恢复默认位置」将选中图片放回右下角，偏移归零。图片、摆放、开关与不透明度即时生效并在重启后恢复。
+每张图可分别设置左右镜像、上下翻转、水平对齐和两个方向的偏移。偏移范围均为 ±400 px，正值向右或向上。「恢复默认位置」将选中图片放回右下角，两个偏移量归零。图片、摆放、开关与不透明度即时生效并在重启后恢复。
 
 归档页的蛇形图标来自 Microsoft，调整了图标尺寸和颜色，按 CC BY 4.0 使用。[VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)

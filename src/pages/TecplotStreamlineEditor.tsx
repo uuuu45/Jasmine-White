@@ -318,15 +318,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
     {edited && <small role="status">起点修改随{global ? '全局' : '单工况'}配置保存。</small>}
     {!edited && gridChanged && <small role="status">当前速度场的网格与已保存起点的网格不同。</small>}
     {!edited && savedSeeds && savedSeeds.units !== units && <small role="status">已保存起点的坐标单位与当前配置不同。</small>}
-    <small>{disabled ? '请检查上方配置后生成预览。' : !canPreview
-      ? `请输入 ${preview ? `1–${preview.total} 之间的` : '大于或等于 1 的'}整数帧号。`
-      : preview && !matchesFrame ? '帧号更改后自动加载。'
-      : preview ? '点击图中有效区域添加起点。'
-        : '读取速度云图后，可直接在图上点选起点。'}</small>
-    {comparison && <small>两种渲染使用同一速度场和种子。积分细节和箭头位置可能略有差异。</small>}
+    {!disabled && !canPreview && <small>请输入 {preview ? `1–${preview.total} 之间的` : '大于或等于 1 的'}整数帧号。</small>}
     {message && <small role={message.error ? 'alert' : 'status'}>{message.text}</small>}
-    <details className="tecplot-details"><summary>Tecplot 内手动加流线</summary>
-      <small>在左侧 Plot 面板打开 Streamtraces，使用旁边的 Add Streamtrace 工具点选起点。要把坐标带回批处理，请先用 Scripting → Record Macro 开始录制，再单击逐点添加并导入保存的 .mcr。</small>
-    </details>
   </Panel>
 }

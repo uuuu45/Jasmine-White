@@ -104,7 +104,9 @@ pub(crate) fn cached(root: &str, case: &str, settings: &Settings) -> Result<Opti
     Ok(preview.complete()?.then_some(preview.destination))
 }
 
-pub(crate) fn generate(root: &str, case: &str, settings: &Settings, validate: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+pub(crate) fn generate(
+    root: &str, case: &str, settings: &Settings, validate: impl Fn(&Path) -> bool, mut report: impl FnMut(Progress),
+) -> Result<PathBuf, String> {
     let preview = Preview::read(root, case, settings)?;
     let stage = preview.cache.parent().ok_or("无法读取 PIVlab 阶段目录。")?;
     for path in [stage, &preview.cache] {
@@ -121,14 +123,14 @@ pub(crate) fn generate(root: &str, case: &str, settings: &Settings, validate: im
         "analysis": preview.calculation, "analysisImages": preview.names.len(), "preprocessing": settings,
         "tecplotPreview": true, "validationWorkers": 1,
     });
-    run_matlab_reporting::<Progress>(&job.0, &request, |_| {})?;
+    run_matlab_reporting(&job.0, &request, &mut report)?;
     validate_matlab_summary(&job.0, preview.names.len(), preview.stride)?;
     if Preview::read(root, case, settings)?.destination != preview.destination {
         return Err("原图或 PIV 配置在计算期间发生变化，请重新生成预览 DAT。".into());
     }
     let engines = RunEngines { preprocessing: Engine::Matlab, vectors: Engine::Matlab };
     let staged = piv_dat::export(&job.0, &job.0.join("dat"), &batch_id(None)?, &preview.names, preview.stride,
-        None, engines, |_, _| {})?.ok_or("未生成预览 DAT。")?;
+        None, engines, |done, total| report(Progress::new("export", done, total)))?.ok_or("未生成预览 DAT。")?;
     if directory_exists(&preview.destination)? {
         fs::rename(&preview.destination, preview.cache.join(format!("invalid-{}", job_id()?)))
             .map_err(|error| error.to_string())?;
