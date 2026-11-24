@@ -10,11 +10,11 @@ export function PortraitArtwork({ portrait, placement }: { portrait: PortraitIma
     transform: placement ? `scale(${placement.mirror ? -1 : 1}, ${placement.flip ? -1 : 1})` : undefined,
   } as CSSProperties
 
-  return <div className="portrait-artwork" style={style} aria-hidden="true">
+  return <span className="portrait-artwork" style={style} aria-hidden="true">
     <img src={portrait.image} alt="" draggable={false} style={{
       width: `${100 * portrait.size[0] / width}%`,
       left: `${-100 * left / width}%`,
       top: `${-100 * top / height}%`,
     }} />
-  </div>
+  </span>
 }

@@ -155,6 +155,7 @@ small { color: var(--muted); font-size: 12px; }
 }
 
 .portrait-artwork {
+  display: block;
   position: relative;
   overflow: hidden;
   width: min(100cqw, calc(100cqh * var(--artwork-ratio)));
@@ -418,17 +419,17 @@ td { padding: 0; }
   border: 0;
 }
 .background-option {
-  position: relative;
   display: grid;
+  min-width: 0;
+  padding: 0;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--well);
+  text-align: left;
   cursor: pointer;
 }
-.background-option:has(:checked) { border-color: var(--accent); }
-.background-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
-.background-option input { position: absolute; opacity: 0; }
+.background-option[aria-pressed='true'] { border-color: var(--accent); }
 .background-thumbnail {
   container-type: size;
   display: grid;
@@ -436,7 +437,7 @@ td { padding: 0; }
   align-items: end;
   height: 88px;
 }
-.background-option > span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 6px; padding: 4px 9px; background: var(--panel); }
+.background-option-label { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 6px; padding: 4px 9px; background: var(--panel); }
 .background-option-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .background-option svg { color: var(--accent); flex: none; }
 .background-gallery:disabled { opacity: .6; }

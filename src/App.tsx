@@ -85,7 +85,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
 
   function addImportedPortraits(imported: CustomPortrait[]) {
     setCustomPortraits(current => [...current.filter(item => !imported.some(portrait => portrait.id === item.id)), ...imported])
-    setBackground(current => ({ ...current, portrait: imported[imported.length - 1].id }))
+    setBackground(current => ({ ...current, portrait: imported[imported.length - 1].id, enabled: true }))
   }
 
   function updatePortraitName(next: CustomPortrait) {
