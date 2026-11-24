@@ -9,7 +9,7 @@ type Sequence = { folder: string; label: string; format: string; fingerprint: st
 type Config = { captureFps: string; fps: string; start: string; limit: string; sample: boolean; duration: string }
 type Request = {
   root: string; source: Source; folder: string; format: string; fingerprint: string; frames: number
-  start: number; limit: number; captureFps: number; fps: number; duration?: number; output: string; encoder: string
+  start: number; limit: number; captureFps?: number; fps: number; duration?: number; output: string; encoder: string
 }
 type Exported = { path: string; frames: number; seconds: number }
 type State = 'waiting' | 'running' | 'done' | 'error'
@@ -37,7 +37,7 @@ function estimated(frames: number, config: Config): number {
   const limit = Number(config.limit)
   const fps = Number(config.fps)
   if (!(Number.isInteger(start) && start > 0 && start <= frames && Number.isInteger(limit) && limit >= 0
-    && Number.isFinite(fps) && fps > 0 && Number.isFinite(Number(config.captureFps)) && Number(config.captureFps) > 0)) return 0
+    && Number.isFinite(fps) && fps > 0)) return 0
   const available = frames-start+1
   const count = limit === 0 ? available : Math.min(available,limit)
   if (!config.sample) return count
@@ -88,11 +88,13 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   const sequences = listing?.key === listingKey ? listing.sequences : []
   const selectedItems = sequences.filter(item => selected.has(sequenceKey(item)))
   const count = selectedItems.reduce((total,item) => total + estimated(item.frames,config),0)
-  const valid = selectedItems.length > 0 && selectedItems.every(item => estimated(item.frames, config) > 0)
-  const sourceDuration = valid ? selectedItems.reduce((total,item) => {
+  const captureFps = source === 'raw' ? Number(config.captureFps) : undefined
+  const captureValid = captureFps === undefined || (Number.isFinite(captureFps) && captureFps > 0)
+  const valid = captureValid && selectedItems.length > 0 && selectedItems.every(item => estimated(item.frames, config) > 0)
+  const sourceDuration = valid && captureFps !== undefined ? selectedItems.reduce((total,item) => {
     const available = item.frames-Number(config.start)+1
     return total + (Number(config.limit) === 0 ? available : Math.min(available,Number(config.limit)))
-  },0)/Number(config.captureFps) : undefined
+  },0)/captureFps : undefined
   const current = jobs.find(item => item.status === 'running')
   const done = jobs.filter(item => item.status === 'done').length
   const waiting = jobs.filter(item => item.status === 'waiting').length
@@ -134,7 +136,7 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
       const fps = Number(config.fps)
       return { id:stamp+'-'+index, name:item.label,total,completed:0,seconds:total/fps,status:'waiting',
         request:{root:input,source,folder:item.folder,format:item.format,fingerprint:item.fingerprint,frames:item.frames,
-          start:Number(config.start),limit:Number(config.limit),fps,captureFps:Number(config.captureFps),
+          start:Number(config.start),limit:Number(config.limit),fps,captureFps,
           duration:config.sample ? Number(config.duration) : undefined,output,encoder:ffmpeg} }
     })
     setJobs(previous => [...previous,...additions])
@@ -191,7 +193,10 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
       return next
     })
   }
-  const errorHint = !valid && selectedItems.length ? '检查采集 FPS、起始序号和目标时长。' : ''
+  let errorHint = ''
+  if (selectedItems.length && !valid) {
+    errorHint = captureValid ? '检查播放 FPS、帧范围和目标时长。' : '请填写 RAW 原图的实际采集 FPS。'
+  }
 
   return <>
     <div className="summary video-metrics">{metrics.map(({label,value,icon:Icon,kind}) => <div className="metric" data-kind={kind} key={kind}>
@@ -232,8 +237,8 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
       </Panel>
       <Panel title="导出参数设置" className="video-settings">
         <div className="video-field-grid">
-          <label className="field"><span>源图采集 FPS</span><input type="number" min="0.001" step="any" value={config.captureFps}
-            onChange={event => setNumber('captureFps',event.target.value)} required /></label>
+          {source === 'raw' && <label className="field"><span>源图采集 FPS</span><input type="number" min="0.001" step="any" value={config.captureFps}
+            onChange={event => setNumber('captureFps',event.target.value)} required /></label>}
           <label className="field"><span>视频播放 FPS</span><input type="number" min="0.001" step="any" value={config.fps}
             onChange={event => setNumber('fps',event.target.value)} /></label>
           <label className="field"><span>起始序号</span><input type="number" min="1" step="1" value={config.start}
