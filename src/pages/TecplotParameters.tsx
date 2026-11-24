@@ -313,8 +313,8 @@ export function TecplotParameters({ root, cases, unavailable }: {
         </div>
         <Toggle checked={draft.saveLpk} onChange={saveLpk => update({ saveLpk })}>逐帧保存 LPK</Toggle>
         <Toggle checked={draft.nativeZones} onChange={nativeZones => update({ nativeZones })}>生成 Tecplot 多 zone 布局</Toggle>
-        <small>{draft.nativeZones ? '打开多 zone 布局后选择 Animate → Zones → Step by Number，再点击胶片图标。若目录中生成了 export_speed_zones.mcr，可用它按帧重建流线并导出。'
-          : 'PNG 序列可在「图像转视频」中导出 MP4。'}</small>
+        <small>将当前工况的各帧放进一个 LPK 文件，每帧一个 zone。可在 Tecplot 中用 Animate → Zones 播放或导出。只用 PNG 转视频时可关闭。</small>
+        {draft.nativeZones && <small>如果生成了 export_speed_zones.mcr，可用它逐帧重建流线并导出视频。</small>}
       </Panel>
     </div>
 

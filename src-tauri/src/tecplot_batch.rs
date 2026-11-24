@@ -412,27 +412,6 @@ impl StreamlineField {
         }
         Ok(())
     }
-
-    fn has_valid_seed(&self, [x, y]: [f64; 2]) -> bool {
-        fn interval(axis: &[f64], coordinate: f64) -> Option<(usize, f64)> {
-            if !coordinate.is_finite() || coordinate <= axis[0] || coordinate >= *axis.last()? {
-                return None;
-            }
-            let index = axis.partition_point(|value| *value <= coordinate) - 1;
-            Some((index, (coordinate - axis[index]) / (axis[index + 1] - axis[index])))
-        }
-        let Some(((col, dx), (row, dy))) = interval(&self.x, x).zip(interval(&self.y, y)) else {
-            return false;
-        };
-        let base = row * self.x.len() + col;
-        let next = base + self.x.len();
-        if ![base, base + 1, next, next + 1].into_iter().all(|index| self.valid[index]) {
-            return false;
-        }
-        let interpolate = |values: &[f64]| (values[base] * (1.0 - dx) + values[base + 1] * dx) * (1.0 - dy)
-            + (values[next] * (1.0 - dx) + values[next + 1] * dx) * dy;
-        interpolate(&self.u) != 0.0 || interpolate(&self.v) != 0.0
-    }
 }
 
 #[derive(Deserialize)]
@@ -583,7 +562,7 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let preview_png = preview_image(&output.join("preview.png"), &output)?;
         let template = rendered.template;
         preview_file(&template, &output, None)?;
-        let confirmed_selection = (preview.invalid_seeds.is_empty() && !preview_request.points.is_empty()).then(|| StreamlineSeeds {
+        let confirmed_selection = (!preview_request.points.is_empty()).then(|| StreamlineSeeds {
             units: preview.units.clone(), grid: preview.grid.clone(), points: preview_request.points, direction,
         });
         let mut session = TECPLOT_PREVIEW.lock().map_err(|_| "无法保存 Tecplot 预览状态。")?;
@@ -636,6 +615,9 @@ pub(crate) async fn save_tecplot_streamlines(root: String, case: String, global:
         let folder = selected_case(&root, &case)?;
         if let Some(seeds) = &selection {
             validate_seed_points(&seeds.points)?;
+            if seeds.points.is_empty() {
+                return Err("请至少填写一个流线起点。".into());
+            }
             let experiment = experiment_profile(&root)?;
             let config = effective_speed_settings(&folder, experiment.as_ref())?;
             let dat = choose_dat(&dat_stage(&folder)?, None)?;
@@ -644,9 +626,6 @@ pub(crate) async fn save_tecplot_streamlines(root: String, case: String, global:
             if let Some(session) = local.as_ref().filter(|session| session.case == folder) {
                 if session.input != input || session.result.preview.grid != seeds.grid || session.result.preview.units != seeds.units {
                     return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
-                }
-                if seeds.points.is_empty() || !seeds.points.iter().all(|&point| session.result.field.has_valid_seed(point)) {
-                    return Err("请移除遮罩内、域外或零速的起点后重新保存。".into());
                 }
             } else {
                 let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
@@ -796,21 +775,6 @@ fn publish_render(output: &Path, results: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn local_field_validates_seeds_without_running_tecplot() {
-        let mut field = StreamlineField {
-            x: vec![0.0, 2.0, 4.0], y: vec![0.0, 2.0],
-            u: vec![1.0; 6], v: vec![0.0; 6], valid: vec![true; 6],
-        };
-        assert!(field.has_valid_seed([1.0, 1.0]));
-        assert!(!field.has_valid_seed([0.0, 1.0]));
-        field.valid[2] = false;
-        assert!(!field.has_valid_seed([3.0, 1.0]));
-        assert!(field.has_valid_seed([1.0, 1.0]));
-        field.u.fill(0.0);
-        assert!(!field.has_valid_seed([1.0, 1.0]));
-    }
 
     const FRAME: &str = concat!(
         "# conversion factor xy (px -> m): 1, conversion factor uv (px/frame -> m/s): 1\n",

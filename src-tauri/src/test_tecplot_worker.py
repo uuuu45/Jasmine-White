@@ -215,9 +215,14 @@ class SpeedWorkflowTest(unittest.TestCase):
         self.assertEqual(index[1]['skippedSeeds'], [0])
         self.assertEqual(sum(cmd.startswith('$!STREAMTRACE ADD') for cmd in macros[-1]), 1)
 
-    def test_all_confirmed_seeds_invalid_identifies_the_frame(self):
-        with self.assertRaisesRegex(ValueError, r'第 2 帧 输入_2.dat.*\[\[0.5, 0.5\]\]'):
-            self.render(blocked=True, points=[[0.5, 0.5]])
+    def test_frame_without_valid_seeds_keeps_its_cloud_and_zone(self):
+        result, files, macros, index = self.render(settings={'nativeZones': True}, blocked=True, points=[[0.5, 0.5]])
+        self.assertEqual(result['files'], 4)
+        self.assertIn('01_speed_streamlines/png_640px/frame_00002.png', files)
+        self.assertIn('native_zones/speed_zones.lpk', files)
+        self.assertIn('native_zones/export_speed_zones.mcr', files)
+        self.assertEqual([frame.get('skippedSeeds') for frame in index], [None, [0]])
+        self.assertIn('$!STREAMTRACELAYERS SHOW=NO', macros[-2])
 
     def test_native_zone_package_includes_frame_specific_export_macro_when_seeds_change(self):
         result, files, _, _ = self.render(settings={'nativeZones': True}, blocked=True)

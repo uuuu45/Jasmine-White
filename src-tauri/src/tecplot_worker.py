@@ -872,8 +872,6 @@ class SpeedRendering:
         if grid.key != self.grid_key:
             raise ValueError(f'第 {index} 帧 {source.name} 的网格、单位或校准已变更，请重新预览并确认流线起点。')
         invalid = grid.invalid_seeds(frame, self.points)
-        if len(invalid) == len(self.points):
-            raise ValueError(f'第 {index} 帧 {source.name} 的流线起点全部无效：{self.points}。请重新预览并调整起点。')
         if invalid:
             self.skipped[index] = invalid
         return frame, grid, [point for i, point in enumerate(self.points) if i not in invalid]
@@ -1046,7 +1044,7 @@ def execute_speed(request):
         index.append(item)
     (output / 'frame_index.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     if speed.skipped:
-        progress('render', len(frames), len(frames), f'{len(speed.skipped)} 帧跳过了部分位于遮罩、域外或零速的起点。')
+        progress('render', len(frames), len(frames), f'{len(speed.skipped)} 帧自动跳过了无法生成流线的起点。')
     progress('done', len(frames), len(frames))
     return dict(path=str(output), files=files, template=str(template))
 
