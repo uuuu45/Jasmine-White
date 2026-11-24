@@ -1,16 +1,19 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { CircleAlert, CircleCheck, FolderOpen, RotateCcw, Save } from 'lucide-react'
 import { Actions, Panel, Tabs, Toggle } from '../components'
 import type { Condition } from './useConditions'
 import { TecplotStreamlineEditor } from './TecplotStreamlineEditor'
 import { saveSpeedSettings, speedSettings, type TecplotNumeric, type TecplotProfile, type TecplotSettings } from './tecplotSpeedSettings'
-import type { TecplotRangeMode, TecplotUnits } from './workbenchTecplot'
+import { pointText, readStreamlinePoints } from './tecplotStreamlinePoints'
+import type { TecplotDirection, TecplotRangeMode, TecplotSeedSelection, TecplotUnits } from './workbenchTecplot'
 import '../styles/tecplot.css'
 
 const tabs = ['模板与校准', '图像与色标', '批次设置'] as const
 type PathKind = 'template' | 'calibration'
 type Numeric = TecplotNumeric
+type SeedDraft = { coordinates: string; direction: TecplotDirection }
+type PreviewGrid = Pick<TecplotSeedSelection, 'grid' | 'units'> & { request: string }
 type Calibration = {
   mm_per_px: number
   calibration_length_mm?: number | null
@@ -102,13 +105,22 @@ function validate(settings: TecplotSettings, range: [Numeric, Numeric]) {
 export function TecplotParameters({ root, cases, unavailable }: {
   root: string; cases: Condition[]; unavailable: string
 }) {
-  const [target, setTarget] = useState<{ root: string; name: string }>()
-  const current = target?.root === root ? cases.find(item => item.name === target.name) : undefined
+  const [caseModeRoot, setCaseModeRoot] = useState<string>()
+  const global = caseModeRoot !== root
+  const [globalTarget, setGlobalTarget] = useState<{ root: string; name: string }>()
+  const [caseTarget, setCaseTarget] = useState<{ root: string; name: string }>()
+  const target = global ? globalTarget : caseTarget
+  const current = (target?.root === root ? cases.find(item => item.name === target.name) : undefined)
+    ?? (global ? cases.find(item => item.dat > 0) : undefined) ?? cases[0]
   const name = current?.name
+  const local = global ? undefined : name
   const caseKey = JSON.stringify([root, name])
-  const key = name ? caseKey : root
+  const key = global ? root : caseKey
   const [tab, setTab] = useState<typeof tabs[number]>(tabs[0])
   const [drafts, setDrafts] = useState<Partial<Record<string, Partial<TecplotSettings>>>>({})
+  const [seedDrafts, setSeedDrafts] = useState<Partial<Record<string, SeedDraft | null>>>({})
+  const [previewGrid, setPreviewGrid] = useState<PreviewGrid>()
+  const [previewRevision, setPreviewRevision] = useState(0)
   const [profiles, setProfiles] = useState<Record<string, TecplotProfile | null>>({})
   const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [report, setReport] = useState<{ key: string; inspection: Inspection }>()
@@ -117,13 +129,14 @@ export function TecplotParameters({ root, cases, unavailable }: {
   const experimentSettings = speedSettings(profiles[root]?.settings)
   const experimentSeeds = profiles[root]?.settings.streamlineSeeds
   const caseProfile = profiles[caseKey]
-  const stored = name ? speedSettings(caseProfile?.settings, experimentSettings) : experimentSettings
+  const profile = global ? profiles[root] : caseProfile
+  const stored = global ? experimentSettings : speedSettings(caseProfile?.settings, experimentSettings)
   const draft = { ...stored, ...drafts[key] }
-  const readError = readErrors[root] || (name ? readErrors[caseKey] : '')
+  const readError = readErrors[root] || (local ? readErrors[caseKey] : '')
   const desktop = isTauri()
-  const loading = Boolean(root && desktop && !readError && (!(root in profiles) || name && !(caseKey in profiles)))
+  const loading = Boolean(root && desktop && !readError && (!(root in profiles) || local && !(caseKey in profiles)))
   const physical = draft.units === 'physical'
-  const inheritedRange = draft.scaleMode === 'shared' && Boolean(name)
+  const inheritedRange = draft.scaleMode === 'shared' && !global
   const range = (inheritedRange ? experimentSettings : draft).speedRanges[draft.units]
   const template = draft.speedTemplate.trim() || draft.template.trim()
   const pathRequest = JSON.stringify({
@@ -136,6 +149,23 @@ export function TecplotParameters({ root, cases, unavailable }: {
   const valid = Boolean(inspection && !issues.length && !formIssue && !loading && !readError)
   const info = inspection?.calibration
   const message = feedback?.key === key ? feedback : undefined
+  const seedKey = JSON.stringify([key, draft.units])
+  const seedDraft = seedDrafts[seedKey]
+  const ownSeeds = profile?.settings.streamlineSeeds
+  const savedSeeds = (seedDraft === null ? null : ownSeeds) ?? (global ? null : experimentSeeds)
+  const initialPoints = savedSeeds?.units === draft.units ? savedSeeds : undefined
+  const coordinates = seedDraft?.coordinates ?? pointText(initialPoints?.points ?? [])
+  const direction = seedDraft?.direction ?? initialPoints?.direction ?? 'both'
+  const parsed = useMemo(() => readStreamlinePoints(coordinates), [coordinates])
+  const settings = saveSpeedSettings(profile?.settings ?? {}, draft, global ? speedSettings() : experimentSettings, !global)
+  const previewRequest = JSON.stringify({ root, case: name, draft: { global, settings }, revision: previewRevision })
+  const grid = previewGrid?.request === previewRequest ? previewGrid : undefined
+  const gridChanged = Boolean(!global && grid && ownSeeds?.points.length && ownSeeds.units === grid.units && ownSeeds.grid !== grid.grid)
+  const rebindSeeds = !global && seedDraft === undefined && Boolean(ownSeeds?.points.length) && ownSeeds?.units === draft.units
+    && (draft.units !== stored.units || (physical && draft.calibration !== stored.calibration))
+  const needsGrid = Boolean(seedDraft && parsed.points.length) || rebindSeeds
+  const canSave = Boolean(root && desktop && valid && !busy && (global || local) && !parsed.issue && (!needsGrid || grid))
+  const hasEdits = Boolean(drafts[key] || seedDraft !== undefined)
 
   useEffect(() => {
     if (!root || !desktop) return
@@ -155,9 +185,9 @@ export function TecplotParameters({ root, cases, unavailable }: {
       )
     }
     load(undefined, root)
-    if (name) load(name, caseKey)
+    if (local) load(local, caseKey)
     return () => { live = false }
-  }, [root, name, caseKey, desktop])
+  }, [root, local, caseKey, desktop])
 
   useEffect(() => {
     if (!desktop) return
@@ -172,8 +202,21 @@ export function TecplotParameters({ root, cases, unavailable }: {
   }, [desktop, pathRequest])
 
   function update(patch: Partial<TecplotSettings>) {
+    if (busy) return
+    invalidatePreview()
     setDrafts(previous => ({ ...previous, [key]: { ...previous[key], ...patch } }))
     if (message) setFeedback(undefined)
+  }
+
+  function invalidatePreview() {
+    setPreviewGrid(undefined)
+    setPreviewRevision(previous => previous + 1)
+  }
+
+  function editSeeds(next: SeedDraft | null) {
+    if (busy) return
+    setSeedDrafts(previous => ({ ...previous, [seedKey]: next }))
+    setFeedback(undefined)
   }
 
   function showError(text: string) {
@@ -189,36 +232,43 @@ export function TecplotParameters({ root, cases, unavailable }: {
     window.dispatchEvent(new CustomEvent('jasmine-tecplot-settings-saved', { detail: { root } }))
   }
 
-  function resetDraft() {
+  function resetDraft(reloadPreview = true) {
+    if (reloadPreview && drafts[key]) invalidatePreview()
     setDrafts(previous => {
       const next = { ...previous }
       delete next[key]
       return next
     })
+    setSeedDrafts(previous => {
+      const next = { ...previous }
+      delete next[JSON.stringify([key, 'pixel'])]
+      delete next[JSON.stringify([key, 'physical'])]
+      return next
+    })
     setFeedback(undefined)
   }
 
-  async function save(global: boolean) {
-    if (!root || busy || !valid || (!global && !name)) return
-    const caseName = global ? undefined : name
-    const destination = caseName ? caseKey : root
+  function restoreGlobal() {
+    update(experimentSettings)
+    setSeedDrafts(previous => ({ ...previous, [JSON.stringify([key, 'pixel'])]: null, [JSON.stringify([key, 'physical'])]: null }))
+    setFeedback({ key, text: '保存后恢复继承全局参数及流线起点。' })
+  }
+
+  async function save() {
+    if (!canSave) return
     setBusy(true)
     setFeedback(undefined)
     try {
       const checked = await invoke<Inspection>('inspect_tecplot_paths', JSON.parse(pathRequest))
       setReport({ key: pathRequest, inspection: checked })
       if (checked.issues.length) return
-      const baseline = caseName ? experimentSettings : speedSettings()
-      const settings = saveSpeedSettings(profiles[destination]?.settings ?? {}, draft, baseline, Boolean(caseName))
-      const profile = await invoke<TecplotProfile>('save_tecplot_configuration', { root, case: caseName, settings })
-      recordProfile(destination, profile)
-      setDrafts(previous => {
-        if (previous[destination] !== drafts[destination]) return previous
-        const next = { ...previous }
-        delete next[destination]
-        return next
-      })
-      setFeedback({ key, text: caseName ? '已保存单工况配置 · ' + caseName : '已应用全局设置' })
+      const seeds = grid && needsGrid
+        ? { kind: 'set', selection: { units: grid.units, grid: grid.grid, points: parsed.points, direction } }
+        : seedDraft !== undefined ? { kind: 'clear' } : undefined
+      const saved = await invoke<TecplotProfile>('save_tecplot_configuration', { root, case: local, settings, previewCase: name, seeds })
+      recordProfile(key, saved)
+      resetDraft(false)
+      setFeedback({ key, text: global ? '已保存全局配置' : `已保存 ${local} 的配置` })
     } catch (error) {
       showError(String(error))
     } finally {
@@ -229,17 +279,26 @@ export function TecplotParameters({ root, cases, unavailable }: {
   return <>
     <div className="layout tecplot-layout">
       <Panel title="出图任务" className="tecplot-panel">
-        <label className="field"><span>工况</span><select aria-label="工况" value={name ?? ''} disabled={busy || !cases.length}
-          onChange={event => setTarget({ root, name: event.target.value })}>
-          <option value="">当前实验（全局）</option>
+        <RadioOptions<'global' | 'case'> label="配置范围" value={global ? 'global' : 'case'}
+          options={[{ value: 'global', label: '全局配置', disabled: busy }, { value: 'case', label: '单工况配置', disabled: busy || !cases.length }]}
+          onChange={scope => {
+            invalidatePreview()
+            setCaseModeRoot(scope === 'case' ? root : undefined)
+          }} />
+        <label className="field"><span>{global ? '预览工况' : '工况'}</span><select aria-label={global ? '预览工况' : '工况'} value={name ?? ''} disabled={busy || !cases.length}
+          onChange={event => {
+            invalidatePreview()
+            const changeTarget = global ? setGlobalTarget : setCaseTarget
+            changeTarget({ root, name: event.target.value })
+          }}>
+          {!cases.length && <option value="">暂无工况</option>}
           {cases.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
         </select></label>
         <dl className="info tecplot-location">
           <div><dt>出图变量</dt><dd>瞬态速度大小 + 流线</dd></div>
           <div><dt>DAT 来源</dt><dd title={current?.path}>工况 / 02_tecplot</dd></div>
         </dl>
-        {!name && <small>{experimentSeeds ? `全局已保存 ${experimentSeeds.points.length} 个流线起点。选择工况可预览或修改。`
-          : '选择一个有 DAT 的工况，可在速度云图上设置全局或单工况流线起点。'}</small>}
+        <small>{global ? '全局参数及起点供未单独设置的工况继承。' : '更改只保存到选中的工况。'}</small>
       </Panel>
 
       <Panel title="Tecplot 设置" className="tecplot-panel tecplot-center">
@@ -327,24 +386,24 @@ export function TecplotParameters({ root, cases, unavailable }: {
         </details>}
       </div>
     </div>
-    <Actions className="tecplot-actions" hint={<span title={(name ? caseProfile : profiles[root])?.path} role={message?.error ? 'alert' : undefined}>
-      {message?.text || (unavailable && `Tecplot 批量出图 · ${unavailable}`)}
+    {name && !loading && !readError && <TecplotStreamlineEditor key={JSON.stringify([key, name])} request={previewRequest}
+      units={draft.units} global={global} coordinates={coordinates} direction={direction} points={parsed.points} issue={parsed.issue}
+      canResetSeeds={Boolean(ownSeeds || seedDraft)} savedSeeds={savedSeeds} edited={seedDraft !== undefined}
+      gridChanged={gridChanged && !rebindSeeds}
+      disabled={!desktop || !valid} busySaving={busy} nativeUnavailable={unavailable}
+      onEdit={editSeeds} onPreview={setPreviewGrid} />}
+    <Actions className="tecplot-actions" hint={<span title={profile?.path} role={message?.error ? 'alert' : 'status'}>
+      {message?.text || (needsGrid && !grid ? '加载预览后可保存起点。' : unavailable && `Tecplot 批量出图 · ${unavailable}`)}
     </span>}>
-      <button type="button" className="button" disabled={busy || !drafts[key]} onClick={resetDraft}>
+      <button type="button" className="button" disabled={busy || !hasEdits} onClick={() => resetDraft()}>
         <RotateCcw size={16} />还原修改
       </button>
-      {name && <button type="button" className="button" disabled={(!caseProfile && !drafts[key]) || Boolean(readError) || loading || busy}
-        onClick={() => { update(experimentSettings); setFeedback({ key, text: '保存单工况配置后恢复继承全局出图参数。' }) }}>恢复继承全局</button>}
-      <button type="button" className="button" disabled={!name || !valid || busy || !desktop}
-        title={name ? '仅保存到 ' + name : '请选择工况'} onClick={() => void save(false)}>单工况配置</button>
-      <button type="button" className="button primary tecplot-global-action" disabled={!root || !valid || busy || !desktop}
-        title="将当前参数应用为本实验的全局设置" onClick={() => void save(true)}>
-        <Save size={16} />全局设置
+      {!global && <button type="button" className="button" disabled={!local || (!caseProfile && !hasEdits) || Boolean(readError) || loading || busy}
+        onClick={restoreGlobal}>恢复继承全局</button>}
+      <button type="button" className="button primary tecplot-global-action" disabled={!canSave}
+        onClick={() => void save()}>
+        <Save size={16} />{global ? '保存全局配置' : '保存单工况配置'}
       </button>
     </Actions>
-    {name && !loading && !readError && <TecplotStreamlineEditor key={caseKey + JSON.stringify(stored)} root={root} name={name}
-      units={stored.units} caseSelection={caseProfile?.settings.streamlineSeeds} experimentSelection={experimentSeeds}
-      disabled={!desktop || Boolean(drafts[key]) || busy} nativeUnavailable={unavailable}
-      onSaved={(profile, global) => recordProfile(global ? root : caseKey, profile)} />}
   </>
 }

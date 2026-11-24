@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -17,8 +18,8 @@ use crate::{
     piv_dat::{frame_number, nested_id, published_marker},
     pivlab::{job_id, JobDirectory, PIV_JOB},
     pivlab_calculation::effective_calculation,
-    tecplot_config::{clean_path, effective_speed_settings, experiment_profile, save_seed_profile,
-        validate_seed_points, EffectiveSettings, Profile, Ranges, RuntimeSettings, StreamDirection, StreamlineSeeds},
+    tecplot_config::{clean_path, draft_speed_settings, effective_speed_settings, experiment_profile, save_configuration_profile,
+        validate_seed_points, EffectiveSettings, Profile, Ranges, RuntimeSettings, SeedUpdate, StreamDirection},
     toolchain::{detect_tecplot, hidden_command},
 };
 
@@ -439,8 +440,21 @@ struct PreviewSession {
     workspace: JobDirectory,
     case: PathBuf,
     template: PathBuf,
-    confirmed_selection: Option<StreamlineSeeds>,
     input: PreviewInput,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewDraft {
+    global: bool,
+    settings: Value,
+}
+
+fn preview_configuration(root: &Path, folder: &Path, draft: Option<&PreviewDraft>) -> Result<EffectiveSettings, String> {
+    let experiment = experiment_profile(root)?;
+    match draft {
+        Some(draft) => draft_speed_settings(folder, experiment.as_ref(), draft.global, &draft.settings),
+        None => effective_speed_settings(folder, experiment.as_ref()),
+    }
 }
 
 #[derive(PartialEq)]
@@ -520,7 +534,7 @@ fn preview_image(path: &Path, directory: &Path) -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: String, frame: usize,
-    points: Vec<[f64; 2]>, direction: StreamDirection) -> Result<PreviewResult, String> {
+    points: Vec<[f64; 2]>, direction: StreamDirection, draft: Option<PreviewDraft>) -> Result<PreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
         validate_seed_points(&points)?;
@@ -528,7 +542,7 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再预览。")?;
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
-        let configuration = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let configuration = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &configuration.settings;
         let dat = choose_dat(&dat_stage(&folder)?, None)?;
         check_units(settings, Some(&dat))?;
@@ -562,23 +576,20 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let preview_png = preview_image(&output.join("preview.png"), &output)?;
         let template = rendered.template;
         preview_file(&template, &output, None)?;
-        let confirmed_selection = (!preview_request.points.is_empty()).then(|| StreamlineSeeds {
-            units: preview.units.clone(), grid: preview.grid.clone(), points: preview_request.points, direction,
-        });
         let mut session = TECPLOT_PREVIEW.lock().map_err(|_| "无法保存 Tecplot 预览状态。")?;
-        *session = Some(PreviewSession { workspace, case: folder, template: template.clone(), confirmed_selection, input });
+        *session = Some(PreviewSession { workspace, case: folder, template: template.clone(), input });
         Ok(PreviewResult { preview, picker_png, preview_png, template })
     }).await
 }
 
 #[tauri::command]
-pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize) -> Result<FieldPreviewResult, String> {
+pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize, draft: Option<PreviewDraft>) -> Result<FieldPreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
         let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再读取速度场。")?;
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
-        let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let config = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &config.settings;
         let dat = choose_dat(&dat_stage(&folder)?, None)?;
         check_units(settings, Some(&dat))?;
@@ -609,47 +620,44 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
 }
 
 #[tauri::command]
-pub(crate) async fn save_tecplot_streamlines(root: String, case: String, global: bool, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
+pub(crate) async fn save_tecplot_configuration(root: String, case: Option<String>, settings: Value,
+    preview_case: Option<String>, seeds: Option<SeedUpdate>) -> Result<Profile, String> {
     blocking(move || {
         let root = experiment_root(&root)?;
-        let folder = selected_case(&root, &case)?;
-        if let Some(seeds) = &selection {
-            validate_seed_points(&seeds.points)?;
-            if seeds.points.is_empty() {
+        let local = case.as_deref().map(|name| selected_case(&root, name)).transpose()?;
+        let destination = local.clone().unwrap_or_else(|| root.join("00_config"));
+        let experiment = experiment_profile(&root)?;
+        let config = draft_speed_settings(local.as_deref().unwrap_or(&root), experiment.as_ref(), local.is_none(), &settings)?;
+        if let Some(SeedUpdate::Set { selection }) = &seeds {
+            validate_seed_points(&selection.points)?;
+            if selection.points.is_empty() {
                 return Err("请至少填写一个流线起点。".into());
             }
-            let experiment = experiment_profile(&root)?;
-            let config = effective_speed_settings(&folder, experiment.as_ref())?;
+            let folder = local.as_ref().map_or_else(|| {
+                selected_case(&root, preview_case.as_deref().ok_or("请选择预览工况。")?)
+            }, |folder| Ok(folder.clone()))?;
             let dat = choose_dat(&dat_stage(&folder)?, None)?;
             let input = PreviewInput::read(&config.settings, &dat)?;
-            let local = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
-            if let Some(session) = local.as_ref().filter(|session| session.case == folder) {
-                if session.input != input || session.result.preview.grid != seeds.grid || session.result.preview.units != seeds.units {
-                    return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
-                }
-            } else {
-                let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
-                let preview = session.as_ref().filter(|preview| preview.case == folder && preview.confirmed_selection.as_ref() == Some(seeds))
-                    .ok_or("请先加载当前工况的速度场，再保存流线起点。")?;
-                if preview.input != input {
-                    return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
-                }
+            let session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
+            let session = session.as_ref().filter(|session| session.case == folder)
+                .ok_or("请先加载当前预览工况的速度场。")?;
+            if session.input != input || session.result.preview.grid != selection.grid || session.result.preview.units != selection.units {
+                return Err("DAT 批次或 Tecplot 设置在预览后发生变化，请重新加载速度场。".into());
             }
         }
-        let destination = if global { root.join("00_config") } else { folder };
-        save_seed_profile(&destination, selection)
+        save_configuration_profile(&destination, settings, seeds)
     }).await
 }
 
 #[tauri::command]
-pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf) -> Result<(), String> {
+pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf, draft: Option<PreviewDraft>) -> Result<(), String> {
     blocking(move || {
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
         let session = TECPLOT_PREVIEW.lock().map_err(|_| "无法读取 Tecplot 预览状态。")?;
         let preview = session.as_ref().filter(|preview| preview.case == folder && preview.template == template)
             .ok_or("此 Tecplot 预览已失效，请重新生成。")?;
-        let config = effective_speed_settings(&folder, experiment_profile(&root)?.as_ref())?;
+        let config = preview_configuration(&root, &folder, draft.as_ref())?;
         let dat = choose_dat(&dat_stage(&folder)?, None)?;
         if preview.input != PreviewInput::read(&config.settings, &dat)? {
             return Err("DAT 或配置发生变化，请重新加载内置预览再打开 Tecplot。".into());
