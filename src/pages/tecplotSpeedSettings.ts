@@ -25,6 +25,8 @@ export type TecplotSettings = {
   parallelWorkers: TecplotNumeric
   saveLpk: boolean
   nativeZones: boolean
+  automaticSeeds: boolean
+  seedMeshPng: boolean
   speedRanges: Record<TecplotUnits, Range>
 }
 
@@ -33,7 +35,7 @@ const rangeKey = (unit: TecplotUnits) => `instant:${unit}`
 const defaults = {
   template: '', calibration: '', units: 'pixel', normalPng: true, highPng: true, width: 1920, highWidth: 3840,
   scaleMode: 'per_case', instantRangeMode: 'auto_robust', limit: 0, chunkSize: 25, timeoutSeconds: 600,
-  parallelWorkers: 0, saveLpk: false, nativeZones: false,
+  parallelWorkers: 0, saveLpk: false, nativeZones: false, automaticSeeds: false, seedMeshPng: false,
 } as const satisfies Partial<TecplotSettings>
 const persisted = Object.keys(defaults) as (keyof typeof defaults)[]
 const defaultSpeedRanges: TecplotSettings['speedRanges'] = { pixel: [0, 12], physical: [0, 600] }

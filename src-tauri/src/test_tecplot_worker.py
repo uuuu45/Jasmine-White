@@ -97,7 +97,7 @@ class InstantColorRangesTest(unittest.TestCase):
 
 class SpeedWorkflowTest(unittest.TestCase):
     def render(self, settings=None, preview=None, blocked=False, points=None, native_available=True, descending=False,
-               saved_grid=None):
+               saved_grid=None, automatic=False):
         macros = []
 
         def native(_exe, stage, commands, _timeout):
@@ -135,6 +135,8 @@ class SpeedWorkflowTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 if preview is not None:
                     result = worker.execute({**request, 'preview': preview})
+                elif automatic:
+                    result = worker.execute(request)
                 else:
                     prepared = worker.execute({**request, 'preview': {'frame': 1, 'points': [], 'direction': 'both'}})
                     request['settings']['streamlineSeeds'] = {'units': 'pixel', 'grid': saved_grid or prepared['preview']['grid'],
@@ -148,8 +150,57 @@ class SpeedWorkflowTest(unittest.TestCase):
                              f'{last_coordinate} {last_coordinate} 3 4 0')
             output = Path(result['path'])
             files = {path.relative_to(output).as_posix() for path in output.rglob('*') if path.is_file()}
+            if 'seed_mesh.png' in files:
+                with Image.open(output / 'seed_mesh.png') as image:
+                    self.assertEqual(image.format, 'PNG')
+                    image.verify()
             index = output / 'frame_index.json'
             return result, files, macros, json.loads(index.read_text(encoding='utf-8')) if index.is_file() else None
+
+    def test_automatic_batch_renders_without_saved_points_and_exports_seed_mesh(self):
+        _, files, macros, index = self.render(automatic=True, blocked=True)
+        self.assertIn('seed_mesh.dat', files)
+        self.assertIn('streamline_seeds.json', files)
+        self.assertTrue(any(command.startswith('$!STREAMTRACE ADD') for command in macros[0]))
+        self.assertTrue(all(frame['validSeedCount'] > 0 for frame in index))
+        self.assertNotIn('seed_mesh.png', files)
+
+    def test_seed_mesh_png_is_an_optional_automatic_batch_output(self):
+        _, files, _, _ = self.render(settings={'seedMeshPng': True}, automatic=True)
+        self.assertIn('seed_mesh.png', files)
+        _, manual_files, _, _ = self.render(settings={'seedMeshPng': True})
+        self.assertNotIn('seed_mesh.png', manual_files)
+
+    def test_automatic_preview_uses_valid_points_outside_the_mask(self):
+        result, _, _, _ = self.render(preview={'frame': 2, 'embedded': True, 'autoSeeds': True},
+                                       blocked=True, native_available=False)
+        points = result['preview']['autoPoints']
+        self.assertTrue(points)
+        self.assertTrue(all(x > 1 or y > 1 for x, y in points))
+        self.assertTrue(result['preview']['autoMesh'])
+        self.assertTrue(all(len(edge) == 4 and all(0 <= value <= 3 for value in edge)
+                            for edge in result['preview']['autoMesh']))
+
+    def test_corner_vortex_is_refined_and_late_vortex_can_add_points(self):
+        y, x = np.indices((65, 65), dtype=float)
+        valid = (x >= 1) & (y <= 63)
+
+        def field(rotation):
+            core = ((x - 4)**2 + (y - 59)**2 <= 11) if rotation else np.zeros_like(valid)
+            u = np.where(core, -.34 * (y - 59), 1.)
+            v = np.where(core, .34 * (x - 4), 0.)
+            return worker.Frame(worker.SPEED_INPUT, x.shape, np.stack((x, y, u, v, ~valid), axis=-1).reshape(-1, 5))
+
+        smooth, rotating = field(False), field(True)
+        grid = worker.SpeedGrid.from_frame(smooth, 'pixel')
+        in_corner = lambda point: (point[0] - 4)**2 + (point[1] - 59)**2 <= 11
+        plan = worker.auto_seed_plan(grid, [rotating])
+        self.assertTrue(any(in_corner(point) and point not in plan.shared for point in plan.points))
+        smooth_plan = worker.auto_seed_plan(grid, [smooth])
+        self.assertEqual(plan.shared, smooth_plan.shared)
+        additional = smooth_plan.supplement(grid, rotating, smooth_plan.points)
+        self.assertTrue(any(in_corner(point) for point in additional))
+        self.assertEqual(grid.invalid_seeds(rotating, plan.points + additional), [])
 
     def test_preview_binds_velocity_and_uses_true_magnitude_and_valid_points(self):
         result, files, macros, _ = self.render(preview={'frame': 2, 'points': [[0.5, 0.5], [-1, 1]], 'direction': 'reverse'})

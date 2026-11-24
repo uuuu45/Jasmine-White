@@ -9,7 +9,7 @@ const meanLayouts = { independent: '独立图', combined: '四图组合', both: 
 const rangeModes = { manual: '手动范围', auto_robust: '随机抽样 5% · 稳健范围', auto_full: '随机抽样 5% · 全范围' }
 const rangeNumber = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 6 })
 const stageLabels = {
-  read: '检查 DAT', template: '准备 LPK', sample: '抽样色标', prepare: '计算时均场',
+  read: '检查 DAT', template: '准备 LPK', sample: '抽样色标', prepare: '计算时均场', seeds: '迭代选点',
   render: '批量出图', publish: '发布结果',
 } as const
 type Step = keyof typeof stageLabels
@@ -21,6 +21,7 @@ function TecplotStages({ job, details }: { job?: BatchJob; details?: TecplotDeta
   if (!mean && settings?.scaleMode === 'per_case' && settings.instantRangeMode && settings.instantRangeMode !== 'manual') {
     steps.push('sample')
   }
+  if (!mean && settings && (settings.automaticSeeds || !settings.streamlineSeeds?.points.length)) steps.push('seeds')
   steps.push('template')
   if (mean) {
     if (settings.rangeMode !== 'manual' && details?.frames !== 1) steps.push('sample')
@@ -67,6 +68,7 @@ export function TecplotTaskDetails({ job, readiness, issue }: {
     settings.highPng && `高分辨 PNG · ${settings.highWidth} px`,
     settings.saveLpk && 'LPK',
     settings.nativeZones && '多 zone 布局',
+    !mean && (settings.automaticSeeds || !settings.streamlineSeeds?.points.length) && settings.seedMeshPng && '选点网格 PNG',
   ].filter(Boolean).join('、') : ''
   const origin = job?.mode === 'chain' && job.result ? 'PIV 已完成，进入 Tecplot' : '从已有 DAT 开始出图'
   const missing = planned ? readiness ? '未能读取有效的 Tecplot 配置。' : '正在读取工况的 Tecplot 配置…'
@@ -94,9 +96,9 @@ export function TecplotTaskDetails({ job, readiness, issue }: {
           <div><dt>出图变量</dt><dd>{products.map(product => tecplotProductLabels[product]).join('、')}</dd></div>
           <div><dt>输出格式</dt><dd>{outputFormats}</dd></div>
           <div><dt>色标</dt><dd>{!mean && settings.scaleMode === 'shared' ? '全局色标' : rangeModes[rangeMode ?? 'manual']}</dd></div>
-          {'streamlineSeeds' in settings && <div><dt>流线起点</dt><dd>{settings.streamlineSeeds
+          {!mean && <div><dt>流线起点</dt><dd>{!settings.automaticSeeds && settings.streamlineSeeds?.points.length
             ? `${settings.streamlineSeeds.points.length} 个 · ${tecplotDirections[settings.streamlineSeeds.direction]}`
-            : '待确认。请在参数配置 → Tecplot 选择工况并保存起点。'}</dd></div>}
+            : '自动网格选点 · 双向'}</dd></div>}
           {job?.tecplotRanges && products.map(product => {
             const range = job.tecplotRanges?.[product]
             return range && <div key={product}><dt>{tecplotProductLabels[product]}</dt>

@@ -237,9 +237,11 @@ pub(crate) struct RuntimeSettings {
     vorticity_wide_difference: bool,
     vorticity_difference_step: usize,
     pub(crate) streamline_seeds: Option<StreamlineSeeds>,
+    pub(crate) automatic_seeds: bool,
     #[serde(skip_deserializing)]
     pub(crate) uses_experiment_streamline_seeds: bool,
     native_zones: bool,
+    seed_mesh_png: bool,
     #[serde(skip)]
     pub(crate) shared_ranges: Option<Ranges>,
 }
@@ -274,8 +276,10 @@ impl Default for RuntimeSettings {
             vorticity_wide_difference: false,
             vorticity_difference_step: 2,
             streamline_seeds: None,
+            automatic_seeds: false,
             uses_experiment_streamline_seeds: false,
             native_zones: false,
+            seed_mesh_png: false,
             shared_ranges: None,
         }
     }

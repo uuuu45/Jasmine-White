@@ -226,7 +226,7 @@ fn preview_dat(root: &Path, folder: &Path, case: &str, preprocessing: Option<&Se
     if piv_tecplot_preview::has_cache(folder)? {
         return Err("MATLAB 预览 DAT 已过期或不完整，请重新生成。".into());
     }
-    Err("此工况暂无正式 DAT。请选择工况并生成 MATLAB 预览 DAT。".into())
+    Err("此工况暂无正式 DAT，可使用上方的预跑生成流线预览。".into())
 }
 
 #[derive(Serialize)]
@@ -400,6 +400,8 @@ struct PreviewRequest {
     points: Vec<[f64; 2]>,
     direction: StreamDirection,
     embedded: bool,
+    #[serde(rename = "autoSeeds")]
+    auto_seeds: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     range: Option<[f64; 2]>,
 }
@@ -418,6 +420,10 @@ struct PreviewInfo {
     units: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     palette: Vec<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_points: Option<Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_mesh: Option<Vec<[f64; 4]>>,
 }
 
 #[derive(Deserialize)]
@@ -478,6 +484,7 @@ struct FieldPreviewSession {
     case: PathBuf,
     input: PreviewInput,
     result: FieldPreviewResult,
+    automatic: bool,
 }
 
 struct PreviewSession {
@@ -540,8 +547,10 @@ fn last_error(path: &Path) -> Option<String> {
 }
 
 fn check_streamline_settings(settings: &RuntimeSettings) -> Result<(), String> {
-    let selection = settings.streamline_seeds.as_ref().filter(|selection| !selection.points.is_empty())
-        .ok_or("请先在「参数配置 → Tecplot」预览并保存此工况的流线起点。")?;
+    let Some(selection) = settings.streamline_seeds.as_ref()
+        .filter(|selection| !settings.automatic_seeds && !selection.points.is_empty()) else {
+        return Ok(());
+    };
     validate_seed_points(&selection.points)?;
     let units = if settings.physical() { "physical" } else { "pixel" };
     if selection.units != units {
@@ -612,7 +621,7 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
                 None
             }
         };
-        let preview_request = PreviewRequest { frame, points, direction, embedded: false, range };
+        let preview_request = PreviewRequest { frame, points, direction, embedded: false, auto_seeds: false, range };
         let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: Some(&tools.exe), settings,
             shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
         let rendered: WorkerPreview = invoke_worker(&tools.python, &workspace.0, &request, None)?;
@@ -629,7 +638,7 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
 
 #[tauri::command]
 pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize,
-    draft: Option<PreviewDraft>, preprocessing: Option<Settings>) -> Result<FieldPreviewResult, String> {
+    draft: Option<PreviewDraft>, preprocessing: Option<Settings>, automatic: Option<bool>) -> Result<FieldPreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
         let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再读取速度场。")?;
@@ -637,6 +646,8 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         let folder = selected_case(&root, &case)?;
         let config = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &config.settings;
+        let automatic = automatic.unwrap_or_else(|| settings.automatic_seeds
+            || settings.streamline_seeds.as_ref().is_none_or(|selection| selection.points.is_empty()));
         let (dat, matlab_preview) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         check_units(settings, Some(&dat))?;
         let input = PreviewInput::read(settings, &dat)?;
@@ -646,11 +657,11 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         }
         let mut cache_session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
         let cached = cache_session.as_ref().filter(|session| session.case == folder && session.input == input);
-        if let Some(previous) = cached.filter(|session| session.result.preview.frame == frame) {
+        if let Some(previous) = cached.filter(|session| session.result.preview.frame == frame && session.automatic == automatic) {
             return Ok(previous.result.clone());
         }
         let preview_request = PreviewRequest { frame, points: Vec::new(), direction: StreamDirection::Both,
-            embedded: true, range: cached.map(|session| session.result.preview.range) };
+            embedded: true, auto_seeds: automatic, range: cached.map(|session| session.result.preview.range) };
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let workspace = JobDirectory::create(&cache, &format!("tecplot-field-{}", job_id()?))?;
         let output = workspace.0.join("output");
@@ -660,7 +671,7 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         rendered.field.validate()?;
         let result = FieldPreviewResult { preview: rendered.preview, picker_png: preview_image(&output.join("picker.png"), &output)?,
             field: rendered.field, matlab_preview };
-        *cache_session = Some(FieldPreviewSession { case: folder, input, result: result.clone() });
+        *cache_session = Some(FieldPreviewSession { case: folder, input, result: result.clone(), automatic });
         Ok(result)
     }).await
 }
