@@ -249,15 +249,18 @@ pub struct Export {
     start: usize,
     limit: usize,
     fps: f64,
-    capture_fps: f64,
+    capture_fps: Option<f64>,
     duration: Option<f64>,
     output: String,
     encoder: String,
 }
 
 fn plan(files: &[PathBuf], request: &Export) -> Result<Vec<PathBuf>, String> {
-    if !request.fps.is_finite() || request.fps <= 0.0 || !request.capture_fps.is_finite() || request.capture_fps <= 0.0 {
-        return Err("采集和播放 FPS 必须为正数。".into());
+    if !request.fps.is_finite() || request.fps <= 0.0 {
+        return Err("视频播放 FPS 必须为正数。".into());
+    }
+    if request.source == Source::Raw && !request.capture_fps.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
+        return Err("请填写 RAW 原图的实际采集 FPS。".into());
     }
     let start = request.start.checked_sub(1).filter(|&offset| offset < files.len()).ok_or("起始序号超出序列范围。")?;
     let available = files.len() - start;
@@ -374,6 +377,29 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_capture_fps_is_required_only_for_raw() {
+        let files: Vec<_> = (1..=5).map(|index| PathBuf::from(format!("{index}.png"))).collect();
+        let mut params = serde_json::json!({
+            "root": "", "source": "tecplot", "folder": "", "format": "png", "frames": 5,
+            "start": 1, "limit": 0, "fps": 8, "output": "", "encoder": ""
+        });
+        let parse = |value: &serde_json::Value| serde_json::from_value::<Export>(value.clone());
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap(), files);
+        params["duration"] = serde_json::json!(0.375);
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap(), [
+            files[0].clone(), files[2].clone(), files[4].clone(),
+        ]);
+        params["source"] = serde_json::json!("raw");
+        assert!(plan(&files, &parse(&params).unwrap()).is_err());
+        params["captureFps"] = serde_json::json!(0);
+        assert!(plan(&files, &parse(&params).unwrap()).is_err());
+        params["captureFps"] = serde_json::json!(250);
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap().len(), 3);
+        params["fps"] = serde_json::json!(0);
+        assert!(plan(&files, &parse(&params).unwrap()).is_err());
+    }
 
     #[test]
     fn publish_video_keeps_existing_export() -> Result<(), String> {
