@@ -139,6 +139,10 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const [seedDrafts, setSeedDrafts] = useState<Partial<Record<string, SeedDraft | null>>>({})
   const [previewGrid, setPreviewGrid] = useState<PreviewGrid>()
   const [previewRevision, setPreviewRevision] = useState(0)
+  const [showSeedMesh, setShowSeedMesh] = useState(() => {
+    try { return localStorage.getItem('jasmine-white.tecplot.seed-mesh') === '1' }
+    catch { return false }
+  })
   const [profiles, setProfiles] = useState<Record<string, TecplotProfile | null>>({})
   const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [report, setReport] = useState<{ key: string; inspection: Inspection }>()
@@ -149,8 +153,8 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const generating = generation?.pending === true
   const batchPhase = runningBatch?.activePhase
   const batchStep = batchPhase && runningBatch?.steps[batchPhase]
-  const selected = selection?.root === root ? selection.names : []
   const previewCases = cases.filter(item => item.frames >= 2 && !item.dat)
+  const selected = selection?.root === root ? selection.names : name ? [name] : []
   const requestedCases = previewCases.filter(item => selected.includes(item.name))
   const experimentSettings = speedSettings(profiles[root]?.settings)
   const experimentSeeds = profiles[root]?.settings.streamlineSeeds
@@ -183,6 +187,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const coordinates = seedDraft?.coordinates ?? pointText(initialPoints?.points ?? [])
   const direction = seedDraft?.direction ?? initialPoints?.direction ?? 'both'
   const parsed = useMemo(() => readStreamlinePoints(coordinates), [coordinates])
+  const automatic = draft.automaticSeeds || (!parsed.points.length && !savedSeeds && !parsed.issue)
   const settings = saveSpeedSettings(profile?.settings ?? {}, draft, global ? speedSettings() : experimentSettings, !global)
   const previewRequest = JSON.stringify({ root, case: name, draft: { global, settings }, preprocessing,
     formalFrames: current?.dat, revision: previewRevision })
@@ -190,9 +195,9 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const gridChanged = Boolean(!global && grid && ownSeeds?.points.length && ownSeeds.units === grid.units && ownSeeds.grid !== grid.grid)
   const rebindSeeds = !global && seedDraft === undefined && Boolean(ownSeeds?.points.length) && ownSeeds?.units === draft.units
     && (draft.units !== stored.units || (physical && draft.calibration !== stored.calibration))
-  const needsGrid = Boolean(seedDraft && parsed.points.length) || rebindSeeds
+  const needsGrid = !draft.automaticSeeds && (Boolean(seedDraft && parsed.points.length) || rebindSeeds)
   const canSave = Boolean(root && desktop && valid && !busy && !generating && !batchBusy
-    && (global || local) && !parsed.issue && (!needsGrid || grid))
+    && (global || local) && (draft.automaticSeeds || !parsed.issue) && (!needsGrid || grid))
   const hasEdits = Boolean(drafts[key] || seedDraft !== undefined)
 
   useEffect(() => {
@@ -286,6 +291,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     if (generating || batchBusy || previewUnavailable || !requestedCases.length) return
     const errors: string[] = []
     const results: string[] = []
+    const completed: string[] = []
     for (const [index, item] of requestedCases.entries()) {
       const text = `MATLAB 预览 ${index + 1}/${requestedCases.length} · ${item.name}`
       setGeneration({ root, pending: true, text, errors: [...errors] })
@@ -300,11 +306,16 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
           root, case: item.name, preprocessing, onProgress,
         })
         results.push(`${item.name} · ${result.frames} 帧${result.matlabPreview ? '预览' : '正式'} DAT`)
+        completed.push(item.name)
       } catch (error) {
         errors.push(`${item.name} · ${String(error)}`)
       }
     }
     setGeneration({ root, pending: false, text: results.join('；'), errors })
+    if (completed.length && !completed.includes(name ?? '')) {
+      const changeTarget = global ? setGlobalTarget : setCaseTarget
+      changeTarget({ root, name: completed[0] })
+    }
     invalidatePreview()
   }
 
@@ -316,7 +327,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
       const checked = await invoke<Inspection>('inspect_tecplot_paths', JSON.parse(pathRequest))
       setReport({ key: pathRequest, inspection: checked })
       if (checked.issues.length) return
-      const seeds = grid && needsGrid
+      const seeds = draft.automaticSeeds ? undefined : grid && needsGrid
         ? { kind: 'set', selection: { units: grid.units, grid: grid.grid, points: parsed.points, direction } }
         : seedDraft !== undefined ? { kind: 'clear' } : undefined
       const saved = await invoke<TecplotProfile>('save_tecplot_configuration', { root, case: local, settings,
@@ -335,12 +346,12 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     <div className="layout tecplot-layout">
       <Panel title="出图任务" className="tecplot-panel">
         <RadioOptions<'global' | 'case'> label="配置范围" value={global ? 'global' : 'case'}
-          options={[{ value: 'global', label: '全局配置', disabled: busy }, { value: 'case', label: '单工况配置', disabled: busy || !cases.length }]}
+          options={[{ value: 'global', label: '全局配置', disabled: busy || generating }, { value: 'case', label: '单工况配置', disabled: busy || generating || !cases.length }]}
           onChange={scope => {
             invalidatePreview()
             setCaseModeRoot(scope === 'case' ? root : undefined)
           }} />
-        <label className="field"><span>{global ? '预览工况' : '工况'}</span><select aria-label={global ? '预览工况' : '工况'} value={name ?? ''} disabled={busy || !cases.length}
+        <label className="field"><span>{global ? '预览工况' : '工况'}</span><select aria-label={global ? '预览工况' : '工况'} value={name ?? ''} disabled={busy || generating || !cases.length}
           onChange={event => {
             invalidatePreview()
             const changeTarget = global ? setGlobalTarget : setCaseTarget
@@ -426,6 +437,8 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
           </div>
         </div>
         <Toggle checked={draft.saveLpk} onChange={saveLpk => update({ saveLpk })}>逐帧保存 LPK</Toggle>
+        <Toggle checked={automatic && draft.seedMeshPng} disabled={!automatic}
+          onChange={seedMeshPng => update({ seedMeshPng })}>导出选点网格 PNG</Toggle>
         <Toggle checked={draft.nativeZones} onChange={nativeZones => update({ nativeZones })}>生成 Tecplot 多 zone 布局</Toggle>
         {draft.nativeZones && <small>如果生成了 export_speed_zones.mcr，可用它逐帧重建流线并导出视频。</small>}
       </Panel>
@@ -444,14 +457,14 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
       <div className="tecplot-preview-cases" role="group" aria-label="预览 DAT 工况">
         {previewCases.map(item => <Toggle key={item.name} checked={selected.includes(item.name)} disabled={generating}
           onChange={checked => setSelection(previous => {
-            const names = previous?.root === root ? previous.names : []
+            const names = previous?.root === root ? previous.names : selected
             return { root, names: checked ? [...names, item.name] : names.filter(name => name !== item.name) }
           })}>{item.name}</Toggle>)}
-        {!previewCases.length && <small>暂无需要预览的工况。有正式 DAT 的工况可直接打点。</small>}
+        {!previewCases.length && <small>暂无需要预跑的工况。</small>}
       </div>
       <button type="button" className="button" disabled={!desktop || busy || generating || batchBusy || Boolean(previewUnavailable)
         || !requestedCases.length} onClick={() => void generatePreviews()}>
-        {generating ? '正在生成…' : '生成前 10 帧预览 DAT'}
+        {generating ? '正在生成…' : automatic ? '预跑并生成流线预览' : '生成前 10 帧预览 DAT'}
       </button>
       {previewUnavailable && <small>{previewUnavailable}</small>}
       {generation?.root === root && generating
@@ -467,6 +480,12 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     </Panel>}
     {name && !loading && !readError && <TecplotStreamlineEditor key={JSON.stringify([key, name, current?.dat])} request={previewRequest}
       units={draft.units} global={global} coordinates={coordinates} direction={direction} points={parsed.points} issue={parsed.issue}
+      automatic={automatic} forceAutomatic={draft.automaticSeeds} onAutomatic={automaticSeeds => update({ automaticSeeds })}
+      showSeedMesh={showSeedMesh} onShowSeedMesh={show => {
+        setShowSeedMesh(show)
+        try { localStorage.setItem('jasmine-white.tecplot.seed-mesh', show ? '1' : '0') }
+        catch { /* Keep the current session preference. */ }
+      }}
       canResetSeeds={Boolean(ownSeeds || seedDraft)} savedSeeds={savedSeeds} edited={seedDraft !== undefined}
       gridChanged={gridChanged && !rebindSeeds}
       disabled={!desktop || !valid || !active || batchBusy || generating} busySaving={busy} nativeUnavailable={unavailable}

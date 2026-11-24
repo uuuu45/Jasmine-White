@@ -6,6 +6,7 @@ from functools import lru_cache
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
+from itertools import zip_longest
 import json
 import math
 import os
@@ -675,6 +676,338 @@ class SpeedGrid:
         return np.flatnonzero(~(inside & unblanked & ((u != 0) | (v != 0)))).tolist()
 
 
+AUTO_SEED_LIMIT = 80
+AUTO_BATCH_SEED_LIMIT = 64
+
+
+def adjacent(mask):
+    padded = np.pad(mask, 1)
+    return padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
+
+
+class SeedField:
+    def __init__(self, grid, frame):
+        self.grid = grid
+        nodes = grid.rows(frame.valid)
+        self.valid = nodes[:-1, :-1] & nodes[1:, :-1] & nodes[:-1, 1:] & nodes[1:, 1:]
+        self.uv = [np.where(frame.valid, frame.column(name), 0.) for name in ('u', 'v')]
+        u, v = (grid.rows(component) for component in self.uv)
+        derivatives = []
+        for values in (u, v):
+            delta_x = ((values[:-1, 1:] - values[:-1, :-1]) + (values[1:, 1:] - values[1:, :-1])) * .5
+            delta_y = ((values[1:, :-1] - values[:-1, :-1]) + (values[1:, 1:] - values[:-1, 1:])) * .5
+            derivatives.extend((delta_x, delta_y))
+        ux, uy, vx, vy = derivatives
+        speed = np.hypot(u, v)
+        scale = float(np.percentile(speed[nodes], 75)) if nodes.any() else 0.
+        local_speed = (speed[:-1, :-1] + speed[:-1, 1:] + speed[1:, :-1] + speed[1:, 1:]) * .25
+        variation = np.hypot(np.hypot(ux, uy), np.hypot(vx, vy))
+        noise = float(np.median(variation[self.valid])) if self.valid.any() else 0.
+        changing = (variation > max(scale * .04, noise * 2.0)) & (variation > local_speed * .36)
+        # The discriminant of the local velocity Jacobian identifies resolved rotation.
+        du_dx, dv_dx = (component / np.diff(grid.x)[None, :] for component in (ux, vx))
+        du_dy, dv_dy = (component / np.diff(grid.y)[:, None] for component in (uy, vy))
+        swirl = np.sqrt(np.maximum(0., -(du_dx - dv_dy)**2 - 4 * du_dy * dv_dx)) * .5
+        cell_size = np.minimum(np.diff(grid.x)[None, :], np.diff(grid.y)[:, None])
+        rotation = self.valid & (swirl * cell_size > max(scale * .03, noise * .6))
+        clockwise = rotation & (dv_dx < du_dy)
+        counterclockwise = rotation & (dv_dx > du_dy)
+        self.rotation = (clockwise & adjacent(clockwise)) | (counterclockwise & adjacent(counterclockwise))
+        feature = self.valid & (changing | self.rotation)
+        self.features = feature & adjacent(feature)
+
+    def paths(self, points):
+        """Return visited cell IDs for each trial line, with a fixed integration budget."""
+        grid = self.grid
+        width = self.valid.shape[1]
+        lower = np.array([grid.x[0], grid.y[0]])
+        upper = np.array([grid.x[-1], grid.y[-1]])
+        step = .6 * min(np.median(np.diff(grid.x)), np.median(np.diff(grid.y)))
+        steps = 64
+        count = len(points)
+        hits = np.full((steps, count * 2), -1, dtype=np.int32)
+        if not count:
+            return hits.T.reshape(0, steps * 2)
+        positions = np.tile(np.asarray(points, dtype=float), (2, 1))
+        direction = np.repeat([step, -step], count)
+        active = np.ones(count * 2, dtype=bool)
+
+        def velocity(at, active):
+            clipped = at.clip(lower, upper)
+            row, col, dx, dy = grid.cells(*clipped.T)
+            u, v = (grid.interpolate(data, row, col, dx, dy) for data in self.uv)
+            length = np.hypot(u, v)
+            active = active & np.all((at > lower) & (at < upper), axis=1) & self.valid[row, col] & (length > 0)
+            delta = np.column_stack((u, v)) / np.where(active, length, 1.)[:, None] * direction[:, None]
+            return delta, active, row * width + col
+
+        for index in range(steps):
+            delta, active, cells = velocity(positions, active)
+            if not active.any():
+                break
+            hits[index, active] = cells[active]
+            delta, active, _ = velocity(positions + delta * .5, active)
+            previous = positions.copy()
+            positions[active] += delta[active]
+            active &= np.any(positions != previous, axis=1)
+        return hits.reshape(steps, 2, count).transpose(2, 1, 0).reshape(count, steps * 2)
+
+
+@dataclass(frozen=True)
+class SeedTile:
+    top: int
+    bottom: int
+    left: int
+    right: int
+
+    @property
+    def region(self):
+        return np.s_[self.top:self.bottom, self.left:self.right]
+
+    def split(self):
+        rows = (self.top, (self.top + self.bottom) // 2, self.bottom) if self.bottom - self.top > 2 else (self.top, self.bottom)
+        cols = (self.left, (self.left + self.right) // 2, self.right) if self.right - self.left > 2 else (self.left, self.right)
+        return [SeedTile(a, b, c, d) for a, b in zip(rows, rows[1:]) for c, d in zip(cols, cols[1:])]
+
+    def centre(self, eligible):
+        rows, cols = np.nonzero(eligible[self.region])
+        if not len(rows):
+            return None
+        distance = (rows - (self.bottom - self.top - 1) * .5)**2 + (cols - (self.right - self.left - 1) * .5)**2
+        index = distance.argmin()
+        return int(rows[index] + self.top), int(cols[index] + self.left)
+
+
+def seed_tiles(shape, width):
+    rows, cols = shape
+    return [SeedTile(row, min(row + width, rows), col, min(col + width, cols))
+            for row in range(0, rows, width) for col in range(0, cols, width)]
+
+
+def cell_point(grid, cell):
+    row, col = cell
+    return (float((grid.x[col] + grid.x[col + 1]) * .5), float((grid.y[row] + grid.y[row + 1]) * .5))
+
+
+def cover_paths(covered, paths, index):
+    for mask, samples in zip(covered, paths):
+        visited = samples[index]
+        mask.flat[visited[visited >= 0]] = True
+
+
+def refine_points(grid, candidates, fields, covered, budget):
+    if budget <= 0:
+        return []
+    # Interleave quadrants so a limited seed budget covers both ends of the domain.
+    quadrants = [[], [], [], []]
+    for row, col in dict.fromkeys(cell for cell in candidates if cell is not None):
+        quadrant = 2 * (row >= (len(grid.y) - 1) // 2) + (col >= (len(grid.x) - 1) // 2)
+        quadrants[quadrant].append(cell_point(grid, (row, col)))
+    points = [point for quartet in zip_longest(*quadrants) for point in quartet if point is not None]
+    if not points:
+        return []
+    paths = [field.paths(points) for field in fields]
+    accepted = []
+    for index, point in enumerate(points):
+        novel = False
+        for mask, samples in zip(covered, paths):
+            ids = np.unique(samples[index])
+            ids = ids[ids >= 0]
+            minimum = max(min(3, ids.size), math.ceil(ids.size * .25))
+            if ids.size and np.count_nonzero(~mask.flat[ids]) >= minimum:
+                novel = True
+                break
+        if novel:
+            accepted.append(point)
+            cover_paths(covered, paths, index)
+            if len(accepted) >= budget:
+                break
+    return accepted
+
+
+@dataclass
+class AutoSeedPlan:
+    points: list
+    shared: list
+    tiles: list
+    valid: np.ndarray
+    features: np.ndarray
+
+    def supplement(self, grid, frame, points):
+        if len(points) >= AUTO_SEED_LIMIT:
+            return []
+        field = SeedField(grid, frame)
+        target = field.features & ~(self.features | adjacent(self.features))
+        target &= adjacent(target)
+        if not target.any():
+            return []
+        covered = np.zeros_like(field.valid)
+        paths = field.paths(points).ravel()
+        covered.flat[paths[paths >= 0]] = True
+        target &= ~covered
+        tiles = seed_tiles(target.shape, 3)
+        rotating = target & field.rotation
+        candidates = [tile.centre(rotating) for tile in tiles] + [tile.centre(target) for tile in tiles]
+        return refine_points(grid, candidates, [field], [covered], min(8, AUTO_SEED_LIMIT - len(points)))
+
+
+def auto_seed_plan(grid, frames):
+    fields = [SeedField(grid, frame) for frame in frames]
+    valid = np.count_nonzero([field.valid for field in fields], axis=0) >= (len(fields) + 1) // 2
+    features = np.logical_or.reduce([field.features for field in fields])
+    padded = np.pad(valid, 1)
+    boundary = valid & ~(padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:])
+    edge = valid & (boundary | adjacent(boundary))
+    interior = valid & features
+    target = edge | interior
+    rotation = np.logical_or.reduce([field.rotation for field in fields])
+    width = max(8, 2**math.ceil(math.log2(math.sqrt(valid.size / 60))))
+    while math.ceil(valid.shape[0] / width) * math.ceil(valid.shape[1] / width) > 60:
+        width *= 2
+    tiles = [tile for tile in seed_tiles(valid.shape, width) if valid[tile.region].any()]
+    shared = []
+    points = []
+    covered = [np.zeros_like(valid) for _ in fields]
+    base_candidates = []
+    for tile in tiles:
+        # Coarse anchors stay on the same coordinates for a coincident DAT grid.
+        centre = ((tile.top + tile.bottom - 1) // 2, (tile.left + tile.right - 1) // 2)
+        if valid[centre]:
+            shared.append(cell_point(grid, centre))
+        else:
+            base_candidates.append(tile.centre(valid))
+    points.extend(shared)
+    paths = [field.paths(shared) for field in fields]
+    for index in range(len(shared)):
+        cover_paths(covered, paths, index)
+    points.extend(refine_points(grid, base_candidates, fields, covered,
+                               min(12, AUTO_BATCH_SEED_LIMIT - len(points))))
+    for iteration in range(3):
+        remaining = AUTO_BATCH_SEED_LIMIT - len(points)
+        if remaining <= 0:
+            break
+        uncovered = target & ~np.logical_or.reduce(covered)
+        uncovered_edge = uncovered & edge
+        uncovered_interior = uncovered & interior
+        rotating = uncovered & rotation
+        boundary_candidates, field_candidates, next_tiles = [], [], []
+        for tile in tiles:
+            refine = (target if iteration == 0 else uncovered)[tile.region].any()
+            if not refine:
+                next_tiles.append(tile)
+                continue
+            for child in tile.split():
+                if valid[child.region].any():
+                    next_tiles.append(child)
+                    boundary_candidates.append(child.centre(uncovered_edge))
+                    field_candidates.append(child.centre(rotating) or child.centre(uncovered_interior))
+        budget = math.ceil(remaining / (3 - iteration))
+        boundary_budget = budget // 2 if any(field_candidates) else budget
+        additions = refine_points(grid, boundary_candidates, fields, covered, boundary_budget)
+        additions += refine_points(grid, field_candidates, fields, covered, budget - len(additions))
+        points.extend(additions)
+        if next_tiles == tiles and not additions:
+            break
+        tiles = next_tiles
+    return AutoSeedPlan(points, shared, tiles, valid, features)
+
+
+def prepare_auto_seed_plan(grid, sources, frame, index, units, calibration):
+    samples = []
+    for position in np.linspace(0, len(sources) - 1, min(5, len(sources)), dtype=int):
+        sample = frame if position == index else read_speed_frame(sources[position], units, calibration)
+        if SpeedGrid.from_frame(sample, units).key != grid.key:
+            raise ValueError(f'DAT 批次网格或单位不一致：{sources[position].name}')
+        samples.append(sample)
+    return auto_seed_plan(grid, samples)
+
+
+def seed_mesh_tiles(plan):
+    for tile in plan.tiles:
+        if plan.valid[tile.region].all():
+            yield tile
+        else:
+            for row in range(tile.top, tile.bottom):
+                for col in range(tile.left, tile.right):
+                    if plan.valid[row, col]:
+                        yield SeedTile(row, row + 1, col, col + 1)
+
+
+def seed_mesh_segments(grid, plan):
+    segments = set()
+    for tile in seed_mesh_tiles(plan):
+        x0, x1 = float(grid.x[tile.left]), float(grid.x[tile.right])
+        y0, y1 = float(grid.y[tile.top]), float(grid.y[tile.bottom])
+        segments.update(((x0, y0, x1, y0), (x0, y1, x1, y1), (x0, y0, x0, y1), (x1, y0, x1, y1)))
+    return sorted(segments)
+
+
+def export_seed_mesh(path, segments, units):
+    if not segments:
+        return
+    nodes = sorted({node for edge in segments for node in (edge[:2], edge[2:])})
+    ids = {node: index for index, node in enumerate(nodes, 1)}
+    with path.open('w', encoding='ascii') as stream:
+        stream.write(f'TITLE="Streamline seed mesh ({units})"\nVARIABLES="X","Y"\n')
+        stream.write(f'ZONE T="Seed mesh", NODES={len(nodes)}, ELEMENTS={len(segments)}, DATAPACKING=POINT, ZONETYPE=FELINESEG\n')
+        stream.writelines(f'{x:.15g} {y:.15g}\n' for x, y in nodes)
+        stream.writelines(f'{ids[edge[:2]]} {ids[edge[2:]]}\n' for edge in segments)
+
+
+def write_seed_mesh_png(path, grid, plan, segments, units, caption=''):
+    xmin, xmax, ymin, ymax = grid.bounds
+    scale = min(1040 / (xmax - xmin), 920 / (ymax - ymin))
+    width = max(2, round((xmax - xmin) * scale))
+    height = max(2, round((ymax - ymin) * scale))
+    canvas_width = max(720, width + 164)
+    left, top = (canvas_width - width) // 2, 139
+    image = Image.new('RGB', (canvas_width, top + height + 125), '#ffffff')
+    draw = ImageDraw.Draw(image)
+    text, muted, mesh = '#183141', '#516977', '#62808d'
+    shared_color, refined_color = '#1266a0', '#d45516'
+    fonts = Path('C:/Windows/Fonts')
+    label = fonts / 'arial.ttf'
+    bold = fonts / 'arialbd.ttf'
+    normal = ImageFont.truetype(str(label), 22) if label.exists() else ImageFont.load_default(size=22)
+    heading = ImageFont.truetype(str(bold), 32) if bold.exists() else ImageFont.load_default(size=32)
+    unit = 'px' if units == 'pixel' else 'mm'
+
+    def project(x, y):
+        return left + (x - xmin) * width / (xmax - xmin), top + (y - ymin) * height / (ymax - ymin)
+
+    draw.text((42, 30), 'Adaptive streamline seed mesh', fill=text, font=heading)
+    summary = '   |   '.join(part for part in (caption, f'{len(plan.points)} fixed seeds') if part)
+    draw.text((42, 72), summary, fill=muted, font=normal)
+    draw.rectangle((left, top, left + width, top + height), fill='#f6f7f8')
+    for tile in seed_mesh_tiles(plan):
+        draw.rectangle((*project(grid.x[tile.left], grid.y[tile.top]),
+                        *project(grid.x[tile.right], grid.y[tile.bottom])), fill='#e5eff2')
+    for x0, y0, x1, y1 in segments:
+        draw.line((*project(x0, y0), *project(x1, y1)), fill=mesh, width=1)
+    shared = set(plan.shared)
+    for point in plan.points:
+        x, y = project(*point)
+        color = shared_color if point in shared else refined_color
+        draw.ellipse((x - 5, y - 5, x + 5, y + 5), fill=color, outline='#ffffff', width=1)
+    draw.rectangle((left, top, left + width, top + height), outline=text, width=1)
+    for value in np.linspace(xmin, xmax, 6 if width > 480 else 3 if width > 180 else 2):
+        x, y = project(value, ymax)
+        draw.line((x, y, x, y + 6), fill=text, width=1)
+        draw.text((x, y + 10), f'{value:.4g}', anchor='mt', fill=muted, font=normal)
+    for value in np.linspace(ymin, ymax, 6 if height > 350 else 3 if height > 100 else 2):
+        x, y = project(xmin, value)
+        draw.line((x - 6, y, x, y), fill=text, width=1)
+        draw.text((x - 10, y), f'{value:.4g}', anchor='rm', fill=muted, font=normal)
+    draw.text((left + width * .5, top + height + 42), f'X ({unit})', anchor='mt', fill=text, font=normal)
+    draw.text((left, top - 9), f'Y ({unit})', anchor='lb', fill=text, font=normal)
+    legend_y = top + height + 96
+    for x, color, name in ((42, shared_color, f'Coarse anchors ({len(shared)})'),
+                           (325, refined_color, f'Refined seeds ({len(plan.points) - len(shared)})')):
+        draw.ellipse((x, legend_y - 6, x + 12, legend_y + 6), fill=color)
+        draw.text((x + 22, legend_y), name, anchor='lm', fill=text, font=normal)
+    image.save(path)
+
+
 def seed_points(value):
     if not isinstance(value, list) or len(value) > 256 or any(
         not isinstance(point, list) or len(point) != 2 or any(
@@ -865,6 +1198,9 @@ class SpeedRendering:
     direction: str
     grid_key: str
     skipped: dict
+    automatic: AutoSeedPlan | None = None
+    supplements: dict | None = None
+    valid_counts: dict | None = None
 
     def prepare(self, index, source, frame=None):
         frame = frame if frame is not None else read_speed_frame(source, self.units, self.calibration)
@@ -874,7 +1210,13 @@ class SpeedRendering:
         invalid = grid.invalid_seeds(frame, self.points)
         if invalid:
             self.skipped[index] = invalid
-        return frame, grid, [point for i, point in enumerate(self.points) if i not in invalid]
+        selected = [point for i, point in enumerate(self.points) if i not in invalid]
+        if self.automatic is not None:
+            if index not in self.supplements:
+                self.supplements[index] = self.automatic.supplement(grid, frame, selected)
+            selected.extend(self.supplements[index])
+            self.valid_counts[index] = len(selected)
+        return frame, grid, selected
 
 
 def build_speed_layout(exe, output, frame, grid, limits, units, points, direction, width, timeout, custom=None):
@@ -894,7 +1236,7 @@ def build_speed_layout(exe, output, frame, grid, limits, units, points, directio
             publish_png(stage / 'preview.png', output.parent / 'preview.png', width)
 
 
-def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom):
+def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom, calibration):
     grid = SpeedGrid.from_frame(frame, units)
     levels = speed_levels(limits)
     palette = speed_band_colors(levels)
@@ -905,6 +1247,12 @@ def speed_preview(exe, output, sources, frame, index, preview, limits, units, ti
     output.mkdir(parents=True, exist_ok=True)
     write_picker(output / 'picker.png', frame, grid, levels, palette)
     if preview.get('embedded') is True:
+        if preview.get('autoSeeds') is True:
+            plan = prepare_auto_seed_plan(grid, sources, frame, index, units, calibration)
+            invalid = set(grid.invalid_seeds(frame, plan.points))
+            points = [point for i, point in enumerate(plan.points) if i not in invalid]
+            details['autoPoints'] = points + plan.supplement(grid, frame, points)
+            details['autoMesh'] = seed_mesh_segments(grid, plan)
         valid = frame.valid
         field = dict(x=grid.x.tolist(), y=grid.y.tolist(), valid=grid.rows(valid).ravel().tolist())
         for component in ('u', 'v'):
@@ -943,7 +1291,7 @@ def build_speed_zones(exe, output, frames, speed, limits, timeout):
         verify_lpk(stage / 'speed_zones.lpk')
         output.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(stage / 'speed_zones.lpk', output / 'speed_zones.lpk')
-    if not speed.skipped:
+    if not speed.skipped and not (speed.supplements and any(speed.supplements.values())):
         return 1
 
     # A layout stores the initial seed set. Reapply each zone's valid subset when masks change.
@@ -998,15 +1346,23 @@ def execute_speed(request):
     custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')
     custom = Path(custom) if custom else None
     if preview is not None:
-        return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom)
+        return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom, calibration)
 
     stored = settings.get('streamlineSeeds') or {}
-    points = seed_points(stored.get('points', []))
-    if not points or not stored.get('grid') or stored.get('units') != units:
-        raise ValueError('出图前请预览当前 DAT 批次并确认流线起点及单位。')
-    # Experiment points are absolute data coordinates. Each receiving batch still checks its own grid.
-    grid_key = SpeedGrid.from_frame(first, units).key if settings.get('usesExperimentStreamlineSeeds') else stored['grid']
-    speed = SpeedRendering(units, calibration, points, seed_direction(stored), grid_key, {})
+    grid = SpeedGrid.from_frame(first, units)
+    automatic = None
+    if settings.get('automaticSeeds') or not stored.get('points'):
+        progress('seeds', 0, 1, '从采样 DAT 迭代生成布种网格。')
+        automatic = prepare_auto_seed_plan(grid, sources, first, 0, units, calibration)
+        speed = SpeedRendering(units, calibration, automatic.points, 'both', grid.key, {}, automatic, {}, {})
+        progress('seeds', 1, 1, f'已生成 {len(automatic.points)} 个自动流线起点。')
+    else:
+        points = seed_points(stored['points'])
+        if not stored.get('grid') or stored.get('units') != units:
+            raise ValueError('出图前请预览当前 DAT 批次并确认流线起点及单位。')
+        # Experiment points are absolute data coordinates. Each receiving batch still checks its own grid.
+        grid_key = grid.key if settings.get('usesExperimentStreamlineSeeds') else stored['grid']
+        speed = SpeedRendering(units, calibration, points, seed_direction(stored), grid_key, {})
     _, grid, first_points = speed.prepare(1, sources[0], first)
     qualities = [(tag, integer(settings, key, default, maximum=8000))
                  for toggle, tag, key, default in (('normalPng', 'png', 'width', 1920),
@@ -1041,8 +1397,21 @@ def execute_speed(request):
         item = {'frame': frame_stem(number), 'source': source.name}
         if number in speed.skipped:
             item['skippedSeeds'] = speed.skipped[number]
+        if automatic is not None:
+            item['validSeedCount'] = speed.valid_counts[number]
+            if speed.supplements[number]:
+                item['addedSeeds'] = speed.supplements[number]
         index.append(item)
     (output / 'frame_index.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    if automatic is not None:
+        mesh = seed_mesh_segments(grid, automatic)
+        export_seed_mesh(output / 'seed_mesh.dat', mesh, units)
+        if mesh and settings.get('seedMeshPng'):
+            write_seed_mesh_png(output / 'seed_mesh.png', grid, automatic, mesh, units)
+            files += 1
+        metadata = dict(version=1, units=units, grid=grid.key, direction=speed.direction,
+                        sharedPoints=automatic.shared, points=automatic.points)
+        (output / 'streamline_seeds.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     skipped_message = f'{len(speed.skipped)} 帧自动跳过了无法生成流线的起点。' if speed.skipped else None
     progress('done', len(frames), len(frames), skipped_message)
     return dict(path=str(output), files=files, template=str(template))

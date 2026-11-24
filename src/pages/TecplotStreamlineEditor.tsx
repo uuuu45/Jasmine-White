@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type MouseEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Crosshair, ExternalLink, FileUp, RefreshCw, SplitSquareHorizontal } from 'lucide-react'
-import { Panel } from '../components'
+import { Panel, Toggle } from '../components'
 import { drawTecplotStreamlines, type TecplotFieldGrid, type TecplotStreamlineResult } from './tecplotLocalStreamlines'
 import type { TecplotTraceReply, TecplotTraceRequest } from './tecplotLocalStreamlines.worker'
 import {
@@ -18,6 +18,8 @@ type FieldPreview = Omit<TecplotPreview, 'invalidSeeds' | 'previewPng' | 'templa
   levels: number[]
   palette: [number, number, number][]
   matlabPreview: boolean
+  autoPoints?: TecplotPoint[]
+  autoMesh?: [number, number, number, number][]
 }
 type TraceRequest = { key: string; points: TecplotPoint[]; direction: TecplotDirection }
 
@@ -101,7 +103,10 @@ function SpeedLegend({ palette, levels, range, units }: Pick<FieldPreview, 'pale
   </div>
 }
 
-function StreamlineOverlay({ bounds, lines }: { bounds: FieldPreview['bounds']; lines: TecplotStreamlineResult['lines'] }) {
+function StreamlineOverlay({ bounds, lines, mesh, points }: {
+  bounds: FieldPreview['bounds']; lines: TecplotStreamlineResult['lines']
+  mesh?: FieldPreview['autoMesh']; points?: TecplotPoint[]
+}) {
   const canvas = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const element = canvas.current
@@ -116,14 +121,38 @@ function StreamlineOverlay({ bounds, lines }: { bounds: FieldPreview['bounds']; 
       element.width = Math.round(width * scale)
       element.height = Math.round(height * scale)
       context.setTransform(scale, 0, 0, scale, 0, 0)
+      const [left, right, top, bottom] = bounds
+      const x = (coordinate: number) => (coordinate - left) * width / (right - left)
+      const y = (coordinate: number) => (coordinate - top) * height / (bottom - top)
+      if (mesh?.length) {
+        context.beginPath()
+        for (const [x0, y0, x1, y1] of mesh) {
+          context.moveTo(x(x0), y(y0))
+          context.lineTo(x(x1), y(y1))
+        }
+        context.strokeStyle = 'rgba(13, 86, 106, .76)'
+        context.lineWidth = .8
+        context.stroke()
+      }
       drawTecplotStreamlines(context, width, height, bounds, lines)
+      if (points?.length) {
+        context.fillStyle = '#df6119'
+        context.strokeStyle = '#ffffff'
+        context.lineWidth = 1
+        for (const [px, py] of points) {
+          context.beginPath()
+          context.arc(x(px), y(py), 2.7, 0, 2 * Math.PI)
+          context.fill()
+          context.stroke()
+        }
+      }
     }
     paint()
     const size = new ResizeObserver(paint)
     size.observe(frame)
     return () => size.disconnect()
-  }, [bounds, lines])
-  return <canvas ref={canvas} aria-hidden="true" />
+  }, [bounds, lines, mesh, points])
+  return <canvas ref={canvas} data-seed-mesh={Boolean(mesh?.length)} aria-hidden="true" />
 }
 
 const noLines: TecplotStreamlineResult['lines'] = []
@@ -135,6 +164,11 @@ interface EditorProps {
   coordinates: string
   direction: TecplotDirection
   points: TecplotPoint[]
+  automatic: boolean
+  forceAutomatic: boolean
+  onAutomatic: (value: boolean) => void
+  showSeedMesh: boolean
+  onShowSeedMesh: (value: boolean) => void
   issue: string
   savedSeeds?: TecplotSeedSelection | null
   edited: boolean
@@ -148,7 +182,8 @@ interface EditorProps {
 }
 
 export function TecplotStreamlineEditor({ request, units, global, coordinates, direction, points, issue,
-  savedSeeds, edited, gridChanged, canResetSeeds, disabled, busySaving, nativeUnavailable, onEdit, onPreview }: EditorProps) {
+  automatic, forceAutomatic, onAutomatic, showSeedMesh, onShowSeedMesh, savedSeeds, edited, gridChanged, canResetSeeds,
+  disabled, busySaving, nativeUnavailable, onEdit, onPreview }: EditorProps) {
   const [frame, setFrame] = useState<number | ''>(1)
   const [reload, setReload] = useState(0)
   const [pending, setPending] = useState(false)
@@ -158,9 +193,11 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
   const [native, setNative] = useState<{ preview: TecplotPreview; key: string }>()
   const preview = loaded?.request === request ? loaded.preview : undefined
   const matchesFrame = Boolean(preview && preview.frame === frame)
-  const traces = useTraces(matchesFrame ? preview?.field : undefined, points, direction)
+  const visiblePoints = automatic ? preview?.autoPoints ?? [] : points
+  const visibleDirection = automatic ? 'both' : direction
+  const traces = useTraces(matchesFrame ? preview?.field : undefined, visiblePoints, visibleDirection)
   const invalid = traces.result?.invalidSeeds ?? []
-  const comparisonKey = `${request}:${frame}:${direction}:${pointText(points)}`
+  const comparisonKey = `${request}:${frame}:${visibleDirection}:${pointText(visiblePoints)}`
   const comparison = native?.key === comparisonKey ? native.preview : undefined
   const canPreview = typeof frame === 'number' && Number.isInteger(frame) && frame >= 1 && (!preview || frame <= preview.total)
   const editingLocked = busy || busySaving
@@ -178,7 +215,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
         setNative(undefined)
         try {
           const { root, case: name, draft, preprocessing } = JSON.parse(request)
-          const rendered = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, draft, frame, preprocessing })
+          const rendered = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, draft, frame, preprocessing, automatic })
           if (!superseded) {
             setLoaded({ request, preview: rendered })
             onPreview({ request, grid: rendered.grid, units: rendered.units, matlabPreview: rendered.matlabPreview })
@@ -187,7 +224,8 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
           if (!superseded) {
             setLoaded(undefined)
             onPreview(undefined)
-            setMessage({ text: String(error), error: true })
+            const text = String(error)
+            setMessage({ text, error: !text.startsWith('此工况暂无正式 DAT') })
           }
         } finally {
           setPending(false)
@@ -198,7 +236,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
       superseded = true
       window.clearTimeout(timer)
     }
-  }, [request, frame, disabled, canPreview, reload, onPreview])
+  }, [request, frame, automatic, disabled, canPreview, reload, onPreview])
 
   function setCoordinates(value: string) {
     onEdit({ coordinates: value, direction })
@@ -206,13 +244,15 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
   }
 
   async function nativePreview(open: boolean) {
-    if (locked || !matchesFrame || issue || nativeUnavailable) return
+    if (locked || !matchesFrame || (!automatic && issue) || nativeUnavailable) return
     setBusy(true)
     setMessage(undefined)
     try {
       const { root, case: name, draft, preprocessing } = JSON.parse(request)
       const args = { root, case: name, draft, preprocessing }
-      const rendered = comparison ?? await invoke<TecplotPreview>('preview_tecplot_case', { ...args, frame, points, direction })
+      const rendered = comparison ?? await invoke<TecplotPreview>('preview_tecplot_case', {
+        ...args, frame, points: visiblePoints, direction: visibleDirection,
+      })
       setNative({ preview: rendered, key: comparisonKey })
       if (open) await invoke('open_tecplot_preview', { ...args, template: rendered.template })
     } catch (error) {
@@ -223,7 +263,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
   }
 
   function addPoint(event: MouseEvent<HTMLImageElement>) {
-    if (!preview || preview.frame !== frame || locked || issue || points.length >= maxStreamlinePoints) return
+    if (forceAutomatic || !preview || preview.frame !== frame || locked || issue || points.length >= maxStreamlinePoints) return
     const rect = event.currentTarget.getBoundingClientRect()
     const point = pointFromPicker(preview.bounds, (event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height)
     setMessage(undefined)
@@ -256,12 +296,18 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
   const plotWidth = bounds ? Math.min(840, 520 * (bounds[1] - bounds[0]) / (bounds[3] - bounds[2])) : 0
 
   return <Panel title="流线起点" className="tecplot-panel tecplot-seed-panel">
+    <label className="toggle">
+      <input type="checkbox" checked={forceAutomatic} disabled={editingLocked}
+        onChange={event => onAutomatic(event.target.checked)} />
+      优先使用自动网格选点
+    </label>
+    {automatic && <Toggle checked={showSeedMesh} onChange={onShowSeedMesh}>显示选点网格</Toggle>}
     <div className="tecplot-seed-toolbar">
       <label className="field"><span>预览帧{preview ? `（共 ${preview.total} 帧）` : ''}</span>
         <input type="number" min={1} max={preview?.total} step={1} value={frame} disabled={editingLocked}
           onChange={event => { onPreview(undefined); setFrame(event.target.value === '' ? '' : event.target.valueAsNumber) }} />
       </label>
-      <label className="field"><span>积分方向</span><select value={direction} disabled={editingLocked}
+      <label className="field"><span>积分方向</span><select value={visibleDirection} disabled={editingLocked || forceAutomatic}
         onChange={event => onEdit({ coordinates, direction: event.target.value as TecplotDirection })}>
         {Object.entries(tecplotDirections).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
@@ -273,13 +319,15 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
     </div>
     {preview && bounds && <div className="tecplot-seed-frames" data-comparing={Boolean(comparison)}>
       <figure>
-        <figcaption>内置流线预览 · {preview.source}</figcaption>
+        <figcaption>{automatic ? `自动网格选点（${visiblePoints.length} 个）` : '内置流线预览'} · {preview.source}</figcaption>
         <div className="tecplot-streamline-chart" style={{ gridTemplateColumns: `minmax(0, calc(${plotWidth}px + 3rem)) min-content` }}>
           <div className="tecplot-streamline-axes">
             <CoordinateAxis vertical label={`Y (${coordinateUnit})`} low={bounds[2]} high={bounds[3]} />
-            <div className="tecplot-seed-picker" data-enabled={matchesFrame && !locked && !issue}>
+            <div className="tecplot-seed-picker" data-enabled={!forceAutomatic && matchesFrame && !locked && !issue}>
               <img src={imageSource(preview.pickerPng)} alt="速度场点选图。也可在下方输入 X、Y 坐标。" onClick={addPoint} draggable={false} />
-              <StreamlineOverlay bounds={bounds} lines={traces.lines} />
+              <StreamlineOverlay bounds={bounds} lines={traces.lines}
+                mesh={automatic && showSeedMesh ? preview.autoMesh : undefined}
+                points={automatic && showSeedMesh && matchesFrame ? visiblePoints : undefined} />
             </div>
             <CoordinateAxis label={`X (${coordinateUnit})`} low={bounds[0]} high={bounds[1]} />
           </div>
@@ -291,33 +339,33 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
         <img src={imageSource(comparison.previewPng)} alt="Tecplot 原生速度云图与流线预览" />
       </figure>}
     </div>}
-    <label className="field"><span>起点坐标（{coordinateUnit}）</span>
+    {!forceAutomatic && <label className="field"><span>起点坐标（{coordinateUnit}）</span>
       <textarea rows={4} value={coordinates} disabled={editingLocked} placeholder="每行一组 X, Y，例如 120, 160"
         spellCheck={false} onChange={event => setCoordinates(event.target.value)} />
-    </label>
-    {issue && <small role="alert">{issue}</small>}
+    </label>}
+    {!forceAutomatic && issue && <small role="alert">{issue}</small>}
     {traces.error && <small role="alert">{traces.error}</small>}
     {matchesFrame && invalid.length > 0 && <small role="status">当前帧自动跳过 {invalid.length} 个无法生成流线的起点。</small>}
     <div className="tecplot-seed-actions">
-      <button type="button" className="button" disabled={locked || !matchesFrame || Boolean(issue || nativeUnavailable)}
+      <button type="button" className="button" disabled={locked || !matchesFrame || Boolean((!automatic && issue) || nativeUnavailable)}
         title={nativeUnavailable || undefined} aria-expanded={Boolean(comparison)}
         onClick={() => comparison ? setNative(undefined) : void nativePreview(false)}>
         <SplitSquareHorizontal size={16} />{comparison ? '收起 Tecplot 对照' : '与 Tecplot 对照'}</button>
-      <button type="button" className="button" disabled={locked || !matchesFrame || Boolean(issue || nativeUnavailable)}
+      <button type="button" className="button" disabled={locked || !matchesFrame || Boolean((!automatic && issue) || nativeUnavailable)}
         title={nativeUnavailable || undefined} onClick={() => void nativePreview(true)}>
         <ExternalLink size={16} />在 Tecplot 打开</button>
-      <label className="button tecplot-seed-import" data-disabled={editingLocked || Boolean(issue)}>
+      {!forceAutomatic && <label className="button tecplot-seed-import" data-disabled={editingLocked || Boolean(issue)}>
         <FileUp size={16} />导入录制宏坐标
         <input type="file" accept=".mcr" disabled={editingLocked || Boolean(issue)} onChange={event => void importMacro(event)} />
-      </label>
-      {canResetSeeds && <button type="button" className="button" disabled={editingLocked}
+      </label>}
+      {!forceAutomatic && canResetSeeds && <button type="button" className="button" disabled={editingLocked}
         onClick={() => { onEdit(null); setMessage(undefined) }}>{global ? '清空全局起点' : '使用全局起点'}</button>}
-      {!edited && gridChanged && <button type="button" className="button" disabled={editingLocked}
+      {!forceAutomatic && !edited && gridChanged && <button type="button" className="button" disabled={editingLocked}
         onClick={() => onEdit({ coordinates, direction })}>将起点用于当前网格</button>}
     </div>
-    {edited && <small role="status">起点修改随{global ? '全局' : '单工况'}配置保存。</small>}
-    {!edited && gridChanged && <small role="status">当前速度场的网格与已保存起点的网格不同。</small>}
-    {!edited && savedSeeds && savedSeeds.units !== units && <small role="status">已保存起点的坐标单位与当前配置不同。</small>}
+    {!forceAutomatic && edited && <small role="status">起点修改随{global ? '全局' : '单工况'}配置保存。</small>}
+    {!forceAutomatic && !edited && gridChanged && <small role="status">当前速度场的网格与已保存起点的网格不同。</small>}
+    {!forceAutomatic && !edited && savedSeeds && savedSeeds.units !== units && <small role="status">已保存起点的坐标单位与当前配置不同。</small>}
     {!disabled && !canPreview && <small>请输入 {preview ? `1–${preview.total} 之间的` : '大于或等于 1 的'}整数帧号。</small>}
     {message && <small role={message.error ? 'alert' : 'status'}>{message.text}</small>}
   </Panel>

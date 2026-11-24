@@ -57,6 +57,8 @@ type TecplotRunSettings = {
   timeoutSeconds: number
   parallelWorkers: number
   streamlineSeeds?: TecplotSeedSelection | null
+  automaticSeeds?: boolean
+  seedMeshPng?: boolean
   nativeZones?: boolean
 }
 
@@ -86,6 +88,7 @@ const stageLabels: Record<string, string> = {
   awaitSeeds: '等待确认流线起点',
   read: '检查 DAT 网格与单位',
   sample: '抽样计算色标',
+  seeds: '迭代选点',
   prepare: '准备出图数据',
   template: '准备 LPK 模板',
   render: '正在批量出图',
