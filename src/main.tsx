@@ -2,6 +2,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import { InputContextMenu } from './InputContextMenu'
 import { pluginRestartKey } from './pages/Settings'
 import './styles/tokens.css'
 import './styles/workstation.css'
@@ -18,5 +19,5 @@ function restorePluginPage() {
 }
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode><App restorePlugins={restorePluginPage()} /></StrictMode>,
+  <StrictMode><App restorePlugins={restorePluginPage()} /><InputContextMenu /></StrictMode>,
 )

@@ -4,6 +4,7 @@ mod archive;
 mod builtin_python;
 mod conditions;
 mod experiment;
+mod input_clipboard;
 mod mask_editor;
 mod matlab_desktop;
 mod piv_batch;
@@ -66,6 +67,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             toolchain::detect_toolchain,
+            input_clipboard::read_input_clipboard,
             video::scan_video_sequences,
             video::detect_video_encoder,
             video::choose_video_path,

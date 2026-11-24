@@ -1,6 +1,6 @@
 import { CircleCheck, FlipHorizontal2, FlipVertical2, ImagePlus, Images, Pencil, RotateCcw } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { Panel, Toggle } from '../components'
+import { Panel } from '../components'
 import { PortraitArtwork } from '../PortraitArtwork'
 import {
   backgroundOffsetLimit, clampBackgroundOffset, defaultBackgroundPlacement, isCustomPortraitId,
@@ -20,7 +20,7 @@ export function BackgroundSettings({ background, portraits, selected, changeBack
   const [nameDraft, setNameDraft] = useState<string>()
   const [renaming, setRenaming] = useState(false)
   const placement = background.placements[selected] ?? defaultBackgroundPlacement
-  const custom = isCustomPortraitId(selected) ? portraits.find(option => option.id === selected) : undefined
+  const custom = background.enabled && isCustomPortraitId(selected) ? portraits.find(option => option.id === selected) : undefined
 
   function adjustPlacement(changes: Partial<BackgroundPlacement>) {
     changeBackground({
@@ -67,19 +67,17 @@ export function BackgroundSettings({ background, portraits, selected, changeBack
 
   return <Panel title="背景图库" icon={Images}>
     <div className="stack">
-      <Toggle checked={background.enabled} onChange={enabled => changeBackground({ ...background, enabled })}>显示人物背景</Toggle>
-      <fieldset className="background-gallery" aria-label="背景人物" disabled={!background.enabled || renaming}>
+      <fieldset className="background-gallery" aria-label="背景人物" disabled={renaming}>
         {portraits.map(option => {
-          const checked = selected === option.id
-          return <label key={option.id} className="background-option" title={option.label}>
-            <input type="radio" name="workspace-portrait" value={option.id} checked={checked}
-              onChange={() => {
-                setNameDraft(undefined)
-                changeBackground({ ...background, portrait: option.id })
-              }} />
-            <div className="background-thumbnail"><PortraitArtwork portrait={option} /></div>
-            <span><span className="background-option-name">{option.label}</span>{checked && <CircleCheck size={15} aria-hidden="true" />}</span>
-          </label>
+          const checked = background.enabled && selected === option.id
+          return <button key={option.id} type="button" className="background-option" title={option.label} aria-pressed={checked}
+            onClick={() => {
+              setNameDraft(undefined)
+              changeBackground({ ...background, portrait: option.id, enabled: !checked })
+            }}>
+            <span className="background-thumbnail"><PortraitArtwork portrait={option} /></span>
+            <span className="background-option-label"><span className="background-option-name">{option.label}</span>{checked && <CircleCheck size={15} aria-hidden="true" />}</span>
+          </button>
         })}
       </fieldset>
       <div className="row background-import">
