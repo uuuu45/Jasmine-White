@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core'
-import { Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useState, type CSSProperties } from 'react'
 import { Archive, ChevronRight, Clapperboard, FlaskConical, FolderOpen, Gauge, Layers3, Palette, Settings2, SlidersHorizontal } from 'lucide-react'
 import { version } from '../package.json'
 import jasmineFlower from './assets/jasmine-flower.png'
+import { ExitDialog } from './ExitDialog'
+import { PortraitArtwork } from './PortraitArtwork'
 import { Conditions } from './pages/Conditions'
 import { useConditions } from './pages/useConditions'
 import { Experiment } from './pages/ExperimentPreparation'
@@ -19,7 +21,10 @@ import { usePlugins } from './plugins/usePlugins'
 import { pythonPivPreview } from './plugins/python-piv-preview'
 import { pythonPreprocessing } from './plugins/python-preprocessing'
 import { themes, type Theme } from './themes'
-import { readWorkspaceBackground, saveWorkspaceBackground, workspacePortraits, type WorkspaceBackground } from './workspaceBackground'
+import {
+  defaultBackgroundPlacement, readWorkspaceBackground, saveWorkspaceBackground, workspacePortraits, type WorkspacePortrait,
+} from './workspaceBackground'
+import { readCustomPortrait } from './workspacePortraitFile'
 
 const modules = [
   { id: 'experiment', label: '实验准备', description: '配置实验目录与工况生成参数', icon: FlaskConical },
@@ -48,8 +53,19 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
   }, [restorePlugins])
   const [theme, setTheme] = useState<Theme>('E')
   const [background, setBackground] = useState(readWorkspaceBackground)
+  const [customPortrait, setCustomPortrait] = useState<WorkspacePortrait | null>(null)
+  useEffect(() => {
+    let active = true
+    void readCustomPortrait().then(saved => {
+      if (active) setCustomPortrait(current => current ?? saved)
+    }, () => { /* Built-in portraits stay available. */ })
+    return () => { active = false }
+  }, [])
+  useEffect(() => saveWorkspaceBackground(background), [background])
   const showBackground = background.enabled && background.opacity > 0
-  const portrait = workspacePortraits.find(option => option.id === background.portrait) ?? workspacePortraits[0]
+  const portraits = customPortrait ? [...workspacePortraits, customPortrait] : workspacePortraits
+  const portrait = portraits.find(option => option.id === background.portrait) ?? workspacePortraits[0]
+  const placement = background.placements[portrait.id] ?? defaultBackgroundPlacement
   const experiment = useExperimentPreparation()
   const plugins = usePlugins()
   const toolchain = useToolchain()
@@ -67,9 +83,13 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
     setTheme(next)
   }
 
-  function changeBackground(next: WorkspaceBackground) {
-    setBackground(next)
-    saveWorkspaceBackground(next)
+  function selectImportedPortrait(next: WorkspacePortrait) {
+    setCustomPortrait(next)
+    setBackground(current => ({
+      ...current,
+      portrait: next.id,
+      placements: { ...current.placements, [next.id]: defaultBackgroundPlacement },
+    }))
   }
 
   function navigate(item: Module) {
@@ -111,8 +131,14 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       </label>
     </header>
 
-    {showBackground && <img className="workspace-background" src={portrait.image} alt="" draggable={false}
-      style={{ opacity: background.opacity / 100 }} />}
+    {showBackground && <div className="workspace-background-layer" aria-hidden="true">
+      <div className="workspace-background" data-align={placement.alignment} style={{
+        opacity: background.opacity / 100,
+        '--background-offset': `${placement.offset}px`,
+      } as CSSProperties}>
+        <PortraitArtwork portrait={portrait} placement={placement} />
+      </div>
+    </div>}
 
     {modules.filter(item => visited.has(item.id)).map(item => <main className="workspace" key={item.id}
       hidden={item.id !== current.id} data-portrait={showBackground || undefined}>
@@ -126,7 +152,8 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
       {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
       {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} />}
-      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} background={background} changeBackground={changeBackground}
+      {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} background={background}
+        portraits={portraits} selectedPortrait={portrait.id} changeBackground={setBackground} onImport={selectImportedPortrait}
         plugins={plugins} toolchain={toolchain} restartingBlocked={batch.busy || videoBusy} openPlugins={restorePlugins} />}
     </main>)}
 
@@ -135,5 +162,6 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       <span title={experiment.activeExperiment?.root}>当前实验 <b>{experiment.activeExperiment?.date ?? '未选择'}</b></span>
       <span className="status-end">Jasmine White <b>v{version}</b></span>
     </footer>
+    <ExitDialog />
   </div>
 }

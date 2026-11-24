@@ -16,7 +16,8 @@ use crate::{
     experiment::{directory_exists, is_link, publish_export, stage_name, RESULTS_STAGE},
     piv_batch::{configuration, dat_stage},
     piv_dat::{frame_number, nested_id, published_marker},
-    pivlab::{job_id, JobDirectory, PIV_JOB},
+    piv_tecplot_preview,
+    pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
     pivlab_calculation::effective_calculation,
     tecplot_config::{clean_path, draft_speed_settings, effective_speed_settings, experiment_profile, save_configuration_profile,
         validate_seed_points, EffectiveSettings, Profile, Ranges, RuntimeSettings, SeedUpdate, StreamDirection},
@@ -211,6 +212,44 @@ fn read_batch(folder: &Path, managed: bool) -> Result<DatBatch, String> {
         }
     }
     Ok(DatBatch { path: folder.to_path_buf(), files, header })
+}
+
+fn preview_dat(root: &Path, folder: &Path, case: &str, preprocessing: Option<&Settings>) -> Result<(DatBatch, bool), String> {
+    let formal = choose_dat(&dat_stage(folder)?, None);
+    let Some(settings) = preprocessing.filter(|_| formal.is_err()) else {
+        return formal.map(|dat| (dat, false));
+    };
+    let root = root.to_str().ok_or("无法读取实验路径。")?;
+    if let Some(path) = piv_tecplot_preview::cached(root, case, settings)? {
+        return read_batch(&path, true).map(|dat| (dat, true));
+    }
+    if piv_tecplot_preview::has_cache(folder)? {
+        return Err("MATLAB 预览 DAT 已过期或不完整，请重新生成。".into());
+    }
+    Err("此工况暂无正式 DAT。请选择工况并生成 MATLAB 预览 DAT。".into())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PivPreviewReady {
+    frames: usize,
+    matlab_preview: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_tecplot_piv_preview(root: String, case: String, preprocessing: Settings) -> Result<PivPreviewReady, String> {
+    blocking(move || {
+        let _preview = piv_tecplot_preview::PREVIEW_JOB.try_lock().map_err(|_| "已有 MATLAB 预览正在生成。")?;
+        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待当前 PIVlab 任务完成后再生成预览。")?;
+        let directory = experiment_root(&root)?;
+        let folder = selected_case(&directory, &case)?;
+        if let Ok(formal) = choose_dat(&dat_stage(&folder)?, None) {
+            return Ok(PivPreviewReady { frames: formal.files.len(), matlab_preview: false });
+        }
+        let path = piv_tecplot_preview::generate(&root, &case, &preprocessing, |path| read_batch(path, true).is_ok())?;
+        let preview = read_batch(&path, true)?;
+        Ok(PivPreviewReady { frames: preview.files.len(), matlab_preview: true })
+    }).await
 }
 
 struct RenderTools {
@@ -428,6 +467,7 @@ pub(crate) struct FieldPreviewResult {
     preview: PreviewInfo,
     picker_png: String,
     field: StreamlineField,
+    matlab_preview: bool,
 }
 
 struct FieldPreviewSession {
@@ -534,7 +574,8 @@ fn preview_image(path: &Path, directory: &Path) -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: String, frame: usize,
-    points: Vec<[f64; 2]>, direction: StreamDirection, draft: Option<PreviewDraft>) -> Result<PreviewResult, String> {
+    points: Vec<[f64; 2]>, direction: StreamDirection, draft: Option<PreviewDraft>,
+    preprocessing: Option<Settings>) -> Result<PreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
         validate_seed_points(&points)?;
@@ -544,7 +585,7 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let folder = selected_case(&root, &case)?;
         let configuration = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &configuration.settings;
-        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        let (dat, _) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         check_units(settings, Some(&dat))?;
         let input = PreviewInput::read(settings, &dat)?;
         let total = input.sources.len();
@@ -583,7 +624,8 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
 }
 
 #[tauri::command]
-pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize, draft: Option<PreviewDraft>) -> Result<FieldPreviewResult, String> {
+pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: String, frame: usize,
+    draft: Option<PreviewDraft>, preprocessing: Option<Settings>) -> Result<FieldPreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
         let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再读取速度场。")?;
@@ -591,7 +633,7 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         let folder = selected_case(&root, &case)?;
         let config = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &config.settings;
-        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        let (dat, matlab_preview) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         check_units(settings, Some(&dat))?;
         let input = PreviewInput::read(settings, &dat)?;
         let total = input.sources.len();
@@ -613,7 +655,7 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         let rendered: WorkerFieldPreview = invoke_worker(&crate::builtin_python::executable()?, &workspace.0, &request, None)?;
         rendered.field.validate()?;
         let result = FieldPreviewResult { preview: rendered.preview, picker_png: preview_image(&output.join("picker.png"), &output)?,
-            field: rendered.field };
+            field: rendered.field, matlab_preview };
         *cache_session = Some(FieldPreviewSession { case: folder, input, result: result.clone() });
         Ok(result)
     }).await
@@ -621,7 +663,7 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
 
 #[tauri::command]
 pub(crate) async fn save_tecplot_configuration(root: String, case: Option<String>, settings: Value,
-    preview_case: Option<String>, seeds: Option<SeedUpdate>) -> Result<Profile, String> {
+    preview_case: Option<String>, seeds: Option<SeedUpdate>, preprocessing: Option<Settings>) -> Result<Profile, String> {
     blocking(move || {
         let root = experiment_root(&root)?;
         let local = case.as_deref().map(|name| selected_case(&root, name)).transpose()?;
@@ -636,7 +678,8 @@ pub(crate) async fn save_tecplot_configuration(root: String, case: Option<String
             let folder = local.as_ref().map_or_else(|| {
                 selected_case(&root, preview_case.as_deref().ok_or("请选择预览工况。")?)
             }, |folder| Ok(folder.clone()))?;
-            let dat = choose_dat(&dat_stage(&folder)?, None)?;
+            let name = case.as_deref().or(preview_case.as_deref()).ok_or("请选择预览工况。")?;
+            let (dat, _) = preview_dat(&root, &folder, name, preprocessing.as_ref())?;
             let input = PreviewInput::read(&config.settings, &dat)?;
             let session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
             let session = session.as_ref().filter(|session| session.case == folder)
@@ -650,7 +693,8 @@ pub(crate) async fn save_tecplot_configuration(root: String, case: Option<String
 }
 
 #[tauri::command]
-pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf, draft: Option<PreviewDraft>) -> Result<(), String> {
+pub(crate) async fn open_tecplot_preview(root: String, case: String, template: PathBuf, draft: Option<PreviewDraft>,
+    preprocessing: Option<Settings>) -> Result<(), String> {
     blocking(move || {
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
@@ -658,7 +702,7 @@ pub(crate) async fn open_tecplot_preview(root: String, case: String, template: P
         let preview = session.as_ref().filter(|preview| preview.case == folder && preview.template == template)
             .ok_or("此 Tecplot 预览已失效，请重新生成。")?;
         let config = preview_configuration(&root, &folder, draft.as_ref())?;
-        let dat = choose_dat(&dat_stage(&folder)?, None)?;
+        let (dat, _) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         if preview.input != PreviewInput::read(&config.settings, &dat)? {
             return Err("DAT 或配置发生变化，请重新加载内置预览再打开 Tecplot。".into());
         }

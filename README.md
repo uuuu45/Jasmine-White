@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.4.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会先弹出退出确认。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.6.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -33,14 +33,17 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
    在任务监控中选定工况，点击「重置进度」并确认后，将删除该工况由工作站生成的断点、预处理及矢量缓存、日志、Session 和 Tecplot DAT。不会删除原图、共享配置、ROI / Mask、其他工况或未标记为软件导出的文件。
    「MATLAB 并行数」用于 FFT 和校核。`0` 根据本机资源自动分配，`1` 串行，`2–32` 请求相应数量的 MATLAB 工作进程。工作站分块读取图像，并调用已安装的 PIVlab 执行 FFT 和校核。没有 Parallel Computing Toolbox 或进程池无法启动时，日志会注明并回退到串行。启用图像相关性校核时，速度校核和插补在同一遍执行，继续使用已保存的过滤参数。
 6. 在「参数配置 → Tecplot」先选择配置范围。全局配置默认用第一个有 DAT 的工况作为预览，可另选预览工况。单工况配置只编辑选中工况。用正在编辑的单位和色标预览，在速度云图上点选或填写 X/Y 坐标，再一次保存当前范围的出图参数及流线起点。没有单独设置且坐标单位相同的工况会继承全局起点。各工况按自己的速度场积分并按帧跳过无法积分的点。
+   暂无正式 DAT 时，在「MATLAB 预览 DAT」勾选一个或多个工况，生成各工况前 10 帧速度场。连续配对用前 11 张原图，间隔配对用前 20 张。可用图像对不足时使用现有图像对。预览由 MATLAB / PIVlab 执行，使用已保存的配对、ROI / Mask、FFT 和校核设置。启用背景扣除时，使用与正式 MATLAB 流程相同的完整序列背景。预览 DAT 保存在实验目录，重新打开可直接打点。原图或计算配置有变化时，重新生成预览。
    速度大小由同一套 U/V 计算，Y 轴仅反转显示，云图使用蓝红分段色标。按工况默认抽取所选 DAT 的 5%，取样本各帧有效速度 P99 的最大值估计统一色标。可用抽样极值或通过「使用实验统一色标」保存实验手动范围。使用物理单位处理像素 DAT 时需要有效的空间与时间校准。
 7. 在「运行工作站」选择「仅 Tecplot 出图」或「PIV → Tecplot」。仅出图使用已有 DAT 和生效的流线起点。串联流程缺少 DAT 时先算 PIV，再准备 Tecplot。批量出图时，任务监控按当前工况已完成批次的速率显示预计剩余时间。后续帧会在相同数据坐标重新生成流线，没有可用起点的帧仍输出速度云图。运行结果保存到工况 `03_result` 的独立批次，可在「图像转视频」扫描 PNG 序列并编码为 MP4。
+   正式 DAT 发布后，流线编辑器优先读取正式结果。批处理使用本次 PIV 发布的完整 DAT 批次和已保存起点。遇到网格、单位或校准变化时暂停在 Tecplot 阶段，重新确认起点后可以从同一批 DAT 继续。
 
 ### 工作站输出命名
 
 | 产物 | 保存位置和文件名 |
 | --- | --- |
 | MATLAB / Python 矢量 DAT | 工况 `02_tecplot/` 或其批次子目录下的 `PIVlab_0001.dat`、`PIVlab_0002.dat` 等。 |
+| MATLAB 打点预览 DAT | 工况 `01_pivlab/tecplot_preview/` 的预览批次，用于 Tecplot 配置页。 |
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
 | Tecplot 速度流线图与布局 | `03_result/Tecplot_01/01_speed_streamlines/` 下的 `png_<宽度>px/frame_00001.png`、`png_high_<宽度>px/frame_00001.png` 或 `lpk/frame_00001.lpk`。 |
 | Tecplot 模板与瞬态帧索引 | `template/speed_pixel.lpk` 或 `template/speed_physical.lpk`，`frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
@@ -131,6 +134,8 @@ Windows 应用与 NSIS 安装程序使用用户选定的青色重绘图标。鼠
 
 界面侧栏的品牌标志取自胸针上的白茉莉花。[透明 PNG](src/assets/jasmine-flower.png)
 
-「设置 → 背景设置 → 背景图库」可选白茉莉和卷轴两张人物图。默认以 38% 不透明度显示白茉莉，图片固定在工作区右下角。开关、人物与不透明度即时生效，软件重启后恢复上次选择。
+「设置 → 背景设置 → 背景图库」可选白茉莉、卷轴、双人立绘，也可导入一张本地 PNG、JPG 或 WebP（最大 20 MB）。默认以 38% 不透明度在工作区右下角显示白茉莉。
+
+每张图可分别设置左右镜像、上下翻转、左或右对齐，以及上下偏移。对齐以 PNG 等图片的可见内容为准，偏移正值上移、负值下移。「恢复默认位置」将选中图片放回右下角，偏移归零。图片、摆放、开关与不透明度即时生效并在重启后恢复。
 
 归档页的蛇形图标来自 Microsoft，调整了图标尺寸和颜色，按 CC BY 4.0 使用。[VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)

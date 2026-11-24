@@ -495,16 +495,7 @@ pub(crate) async fn analyze_pivlab_batch(
                 return export(None);
             }
         }
-        copy_geometry(directory, legacy.as_deref(), geometry.as_deref())?;
-        write_preprocessing(directory, &preprocessing)?;
-        write_vector_scripts(directory)?;
-        for (file, script) in [
-            ("jasmine_batch_vectors.m", include_str!("jasmine_batch_vectors.m")),
-            ("jasmine_save_sessions.m", include_str!("jasmine_save_sessions.m")),
-            ("jasmine_session_results.m", include_str!("jasmine_session_results.m")),
-        ] {
-            fs::write(directory.join(file), script).map_err(|error| error.to_string())?;
-        }
+        stage_matlab_batch(directory, &preprocessing, legacy.as_deref(), geometry.as_deref())?;
         let prepared = if python_preprocessing == Some(true) {
             let prepared = JobDirectory::create(directory, "prepared")?;
             prepare_with_python(&prepared.0, &files, 0, images, &preprocessing, &root, &case,
@@ -552,16 +543,39 @@ pub(crate) async fn analyze_pivlab_batch(
     }).await
 }
 
+pub(crate) fn stage_matlab_batch(directory: &Path, settings: &Settings, legacy: Option<&[u8]>, geometry: Option<&Path>) -> Result<(), String> {
+    copy_geometry(directory, legacy, geometry)?;
+    write_preprocessing(directory, settings)?;
+    write_vector_scripts(directory)?;
+    for (file, script) in [
+        ("jasmine_batch_vectors.m", include_str!("jasmine_batch_vectors.m")),
+        ("jasmine_save_sessions.m", include_str!("jasmine_save_sessions.m")),
+        ("jasmine_session_results.m", include_str!("jasmine_session_results.m")),
+    ] {
+        fs::write(directory.join(file), script).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_matlab_summary(directory: &Path, images: usize, stride: usize) -> Result<(), String> {
+    read_summary(directory, images, stride).map(|_| ())
+}
+
+fn read_summary(directory: &Path, images: usize, stride: usize) -> Result<Summary, String> {
+    let summary: Summary = serde_json::from_slice(
+        &fs::read(directory.join("summary.json")).map_err(|error| error.to_string())?,
+    ).map_err(|error| format!("无法读取处理摘要：{error}"))?;
+    if summary.images != images || summary.pairs != (images - 2) / stride + 1 {
+        return Err("生成的矢量结果数量不完整。".into());
+    }
+    Ok(summary)
+}
+
 pub(crate) fn finish_dat(
     directory: &Path, output: &Path, id: &str, names: &[String], stride: usize,
     checkpoint: Option<&Checkpoint>, sessions: Option<SessionFiles>, engines: RunEngines, channel: &Channel<Event>,
 ) -> Result<BatchOutcome, String> {
-    let summary: Summary = serde_json::from_slice(
-        &fs::read(directory.join("summary.json")).map_err(|error| error.to_string())?,
-    ).map_err(|error| format!("无法读取处理摘要：{error}"))?;
-    if summary.images != names.len() || summary.pairs != (names.len() - 2) / stride + 1 {
-        return Err("生成的矢量结果数量不完整。".into());
-    }
+    let summary = read_summary(directory, names.len(), stride)?;
     let pause_file = checkpoint.map(Checkpoint::pause_file);
     let path = piv_dat::export(directory, output, id, names, stride, pause_file.as_deref(), engines,
         |done, total| Progress::step(channel, "export", done, total))?;

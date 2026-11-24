@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { CircleAlert, CircleCheck, FolderOpen, RotateCcw, Save } from 'lucide-react'
 import { Actions, Panel, Tabs, Toggle } from '../components'
 import type { Condition } from './useConditions'
+import type { Preprocessing } from './usePivlab'
 import { TecplotStreamlineEditor } from './TecplotStreamlineEditor'
 import { saveSpeedSettings, speedSettings, type TecplotNumeric, type TecplotProfile, type TecplotSettings } from './tecplotSpeedSettings'
 import { pointText, readStreamlinePoints } from './tecplotStreamlinePoints'
@@ -13,7 +14,7 @@ const tabs = ['模板与校准', '图像与色标', '批次设置'] as const
 type PathKind = 'template' | 'calibration'
 type Numeric = TecplotNumeric
 type SeedDraft = { coordinates: string; direction: TecplotDirection }
-type PreviewGrid = Pick<TecplotSeedSelection, 'grid' | 'units'> & { request: string }
+type PreviewGrid = Pick<TecplotSeedSelection, 'grid' | 'units'> & { request: string; matlabPreview: boolean }
 type Calibration = {
   mm_per_px: number
   calibration_length_mm?: number | null
@@ -102,8 +103,9 @@ function validate(settings: TecplotSettings, range: [Numeric, Numeric]) {
   return ''
 }
 
-export function TecplotParameters({ root, cases, unavailable }: {
-  root: string; cases: Condition[]; unavailable: string
+export function TecplotParameters({ root, cases, unavailable, active, preprocessing, batchBusy, previewUnavailable }: {
+  root: string; cases: Condition[]; unavailable: string; active: boolean
+  preprocessing: Preprocessing; batchBusy: boolean; previewUnavailable: string
 }) {
   const [caseModeRoot, setCaseModeRoot] = useState<string>()
   const global = caseModeRoot !== root
@@ -126,6 +128,12 @@ export function TecplotParameters({ root, cases, unavailable }: {
   const [report, setReport] = useState<{ key: string; inspection: Inspection }>()
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
   const [busy, setBusy] = useState(false)
+  const [selection, setSelection] = useState<{ root: string; names: string[] }>()
+  const [generation, setGeneration] = useState<{ root: string; pending: boolean; text: string; errors: string[] }>()
+  const generating = generation?.pending === true
+  const selected = selection?.root === root ? selection.names : []
+  const previewCases = cases.filter(item => item.frames >= 2 && !item.dat)
+  const requestedCases = previewCases.filter(item => selected.includes(item.name))
   const experimentSettings = speedSettings(profiles[root]?.settings)
   const experimentSeeds = profiles[root]?.settings.streamlineSeeds
   const caseProfile = profiles[caseKey]
@@ -158,13 +166,15 @@ export function TecplotParameters({ root, cases, unavailable }: {
   const direction = seedDraft?.direction ?? initialPoints?.direction ?? 'both'
   const parsed = useMemo(() => readStreamlinePoints(coordinates), [coordinates])
   const settings = saveSpeedSettings(profile?.settings ?? {}, draft, global ? speedSettings() : experimentSettings, !global)
-  const previewRequest = JSON.stringify({ root, case: name, draft: { global, settings }, revision: previewRevision })
+  const previewRequest = JSON.stringify({ root, case: name, draft: { global, settings }, preprocessing,
+    formalFrames: current?.dat, revision: previewRevision })
   const grid = previewGrid?.request === previewRequest ? previewGrid : undefined
   const gridChanged = Boolean(!global && grid && ownSeeds?.points.length && ownSeeds.units === grid.units && ownSeeds.grid !== grid.grid)
   const rebindSeeds = !global && seedDraft === undefined && Boolean(ownSeeds?.points.length) && ownSeeds?.units === draft.units
     && (draft.units !== stored.units || (physical && draft.calibration !== stored.calibration))
   const needsGrid = Boolean(seedDraft && parsed.points.length) || rebindSeeds
-  const canSave = Boolean(root && desktop && valid && !busy && (global || local) && !parsed.issue && (!needsGrid || grid))
+  const canSave = Boolean(root && desktop && valid && !busy && !generating && !batchBusy
+    && (global || local) && !parsed.issue && (!needsGrid || grid))
   const hasEdits = Boolean(drafts[key] || seedDraft !== undefined)
 
   useEffect(() => {
@@ -254,6 +264,25 @@ export function TecplotParameters({ root, cases, unavailable }: {
     setFeedback({ key, text: '保存后恢复继承全局参数及流线起点。' })
   }
 
+  async function generatePreviews() {
+    if (generating || batchBusy || previewUnavailable || !requestedCases.length) return
+    const errors: string[] = []
+    const results: string[] = []
+    for (const [index, item] of requestedCases.entries()) {
+      setGeneration({ root, pending: true, text: `MATLAB 预览 ${index + 1}/${requestedCases.length} · ${item.name}`, errors: [...errors] })
+      try {
+        const result = await invoke<{ frames: number; matlabPreview: boolean }>('prepare_tecplot_piv_preview', {
+          root, case: item.name, preprocessing,
+        })
+        results.push(`${item.name} · ${result.frames} 帧${result.matlabPreview ? '预览' : '正式'} DAT`)
+      } catch (error) {
+        errors.push(`${item.name} · ${String(error)}`)
+      }
+    }
+    setGeneration({ root, pending: false, text: results.join('；'), errors })
+    invalidatePreview()
+  }
+
   async function save() {
     if (!canSave) return
     setBusy(true)
@@ -265,7 +294,8 @@ export function TecplotParameters({ root, cases, unavailable }: {
       const seeds = grid && needsGrid
         ? { kind: 'set', selection: { units: grid.units, grid: grid.grid, points: parsed.points, direction } }
         : seedDraft !== undefined ? { kind: 'clear' } : undefined
-      const saved = await invoke<TecplotProfile>('save_tecplot_configuration', { root, case: local, settings, previewCase: name, seeds })
+      const saved = await invoke<TecplotProfile>('save_tecplot_configuration', { root, case: local, settings,
+        previewCase: name, seeds, preprocessing })
       recordProfile(key, saved)
       resetDraft(false)
       setFeedback({ key, text: global ? '已保存全局配置' : `已保存 ${local} 的配置` })
@@ -296,7 +326,8 @@ export function TecplotParameters({ root, cases, unavailable }: {
         </select></label>
         <dl className="info tecplot-location">
           <div><dt>出图变量</dt><dd>瞬态速度大小 + 流线</dd></div>
-          <div><dt>DAT 来源</dt><dd title={current?.path}>工况 / 02_tecplot</dd></div>
+          <div><dt>DAT 来源</dt><dd title={current?.path}>{grid?.matlabPreview ? 'MATLAB 预览 DAT'
+            : current?.dat || grid ? '正式 DAT' : '待加载预览 DAT'}</dd></div>
         </dl>
         <small>{global ? '全局参数及起点供未单独设置的工况继承。' : '更改只保存到选中的工况。'}</small>
       </Panel>
@@ -386,11 +417,30 @@ export function TecplotParameters({ root, cases, unavailable }: {
         </details>}
       </div>
     </div>
-    {name && !loading && !readError && <TecplotStreamlineEditor key={JSON.stringify([key, name])} request={previewRequest}
+    {root && <Panel title="MATLAB 预览 DAT" className="tecplot-panel">
+      <div className="tecplot-preview-cases" role="group" aria-label="预览 DAT 工况">
+        {previewCases.map(item => <Toggle key={item.name} checked={selected.includes(item.name)} disabled={generating}
+          onChange={checked => setSelection(previous => {
+            const names = previous?.root === root ? previous.names : []
+            return { root, names: checked ? [...names, item.name] : names.filter(name => name !== item.name) }
+          })}>{item.name}</Toggle>)}
+        {!previewCases.length && <small>暂无需要预览的工况。有正式 DAT 的工况可直接打点。</small>}
+      </div>
+      <button type="button" className="button" disabled={!desktop || busy || generating || batchBusy || Boolean(previewUnavailable)
+        || !requestedCases.length} onClick={() => void generatePreviews()}>
+        {generating ? '正在生成…' : '生成前 10 帧预览 DAT'}
+      </button>
+      {previewUnavailable && <small>{previewUnavailable}</small>}
+      {generation?.root === root && generation.text && <small role="status">{generation.text}</small>}
+      {generation?.root === root && generation.errors.length > 0 && <ul role="alert">
+        {generation.errors.map(error => <li key={error}>{error}</li>)}
+      </ul>}
+    </Panel>}
+    {name && !loading && !readError && <TecplotStreamlineEditor key={JSON.stringify([key, name, current?.dat])} request={previewRequest}
       units={draft.units} global={global} coordinates={coordinates} direction={direction} points={parsed.points} issue={parsed.issue}
       canResetSeeds={Boolean(ownSeeds || seedDraft)} savedSeeds={savedSeeds} edited={seedDraft !== undefined}
       gridChanged={gridChanged && !rebindSeeds}
-      disabled={!desktop || !valid} busySaving={busy} nativeUnavailable={unavailable}
+      disabled={!desktop || !valid || !active || batchBusy || generating} busySaving={busy} nativeUnavailable={unavailable}
       onEdit={editSeeds} onPreview={setPreviewGrid} />}
     <Actions className="tecplot-actions" hint={<span title={profile?.path} role={message?.error ? 'alert' : 'status'}>
       {message?.text || (needsGrid && !grid ? '加载预览后可保存起点。' : unavailable && `Tecplot 批量出图 · ${unavailable}`)}

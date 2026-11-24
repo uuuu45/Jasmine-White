@@ -1,12 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
 import { useState } from 'react'
-import { CircleCheck, Images, Palette, Puzzle, RotateCw, Search, Wrench } from 'lucide-react'
-import { Actions, Panel, Tabs, Toggle } from '../components'
+import { CircleCheck, Palette, Puzzle, RotateCw, Search, Wrench } from 'lucide-react'
+import { Actions, Panel, Tabs } from '../components'
 import type { PluginManager } from '../plugins/usePlugins'
 import { themes, type Theme } from '../themes'
-import { workspacePortraits, type WorkspaceBackground } from '../workspaceBackground'
+import type { PortraitId, WorkspaceBackground, WorkspacePortrait } from '../workspaceBackground'
 import '../styles/plugin-settings.css'
 
+import { BackgroundSettings } from './BackgroundSettings'
 import { softwareLabels, type Software, type Toolchain } from './useToolchain'
 
 export const pluginRestartKey = 'jasmine-white:restart:plugins'
@@ -66,9 +67,10 @@ function PluginSettings({ plugins, restartingBlocked }: { plugins: PluginManager
   </section>
 }
 
-export function Settings({ theme, applyTheme, background, changeBackground, plugins, toolchain, restartingBlocked, openPlugins }: {
+export function Settings({ theme, applyTheme, background, portraits, selectedPortrait, changeBackground, onImport, plugins, toolchain, restartingBlocked, openPlugins }: {
   theme: Theme; applyTheme: (value: Theme) => void
   background: WorkspaceBackground; changeBackground: (value: WorkspaceBackground) => void
+  portraits: readonly WorkspacePortrait[]; selectedPortrait: PortraitId; onImport: (portrait: WorkspacePortrait) => void
   plugins: PluginManager; toolchain: Toolchain; restartingBlocked: boolean; openPlugins: boolean
 }) {
   const [tab, setTab] = useState<typeof settings[number]>(openPlugins ? '插件管理' : '背景设置')
@@ -85,28 +87,8 @@ export function Settings({ theme, applyTheme, background, changeBackground, plug
           </button>)}
         </div>
       </Panel>
-      <Panel title="背景图库" icon={Images}>
-        <div className="stack">
-          <Toggle checked={background.enabled} onChange={enabled => changeBackground({ ...background, enabled })}>显示人物背景</Toggle>
-          <fieldset className="background-gallery" aria-label="背景人物" disabled={!background.enabled}>
-            {workspacePortraits.map(option => {
-              const selected = background.portrait === option.id
-              return <label key={option.id} className="background-option">
-                <input type="radio" name="workspace-portrait" value={option.id} checked={selected}
-                  onChange={() => changeBackground({ ...background, portrait: option.id })} />
-                <img src={option.image} alt="" width={144} height={88} />
-                <span>{option.label}{selected && <CircleCheck size={15} aria-hidden="true" />}</span>
-              </label>
-            })}
-          </fieldset>
-          <label className="field background-opacity">
-            <span>背景不透明度 <output aria-hidden="true">{background.opacity}%</output></span>
-            <input type="range" aria-label="背景不透明度" aria-valuetext={`${background.opacity}%`}
-              min={0} max={100} value={background.opacity} disabled={!background.enabled}
-              onChange={event => changeBackground({ ...background, opacity: event.target.valueAsNumber })} />
-          </label>
-        </div>
-      </Panel>
+      <BackgroundSettings background={background} portraits={portraits} selected={selectedPortrait}
+        changeBackground={changeBackground} onImport={onImport} />
       <Actions hint="修改即时生效"><button className="button" type="button" onClick={() => applyTheme('E')}>恢复默认主题</button></Actions>
     </> : tab === '插件管理' ? <PluginSettings plugins={plugins} restartingBlocked={restartingBlocked} /> : <ToolchainSettings model={toolchain} />}
   </>

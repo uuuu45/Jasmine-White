@@ -17,6 +17,7 @@ type FieldPreview = Omit<TecplotPreview, 'invalidSeeds' | 'previewPng' | 'templa
   field: TecplotFieldGrid
   levels: number[]
   palette: [number, number, number][]
+  matlabPreview: boolean
 }
 type TraceRequest = { key: string; points: TecplotPoint[]; direction: TecplotDirection }
 
@@ -143,7 +144,7 @@ interface EditorProps {
   busySaving: boolean
   nativeUnavailable: string
   onEdit: (next: { coordinates: string; direction: TecplotDirection } | null) => void
-  onPreview: (grid: (Pick<TecplotSeedSelection, 'grid' | 'units'> & { request: string }) | undefined) => void
+  onPreview: (grid: (Pick<TecplotSeedSelection, 'grid' | 'units'> & { request: string; matlabPreview: boolean }) | undefined) => void
 }
 
 export function TecplotStreamlineEditor({ request, units, global, coordinates, direction, points, issue,
@@ -176,14 +177,18 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
         setMessage(undefined)
         setNative(undefined)
         try {
-          const { root, case: name, draft } = JSON.parse(request)
-          const rendered = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, draft, frame })
+          const { root, case: name, draft, preprocessing } = JSON.parse(request)
+          const rendered = await invoke<FieldPreview>('preview_tecplot_field', { root, case: name, draft, frame, preprocessing })
           if (!superseded) {
             setLoaded({ request, preview: rendered })
-            onPreview({ request, grid: rendered.grid, units: rendered.units })
+            onPreview({ request, grid: rendered.grid, units: rendered.units, matlabPreview: rendered.matlabPreview })
           }
         } catch (error) {
-          if (!superseded) setMessage({ text: String(error), error: true })
+          if (!superseded) {
+            setLoaded(undefined)
+            onPreview(undefined)
+            setMessage({ text: String(error), error: true })
+          }
         } finally {
           setPending(false)
         }
@@ -205,8 +210,8 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
     setBusy(true)
     setMessage(undefined)
     try {
-      const { root, case: name, draft } = JSON.parse(request)
-      const args = { root, case: name, draft }
+      const { root, case: name, draft, preprocessing } = JSON.parse(request)
+      const args = { root, case: name, draft, preprocessing }
       const rendered = comparison ?? await invoke<TecplotPreview>('preview_tecplot_case', { ...args, frame, points, direction })
       setNative({ preview: rendered, key: comparisonKey })
       if (open) await invoke('open_tecplot_preview', { ...args, template: rendered.template })

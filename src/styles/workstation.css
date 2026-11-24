@@ -137,18 +137,43 @@ small { color: var(--muted); font-size: 12px; }
 }
 .sidebar-foot .status-dot { background: var(--nav-accent); }
 
-.workspace-background {
+.workspace-background-layer {
   grid-area: 2 / 2 / 3 / 3;
-  align-self: end;
-  justify-self: end;
-  width: min(43%, 450px);
-  height: min(58%, 420px);
-  margin-inline-end: clamp(12px, 3.5vw, 54px);
-  margin-block-end: 58px;
-  object-fit: contain;
-  object-position: right bottom;
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
   pointer-events: none;
   user-select: none;
+}
+
+.workspace-background {
+  position: absolute;
+  inset-inline-end: clamp(12px, 3.5vw, 54px);
+  bottom: calc(58px + var(--background-offset));
+  width: min(43%, 450px);
+  height: min(58%, 420px);
+  container-type: size;
+  display: grid;
+  align-items: end;
+  justify-items: end;
+}
+
+.workspace-background[data-align='left'] {
+  inset-inline: clamp(12px, 3.5vw, 54px) auto;
+  justify-items: start;
+}
+
+.portrait-artwork {
+  position: relative;
+  overflow: hidden;
+  width: min(100cqw, calc(100cqh * var(--artwork-ratio)));
+  aspect-ratio: var(--artwork-ratio);
+}
+
+.portrait-artwork img {
+  position: absolute;
+  display: block;
+  height: auto;
 }
 
 .workspace {
@@ -395,8 +420,10 @@ td { padding: 0; }
 .swatch i:last-child { background: var(--swatch-c); }
 .background-gallery {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 156px));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 156px));
   gap: 12px;
+  width: 100%;
+  max-width: 660px;
   min-inline-size: 0;
   margin: 0;
   padding: 0;
@@ -414,14 +441,38 @@ td { padding: 0; }
 .background-option:has(:checked) { border-color: var(--accent); }
 .background-option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
 .background-option input { position: absolute; opacity: 0; }
-.background-option img { display: block; width: 100%; object-fit: contain; object-position: center bottom; }
-.background-option span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; padding: 4px 9px; background: var(--panel); }
+.background-thumbnail {
+  container-type: size;
+  display: grid;
+  justify-items: center;
+  align-items: end;
+  height: 88px;
+}
+.background-option > span { display: flex; align-items: center; justify-content: space-between; min-height: 32px; padding: 4px 9px; background: var(--panel); }
 .background-option svg { color: var(--accent); }
 .background-gallery:disabled { opacity: .6; }
 .background-gallery:disabled .background-option { cursor: not-allowed; }
 .background-opacity { max-width: 324px; }
 .background-opacity span { display: flex; justify-content: space-between; gap: 12px; }
 .background-opacity input { width: 100%; margin-inline: 0; }
+.background-import-error { color: var(--danger); }
+.background-placement {
+  display: grid;
+  gap: 10px;
+  width: fit-content;
+  max-width: 100%;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 10px 14px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--well);
+}
+.background-placement legend { padding: 0 4px; font-weight: 600; }
+.background-placement:disabled { opacity: .6; }
+.background-orientation .button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-wash); }
+.background-position-fields { align-items: flex-end; }
+.background-position-fields .field { width: 116px; }
 
 @media (max-width: 1120px) {
   :root { --sidebar-width: 180px; --page-padding: 18px; }
