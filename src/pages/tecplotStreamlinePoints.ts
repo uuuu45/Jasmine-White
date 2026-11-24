@@ -4,6 +4,16 @@ const numberPattern = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?'
 const coordinates = new RegExp(`^(${numberPattern})(?:\\s*[,，]\\s*|\\s+)(${numberPattern})$`)
 export const maxStreamlinePoints = 256
 
+export const pointText = (points: TecplotPoint[]) => points.map(([x, y]) => `${x}, ${y}`).join('\n')
+
+export function readStreamlinePoints(text: string) {
+  try {
+    return { points: parseStreamlinePoints(text), issue: '' }
+  } catch (error) {
+    return { points: [], issue: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 export function parseStreamlinePoints(text: string): TecplotPoint[] {
   const points: TecplotPoint[] = []
   for (const [index, line] of text.split(/\r?\n/).entries()) {

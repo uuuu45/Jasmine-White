@@ -349,6 +349,14 @@ pub(crate) fn effective_speed_settings(case: &Path, experiment: Option<&Value>) 
     effective_settings(case, experiment, true)
 }
 
+pub(crate) fn draft_speed_settings(case: &Path, experiment: Option<&Value>, global: bool, settings: &Value) -> Result<EffectiveSettings, String> {
+    if global {
+        resolve_settings(case, Some(settings), None, true)
+    } else {
+        resolve_settings(case, experiment, Some(settings), true)
+    }
+}
+
 fn instant_speed_ranges(profile: &Value, units: &str, inherited_units: &str) -> Option<Value> {
     let active = profile.get("rangeProfiles").and_then(|ranges| ranges.get(format!("instant:{units}")));
     let legacy = (profile.get("mode").and_then(Value::as_str).unwrap_or("instant_four") == "instant_four"
@@ -360,7 +368,11 @@ fn instant_speed_ranges(profile: &Value, units: &str, inherited_units: &str) -> 
 
 fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool) -> Result<EffectiveSettings, String> {
     let case_profile = read_profile(case)?;
-    let overrides = settings_value(case_profile.as_ref())?;
+    resolve_settings(case, experiment, case_profile.as_ref(), speed_only)
+}
+
+fn resolve_settings(case: &Path, experiment: Option<&Value>, case_profile: Option<&Value>, speed_only: bool) -> Result<EffectiveSettings, String> {
+    let overrides = settings_value(case_profile)?;
     let has_overrides = overrides.keys().any(|key| !matches!(key.as_str(),
         "version" | "inputDir" | "outputDir" | "overlay" | "rangeProfiles"));
     let mut merged = settings_value(experiment)?;
@@ -373,7 +385,7 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
             "vorticityWideDifference", "vorticityDifferenceStep", "streamlineSeeds"] {
             merged.remove(key);
         }
-        let case_seeds = case_profile.as_ref().and_then(|profile| profile.get("streamlineSeeds"))
+        let case_seeds = case_profile.and_then(|profile| profile.get("streamlineSeeds"))
             .filter(|seeds| !seeds.is_null());
         let experiment_seeds = experiment.and_then(|profile| profile.get("streamlineSeeds"))
             .filter(|seeds| !seeds.is_null());
@@ -381,7 +393,7 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
         if let Some(selection) = case_seeds.or(experiment_seeds) {
             merged.insert("streamlineSeeds".into(), selection.clone());
         }
-        let speed_template = case_profile.as_ref().and_then(|profile| profile.pointer("/instantTemplates/speed"))
+        let speed_template = case_profile.and_then(|profile| profile.pointer("/instantTemplates/speed"))
             .or_else(|| experiment.and_then(|profile| profile.pointer("/instantTemplates/speed")));
         merged.insert("instantTemplates".into(), speed_template.map_or_else(|| serde_json::json!({}),
             |value| serde_json::json!({"speed": value})));
@@ -397,7 +409,7 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
     let range_key = format!("{kind}:{}", settings.units);
     let inherited_units = experiment.and_then(|profile| profile.get("units")).and_then(Value::as_str).unwrap_or("pixel");
     let experiment_speed = speed_only.then(|| experiment.and_then(|profile| instant_speed_ranges(profile, &settings.units, "pixel"))).flatten();
-    let case_speed = speed_only.then(|| case_profile.as_ref().and_then(|profile| instant_speed_ranges(profile, &settings.units, inherited_units))).flatten();
+    let case_speed = speed_only.then(|| case_profile.and_then(|profile| instant_speed_ranges(profile, &settings.units, inherited_units))).flatten();
     let experiment_ranges = if speed_only { experiment_speed.as_ref() } else { experiment.and_then(|profile| {
         if same_experiment_units {
             profile.get("ranges")
@@ -405,14 +417,14 @@ fn effective_settings(case: &Path, experiment: Option<&Value>, speed_only: bool)
             profile.get("rangeProfiles").and_then(|profiles| profiles.get(&range_key))
         }
     }) };
-    let case_ranges = if speed_only { case_speed.as_ref() } else { case_profile.as_ref().and_then(|profile| profile.get("ranges")) };
+    let case_ranges = if speed_only { case_speed.as_ref() } else { case_profile.and_then(|profile| profile.get("ranges")) };
     settings.ranges = configured_ranges(case_ranges.or(experiment_ranges), &settings.units)?;
     if settings.mode == "instant_four" {
         if settings.scale_mode == "shared" {
             settings.shared_ranges = Some(configured_ranges(experiment_ranges, &settings.units)?);
         } else {
             let legacy_case = case_ranges.is_some()
-                && case_profile.as_ref().is_some_and(|profile| profile.get("instantRangeMode").is_none());
+                && case_profile.is_some_and(|profile| profile.get("instantRangeMode").is_none());
             let builtin = default_ranges(&settings.units);
             if (legacy_case || merged.get("instantRangeMode").is_none())
                 && settings.products.iter().any(|key| settings.ranges.get(key) != builtin.get(key))
@@ -529,32 +541,24 @@ pub async fn load_tecplot_configuration(root: String, case: Option<String>) -> R
     }).await
 }
 
-#[tauri::command]
-pub async fn save_tecplot_configuration(
-    root: String,
-    case: Option<String>,
-    mut settings: Value,
-) -> Result<Profile, String> {
-    blocking(move || {
-        let _lock = PROFILE_WRITE.lock().map_err(|_| "无法锁定 Tecplot 配置。")?;
-        let directory = profile_directory(&root, case.as_deref())?;
-        let data = settings.as_object_mut().ok_or("Tecplot 配置格式无效。")?;
-        data.remove("streamlineSeeds");
-        if let Some(seeds) = read_profile(&directory)?.and_then(|profile| profile.get("streamlineSeeds").cloned()) {
-            data.insert("streamlineSeeds".into(), seeds);
-        }
-        write_profile(&directory, settings)
-    }).await
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum SeedUpdate {
+    Set { selection: StreamlineSeeds },
+    Clear,
 }
 
-pub(crate) fn save_seed_profile(directory: &Path, selection: Option<StreamlineSeeds>) -> Result<Profile, String> {
+pub(crate) fn save_configuration_profile(directory: &Path, settings: Value, seeds: Option<SeedUpdate>) -> Result<Profile, String> {
     let _lock = PROFILE_WRITE.lock().map_err(|_| "无法锁定 Tecplot 配置。")?;
-    let original = read_profile(directory)?;
-    let mut settings = settings_value(original.as_ref())?;
-    if let Some(seeds) = selection {
-        settings.insert("streamlineSeeds".into(), serde_json::to_value(seeds).map_err(|error| error.to_string())?);
-    } else {
-        settings.remove("streamlineSeeds");
+    let mut settings = settings_value(Some(&settings))?;
+    let selection = match seeds {
+        Some(SeedUpdate::Set { selection }) => Some(serde_json::to_value(selection).map_err(|error| error.to_string())?),
+        Some(SeedUpdate::Clear) => None,
+        None => read_profile(directory)?.and_then(|profile| profile.get("streamlineSeeds").cloned()),
+    };
+    settings.remove("streamlineSeeds");
+    if let Some(selection) = selection {
+        settings.insert("streamlineSeeds".into(), selection);
     }
     write_profile(directory, Value::Object(settings))
 }
@@ -585,6 +589,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn global_draft_uses_case_data_without_using_case_overrides() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-draft-{}", job_id()?))?;
+        fs::write(fixture.0.join(PROFILE), br#"{"version":1,"units":"physical","limit":12}"#)?;
+        let global = json!({"units":"pixel","limit":8,"instantRangeMode":"manual","rangeProfiles":{"instant:pixel":{"speed":[0,2.5]}}});
+        let preview = draft_speed_settings(&fixture.0, None, true, &global)?.settings;
+        assert!(!preview.physical());
+        assert_eq!(preview.limit, 8);
+        assert_eq!(preview.ranges["speed"], [0.0, 2.5]);
+        assert!(effective_speed_settings(&fixture.0, Some(&global))?.settings.physical());
+
+        let local = draft_speed_settings(&fixture.0, Some(&global), false, &json!({"limit":4}))?.settings;
+        assert!(!local.physical());
+        assert_eq!(local.limit, 4);
+        assert_eq!(local.ranges["speed"], [0.0, 2.5]);
+        Ok(())
+    }
+
+    #[test]
     fn inherits_experiment_streamlines_until_a_case_saves_own_points() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!(".tecplot-seeds-{}", job_id()?))?;
         let first = fixture.0.join("first");
@@ -593,7 +615,7 @@ mod tests {
         fs::create_dir(&second)?;
         let global = StreamlineSeeds { units: "pixel".into(), grid: "first-grid".into(),
             points: vec![[10.0, 20.0]], direction: StreamDirection::Both };
-        save_seed_profile(&fixture.0.join("00_config"), Some(global.clone()))?;
+        save_configuration_profile(&fixture.0.join("00_config"), json!({"version":1}), Some(SeedUpdate::Set { selection: global.clone() }))?;
         let experiment = experiment_profile(&fixture.0)?;
 
         assert_eq!(effective_speed_settings(&first, experiment.as_ref())?.settings.streamline_seeds, Some(global.clone()));
@@ -605,13 +627,15 @@ mod tests {
 
         let local = StreamlineSeeds { grid: "second-grid".into(), points: vec![[30.0, 40.0]],
             direction: StreamDirection::Reverse, ..global.clone() };
-        save_seed_profile(&second, Some(local.clone()))?;
+        save_configuration_profile(&second, json!({"version":1,"limit":12}), Some(SeedUpdate::Set { selection: local.clone() }))?;
         let overridden = effective_speed_settings(&second, experiment.as_ref())?.settings;
         assert_eq!(overridden.streamline_seeds, Some(local));
         assert!(!overridden.uses_experiment_streamline_seeds);
-        save_seed_profile(&second, None)?;
+        save_configuration_profile(&second, json!({"version":1,"limit":20}), None)?;
+        assert_eq!(read_profile(&second)?.unwrap()["streamlineSeeds"]["points"], json!([[30.0, 40.0]]));
+        save_configuration_profile(&second, json!({"version":1,"limit":20}), Some(SeedUpdate::Clear))?;
         assert_eq!(effective_speed_settings(&second, experiment.as_ref())?.settings.streamline_seeds, Some(global));
-        save_seed_profile(&fixture.0.join("00_config"), None)?;
+        save_configuration_profile(&fixture.0.join("00_config"), json!({"version":1}), Some(SeedUpdate::Clear))?;
         assert!(effective_speed_settings(&second, experiment_profile(&fixture.0)?.as_ref())?.settings.streamline_seeds.is_none());
         Ok(())
     }
