@@ -304,8 +304,14 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
           }
         } catch (failure) {
           const error = String(failure)
-          update(id, previous => ({ ...previous, started: undefined, status: 'error',
-            error, elapsed: elapsed(), log: [...previous.log, ...timestamped(error)] }), true)
+          update(id, previous => {
+            const awaitSeeds = previous.stage === 'tecplot' && error.includes('网格、单位或校准已变更，请重新预览并确认流线起点')
+            return { ...previous, started: undefined, status: awaitSeeds ? 'paused' : 'error',
+              error: awaitSeeds ? undefined : error, elapsed: elapsed(), log: [...previous.log, ...timestamped(error)],
+              tecplotProgress: awaitSeeds ? { phase: 'awaitSeeds', completed: 0, total: previous.datCount ?? 0,
+                message: '正式 DAT 的网格、单位或校准已变化。请在参数配置 → Tecplot 重新确认起点后继续。' }
+                : previous.tecplotProgress }
+          }, true)
         } finally { current.current = undefined }
       }
     } finally {
@@ -329,6 +335,10 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     const jobs = cases.flatMap<BatchJob>(item => {
       const previous = known.get(item.name)
       if (previous?.status === 'running') return []
+      if (item.stage === 'tecplot' && previous?.mode === mode && previous.status === 'paused'
+        && previous.stage === 'tecplot' && previous.datPath && previous.tecplotProgress?.phase === 'awaitSeeds') {
+        return [previous]
+      }
       if (item.stage === 'piv' && previous && previous.stage !== 'tecplot'
         && isValidPivBatchImageCount(previous.images) && previous.images === item.images) {
         if (previous?.status === 'done' && mode === 'piv') return []

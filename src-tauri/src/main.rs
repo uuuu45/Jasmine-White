@@ -9,6 +9,7 @@ mod matlab_desktop;
 mod piv_batch;
 mod piv_checkpoint;
 mod piv_dat;
+mod piv_tecplot_preview;
 mod pivlab;
 mod pivlab_config;
 mod pivlab_calculation;
@@ -19,10 +20,9 @@ mod toolchain;
 mod video;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::Manager;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri::{Emitter, Manager};
 
-static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let mut context = tauri::generate_context!();
@@ -77,6 +77,7 @@ fn main() {
             tecplot_batch::inspect_workbench_cases,
             tecplot_batch::preview_tecplot_case,
             tecplot_batch::preview_tecplot_field,
+            tecplot_batch::prepare_tecplot_piv_preview,
             tecplot_batch::open_tecplot_preview,
             tecplot_batch::run_tecplot_case,
             pivlab_config::load_piv_configuration,
@@ -85,6 +86,8 @@ fn main() {
             pivlab::batch_pivlab,
             piv_batch::analyze_pivlab_batch,
             restart_workstation,
+            take_exit_request,
+            confirm_workstation_exit,
             piv_batch::pause_piv_batch,
             piv_batch::inspect_piv_batch,
             piv_batch::recover_matlab_batches,
@@ -108,7 +111,12 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    confirm_exit(window);
+                    EXIT_REQUESTED.store(true, Ordering::Release);
+                    let _ = window.emit_to(
+                        tauri::EventTarget::webview_window(window.label()),
+                        "workstation-exit-requested",
+                        (),
+                    );
                 }
             }
         })
@@ -116,33 +124,25 @@ fn main() {
         .expect("failed to launch Jasmine White");
 }
 
-fn confirm_exit(window: &tauri::Window) {
-    if EXIT_PENDING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let window = window.clone();
-    window.dialog().message("确定要退出 Jasmine White 吗？")
-        .title("确认退出")
-        .parent(&window)
-        .buttons(MessageDialogButtons::OkCancelCustom("确认退出".into(), "取消".into()))
-        .show(move |confirmed| {
-            if !confirmed {
-                EXIT_PENDING.store(false, Ordering::Release);
-            } else if let Err(error) = close_workstation(&window) {
-                window.dialog().message(error)
-                    .title("暂时无法退出")
-                    .parent(&window)
-                    .kind(MessageDialogKind::Warning)
-                    .show(|_| EXIT_PENDING.store(false, Ordering::Release));
-            }
-        });
+#[tauri::command]
+fn take_exit_request() -> bool {
+    // A close request can arrive before the frontend subscribes to the event.
+    EXIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+#[tauri::command]
+async fn confirm_workstation_exit(window: tauri::Window) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || close_workstation(&window))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn close_workstation(window: &tauri::Window) -> Result<(), String> {
     let _tecplot = tecplot_batch::TECPLOT_JOB.try_lock()
         .map_err(|_| "Tecplot 正在处理任务，请等待完成后再退出。")?;
+    let _preview = piv_tecplot_preview::PREVIEW_JOB.try_lock()
+        .map_err(|_| "正在生成 MATLAB 预览 DAT，请等待完成后再退出。")?;
     if piv_checkpoint::pause_for_close().map_err(|error| format!("无法保存 PIV 断点：{error}"))? {
-        // The native dialog callback runs off the UI thread.
         piv_checkpoint::wait_for_pause();
     }
     window.destroy().map_err(|error| error.to_string())

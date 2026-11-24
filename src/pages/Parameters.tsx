@@ -5,7 +5,7 @@ import { PivRoi } from './PivRoi'
 import { PivCalculation } from './PivCalculation'
 import { PivPreprocessing } from './PivPreprocessing'
 import { TecplotParameters } from './TecplotParameters'
-import type { PreprocessingModel } from './usePivlab'
+import { defaults, type PreprocessingModel } from './usePivlab'
 import type { useConditions } from './useConditions'
 import type { Toolchain } from './useToolchain'
 
@@ -66,7 +66,10 @@ export function Parameters({ root, toolchain, model, conditions, batchBusy, prev
       </div>}
     </div>
     {tecplotOpened && <div className="tab-content" hidden={tool !== 'Tecplot'}>
-      <TecplotParameters root={root} cases={cases} unavailable={tecMissing} />
+      <TecplotParameters root={root} cases={cases} unavailable={tecMissing} active={tool === 'Tecplot'}
+        preprocessing={model.configuration?.settings ?? defaults} batchBusy={batchBusy}
+        previewUnavailable={matlabUnavailable || model.configurationError
+          || (model.configuration === undefined || model.saving ? '正在读取预处理参数。' : '')} />
     </div>}
   </>
 }

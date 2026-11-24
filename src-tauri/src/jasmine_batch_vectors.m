@@ -3,6 +3,7 @@ function jasmine_batch_vectors(request,pairingMode,imageCount,roi,maskPositions,
 stride = 1 + (pairingMode == 1);
 pairCount = floor((imageCount - 2)/stride) + 1;
 checkpoint = isfield(request,'checkpoint') && request.checkpoint;
+previewOnly = isfield(request,'tecplotPreview') && request.tecplotPreview;
 options = request.analysis;
 velocityEnabled = options.velocityAuto || options.localMedian || options.interpolate;
 imageEnabled = options.correlation == 1;
@@ -95,7 +96,7 @@ end
 if pauseStage('analysis',cursor.fft,false), return; end
 % Native Session creation starts PIVlab_GUI(1), which closes any active pool.
 clear closePool
-if saveSession(1,'fftSession','01_fft_session.mat'), return; end
+if ~previewOnly && saveSession(1,'fftSession','01_fft_session.mat'), return; end
 
 autoPositions = [];
 if options.velocityAuto && cursor.final < pairCount && size(x,1) > 1
@@ -125,7 +126,7 @@ clear closePool
 
 assert(cursor.final == pairCount && sum(cursor.counts) == pairCount*numel(x), ...
     'JasmineWhite:Output', 'Vector results are incomplete.');
-if saveSession(2,'session','02_image_validation_session.mat'), return; end
+if ~previewOnly && saveSession(2,'session','02_image_validation_session.mat'), return; end
 writeJson(fullfile(request.destination,'summary.json'), ...
     struct('images',imageCount,'pairs',pairCount,'counts',cursor.counts,'elapsedSeconds',toc(started)));
 
