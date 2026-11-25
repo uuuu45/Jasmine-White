@@ -181,6 +181,23 @@ class SpeedWorkflowTest(unittest.TestCase):
         self.assertTrue(all(len(edge) == 4 and all(0 <= value <= 3 for value in edge)
                             for edge in result['preview']['autoMesh']))
 
+    def test_boundary_seeds_cover_both_lower_corners_without_detected_vortices(self):
+        y, x = np.indices((97, 129), dtype=float)
+        valid = (8 <= x) & (x <= 120) & (6 <= y) & (y <= 90)
+        values = np.stack((x, y, np.ones_like(x), np.zeros_like(y), ~valid), axis=-1).reshape(-1, 5)
+        frame = worker.Frame(worker.SPEED_INPUT, x.shape, values)
+        grid = worker.SpeedGrid.from_frame(frame, 'pixel')
+        field = worker.SeedField(grid, frame)
+        self.assertFalse(field.rotation.any())
+        plan = worker.auto_seed_plan(grid, [field])
+
+        lower_left = [(x, y) for x, y in plan.points if x < 30 and y > 72]
+        lower_right = [(x, y) for x, y in plan.points if x > 98 and y > 72]
+        self.assertGreaterEqual(len(lower_left), 4)
+        self.assertGreaterEqual(len(lower_right), 4)
+        self.assertTrue(all(8 < x < 120 and 6 < y < 90 for x, y in plan.points))
+        self.assertEqual(grid.invalid_seeds(frame, plan.points), [])
+
     def test_corner_vortex_is_refined_and_late_vortex_can_add_points(self):
         y, x = np.indices((65, 65), dtype=float)
         valid = (x >= 1) & (y <= 63)
