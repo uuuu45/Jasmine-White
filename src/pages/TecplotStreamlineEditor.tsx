@@ -19,6 +19,7 @@ type FieldPreview = Omit<TecplotPreview, 'invalidSeeds' | 'previewPng' | 'templa
   palette: [number, number, number][]
   matlabPreview: boolean
   autoPoints?: TecplotPoint[]
+  seedSampleCount?: number
   autoMesh?: [number, number, number, number][]
 }
 type TraceRequest = { key: string; points: TecplotPoint[]; direction: TecplotDirection }
@@ -319,7 +320,12 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
     </div>
     {preview && bounds && <div className="tecplot-seed-frames" data-comparing={Boolean(comparison)}>
       <figure>
-        <figcaption>{automatic ? `自动网格选点（${visiblePoints.length} 个）` : '内置流线预览'} · {preview.source}</figcaption>
+        <figcaption>{automatic ? '自动网格选点' : '内置流线预览'}
+          {automatic && ` · ${visiblePoints.length} 个起点`
+          }
+          {automatic && preview.seedSampleCount && ` · 统计 ${preview.seedSampleCount} 帧`
+          }
+          {' · '}{preview.source}</figcaption>
         <div className="tecplot-streamline-chart" style={{ gridTemplateColumns: `minmax(0, calc(${plotWidth}px + 3rem)) min-content` }}>
           <div className="tecplot-streamline-axes">
             <CoordinateAxis vertical label={`Y (${coordinateUnit})`} low={bounds[2]} high={bounds[3]} />

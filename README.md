@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.11.1`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.11.2`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -35,7 +35,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 6. 在「参数配置 → Tecplot」选择全局或单工况配置。没有已保存起点时自动网格选点。有手动或继承起点时，可勾选并保存「优先使用自动网格选点」。自动模式先布置粗网格，在 DAT 的有效区边界和局部流动变化处加密，试积分后按轨迹覆盖补点，并在边界内侧分两层增加最多 32 个固定起点。角落与检测到的局部旋转区域优先填补空隙。同网格的工况在相同粗网格坐标放置可用的基础起点，并按各自的流场细化。
    暂无正式 DAT 时，点击「预跑并生成流线预览」。程序将整段可用图像对按时间顺序划分为最多 10 段，每段随机抽取一对，由 MATLAB / PIVlab 计算瞬时 DAT。沿用已保存的配对、ROI / Mask、FFT 和校核设置。相同序列复用同一抽样位置，启用背景扣除时仍使用完整序列。可用图像对不超过 10 对时全部使用。预览 DAT 保存在实验目录，每个 DAT 文件头记录原图 A/B 的文件名。原图或计算配置有变化时，重新生成预览。
    自动选点预览可勾选「显示选点网格」，在云图上叠加网格线和当前帧起点。速度大小由同一套 U/V 计算，Y 轴仅反转显示，云图使用蓝红分段色标。按工况默认抽取所选 DAT 的 5%，取样本各帧有效速度 P99 的最大值估计统一色标。可用抽样极值或通过「使用实验统一色标」保存实验手动范围。使用物理单位处理像素 DAT 时需要有效的空间与时间校准。
-7. 在「运行工作站」选择「仅 Tecplot 出图」或「PIV → Tecplot」。串联流程缺少 DAT 时先算 PIV，再用正式 DAT 自动选点并继续出图。自动选点将最多 10 个瞬时 DAT 的有效区和流动结构用于同一套网格和基础起点，在各帧自身的速度场上重新积分。遇到采样以外的新局部结构可按帧补点。失效起点按帧跳过，仍输出速度云图。启用手动起点时，网格、单位或校准变化仍需确认。正式 DAT 发布后，流线编辑器优先读取正式结果。
+7. 在「运行工作站」选择「仅 Tecplot 出图」或「PIV → Tecplot」。串联流程缺少 DAT 时先算 PIV，再用正式 DAT 自动选点并继续出图。自动选点对正式出图范围按时间分层抽取 10% 的 DAT，向上取整且至少取 10 份，数据不足 10 份时全部使用。用样本的有效区和流动结构生成统一网格和基础起点，在各帧自身的速度场上重新积分。遇到采样以外的新局部结构可按帧补点。失效起点按帧跳过，仍输出速度云图。启用手动起点时，网格、单位或校准变化仍需确认。正式 DAT 发布后，流线编辑器优先读取正式结果。
 
 ### 工作站输出命名
 
@@ -45,7 +45,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | MATLAB 打点预览 DAT | 工况 `01_pivlab/tecplot_preview/` 的预览批次，用于 Tecplot 配置页。 |
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
 | Tecplot 速度流线图与布局 | `03_result/Tecplot_01/01_speed_streamlines/` 下的 `png_<宽度>px/frame_00001.png`、`png_high_<宽度>px/frame_00001.png` 或 `lpk/frame_00001.lpk`。 |
-| 自动选点记录 | Tecplot 批次下的 `seed_mesh.dat`、`streamline_seeds.json`，以及 `frame_index.json` 中的每帧有效起点数和补点。勾选「导出选点网格 PNG」可额外保存 `seed_mesh.png`，蓝点表示基础起点，橙点表示细化补点。 |
+| 自动选点记录 | Tecplot 批次下的 `seed_mesh.dat`、`streamline_seeds.json`，以及 `frame_index.json` 中的每帧有效起点数和补点。`streamline_seeds.json` 记录用于布点的 DAT 文件名。勾选「导出选点网格 PNG」可额外保存 `seed_mesh.png`，蓝点表示基础起点，橙点表示细化补点。 |
 | Tecplot 模板与瞬态帧索引 | `template/speed_pixel.lpk` 或 `template/speed_physical.lpk`，`frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
 | Tecplot 多 zone 布局 | 可选 `native_zones/speed_zones.lpk`，每帧 DAT 对应一个 zone，可在 Tecplot 的 `Animate → Zones` 播放或导出。有起点被跳过时，同目录的 `export_speed_zones.mcr` 可按帧重建有效流线并导出。 |
 | H.264 MP4 | 原图视频用 `raw_<工况>.mp4`，Tecplot 视频用 `tecplot_<工况>_<图种>_<分辨率>.mp4`。同名时追加 `_02`、`_03` 等短序号。默认保存到实验的 `01_raw_videos/` 或 `02_tecplot_videos/`，也可以选择其他输出目录。 |

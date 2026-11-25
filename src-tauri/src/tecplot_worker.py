@@ -959,9 +959,15 @@ def auto_seed_plan(grid, fields):
     return AutoSeedPlan(points, shared, tiles, valid, features)
 
 
+def seed_sample_positions(total):
+    count = min(total, max(10, math.ceil(total / 10)))
+    rng = random.Random(0)
+    return [rng.randrange(index * total // count, (index + 1) * total // count) for index in range(count)]
+
+
 def prepare_auto_seed_plan(grid, sources, frame, index, units, calibration, positions=None):
     if positions is None:
-        positions = np.linspace(0, len(sources) - 1, min(10, len(sources)), dtype=int)
+        positions = seed_sample_positions(len(sources))
     fields = []
     for position in positions:
         if position == index:
@@ -1306,6 +1312,7 @@ def speed_preview(exe, output, sources, frame, index, preview, limits, units, ti
             points = [point for i, point in enumerate(plan.points) if i not in invalid]
             details['autoPoints'] = points + plan.supplement(grid, frame, points)
             details['autoMesh'] = seed_mesh_segments(grid, plan)
+            details['seedSampleCount'] = len(seed_positions)
         valid = frame.valid
         field = dict(x=grid.x.tolist(), y=grid.y.tolist(), valid=grid.rows(valid).ravel().tolist())
         for component in ('u', 'v'):
@@ -1399,6 +1406,8 @@ def execute_speed(request):
     custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')
     custom = Path(custom) if custom else None
     seed_positions = request.get('seedSamplePositions')
+    if seed_positions is None:
+        seed_positions = seed_sample_positions(len(sources))
     if preview is not None:
         return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom,
                              calibration, seed_positions)
@@ -1407,7 +1416,7 @@ def execute_speed(request):
     grid = SpeedGrid.from_frame(first, units)
     automatic = None
     if settings.get('automaticSeeds') or not stored.get('points'):
-        progress('seeds', 0, 1, '从采样 DAT 迭代生成布种网格。')
+        progress('seeds', 0, 1, f'从 {len(sources)} 个 DAT 分层抽取 {len(seed_positions)} 帧布置网格。')
         automatic = prepare_auto_seed_plan(grid, sources, first, 0, units, calibration, seed_positions)
         speed = SpeedRendering(units, calibration, automatic.points, 'both', grid.key, {}, automatic, {}, {})
         progress('seeds', 1, 1, f'已生成 {len(automatic.points)} 个自动流线起点。')
@@ -1465,7 +1474,8 @@ def execute_speed(request):
             write_seed_mesh_png(output / 'seed_mesh.png', grid, automatic, mesh, units)
             files += 1
         metadata = dict(version=1, units=units, grid=grid.key, direction=speed.direction,
-                        sharedPoints=automatic.shared, points=automatic.points)
+                        sharedPoints=automatic.shared, points=automatic.points,
+                        sampledSources=[sources[position].name for position in seed_positions])
         (output / 'streamline_seeds.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     skipped_message = f'{len(speed.skipped)} 帧自动跳过了无法生成流线的起点。' if speed.skipped else None
     progress('done', len(frames), len(frames), skipped_message)
