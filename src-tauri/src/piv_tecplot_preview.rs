@@ -24,8 +24,12 @@ const MAX_PAIRS: usize = 10;
 pub(crate) static PREVIEW_JOB: Mutex<()> = Mutex::new(());
 
 pub(crate) fn sample_positions(total: usize) -> Vec<usize> {
-    let count = total.min(MAX_PAIRS);
-    // Reuse the same sample for unchanged inputs and matching formal DAT sequences.
+    stratified_positions(total, total.div_ceil(10).max(10))
+}
+
+fn stratified_positions(total: usize, count: usize) -> Vec<usize> {
+    let count = total.min(count);
+    // Reuse the same sample for an unchanged time sequence.
     let mut rng = fastrand::Rng::with_seed(0);
     (0..count).map(|index| {
         let start = index * total / count;
@@ -68,7 +72,7 @@ impl Preview {
         let stride = if settings.pairing == "pairwise" { 2 } else { 1 };
         if available.len() < 2 { return Err("至少需要一对原图才能生成预览 DAT。".into()); }
         let pair_count = (available.len() - 2) / stride + 1;
-        let names: Vec<_> = sample_positions(pair_count).into_iter()
+        let names: Vec<_> = stratified_positions(pair_count, MAX_PAIRS).into_iter()
             .flat_map(|pair| available[pair * stride..pair * stride + 2].iter().cloned())
             .collect();
         let files: Vec<_> = names.iter().map(|name| raw.join(name)).collect();
@@ -191,7 +195,18 @@ mod tests {
     }
 
     #[test]
-    fn sampling_uses_every_pair_of_a_short_sequence() {
+    fn formal_sampling_covers_ten_percent_of_a_full_sequence() {
+        let positions = sample_positions(411);
+        assert_eq!(positions.len(), 42);
+        for (stratum, position) in positions.into_iter().enumerate() {
+            assert!((stratum * 411 / 42..(stratum + 1) * 411 / 42).contains(&position));
+        }
+        assert_eq!(sample_positions(100).len(), 10);
+        assert_eq!(sample_positions(101).len(), 11);
+    }
+
+    #[test]
+    fn sampling_uses_every_frame_of_a_short_sequence() {
         assert!(sample_positions(0).is_empty());
         assert_eq!(sample_positions(1), [0]);
         assert_eq!(sample_positions(5), [0, 1, 2, 3, 4]);

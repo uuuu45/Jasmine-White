@@ -426,6 +426,8 @@ struct PreviewInfo {
     auto_points: Option<Vec<[f64; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_mesh: Option<Vec<[f64; 4]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_sample_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
