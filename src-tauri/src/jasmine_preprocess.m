@@ -34,6 +34,11 @@ if (prepareOnly || checkpoint) && isfield(request,'pauseFile'), pauseFile = requ
 started = tic;
 progressFile = fullfile(request.destination, 'progress.ndjson');
 report = batch || prepareOnly || preview;
+analysisPairing = settings.pairing_mode;
+if batch && isfield(request,'tecplotPreview') && request.tecplotPreview
+    % The preview request lists A/B explicitly for each sampled instant.
+    analysisPairing = 1;
+end
 count = numel(files);
 if settings.pairing_mode == 1
     count = 2 * floor(count / 2);
@@ -80,7 +85,7 @@ elseif batch
         end
         if prepareSelected(preparedDirectory,1,request.analysisImages), return; end
     end
-    jasmine_batch_vectors(request, settings.pairing_mode, request.analysisImages, roirect, ...
+    jasmine_batch_vectors(request, analysisPairing, request.analysisImages, roirect, ...
         maskPositions, preparedDirectory, image_size, @emit, started, @pauseRequested, @publishPause, background);
 elseif trial
     [A, rawA] = prepareFrame(request.firstFrame);
@@ -141,7 +146,7 @@ end
 function paused = prepareBackground()
     groups = 1 + (settings.pairing_mode == 1);
     sources = files;
-    if preview && isfield(request,'backgroundFiles')
+    if isfield(request,'backgroundFiles')
         sources = request.backgroundFiles;
     end
     groupSize = floor(numel(sources) / groups);
@@ -232,7 +237,7 @@ function publishPause(phase, completed, total)
     closeFile = onCleanup(@() fclose(file));
     marker = struct('phase',phase,'completed',completed,'total',total);
     if batch
-        stride = 1 + (settings.pairing_mode == 1);
+        stride = 1 + (analysisPairing == 1);
         marker.totalPairs = floor((request.analysisImages - 2)/stride) + 1;
         if ismember(phase,{'fftSession','session'})
             marker.completedPairs = marker.totalPairs;

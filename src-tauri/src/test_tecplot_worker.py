@@ -194,13 +194,58 @@ class SpeedWorkflowTest(unittest.TestCase):
         smooth, rotating = field(False), field(True)
         grid = worker.SpeedGrid.from_frame(smooth, 'pixel')
         in_corner = lambda point: (point[0] - 4)**2 + (point[1] - 59)**2 <= 11
-        plan = worker.auto_seed_plan(grid, [rotating])
+        plan = worker.auto_seed_plan(grid, [worker.SeedField(grid, rotating)])
         self.assertTrue(any(in_corner(point) and point not in plan.shared for point in plan.points))
-        smooth_plan = worker.auto_seed_plan(grid, [smooth])
+        smooth_plan = worker.auto_seed_plan(grid, [worker.SeedField(grid, smooth)])
         self.assertEqual(plan.shared, smooth_plan.shared)
         additional = smooth_plan.supplement(grid, rotating, smooth_plan.points)
         self.assertTrue(any(in_corner(point) for point in additional))
         self.assertEqual(grid.invalid_seeds(rotating, plan.points + additional), [])
+
+    def test_shared_grid_includes_a_vortex_seen_only_in_the_second_of_ten_samples(self):
+        y, x = np.indices((65, 65), dtype=float)
+        core = (x - 4)**2 + (y - 59)**2 <= 11
+        valid = (x >= 1) & (y <= 63)
+
+        def field(rotates):
+            u = np.where(core & rotates, -.34 * (y - 59), 1.)
+            v = np.where(core & rotates, .34 * (x - 4), 0.)
+            return worker.Frame(worker.SPEED_INPUT, x.shape, np.stack((x, y, u, v, ~valid), axis=-1).reshape(-1, 5))
+
+        smooth, vortex = field(False), field(True)
+        reversed_data = vortex.data.reshape(*vortex.shape, -1)[:, ::-1].reshape(-1, 5)
+        reversed_vortex = worker.Frame(vortex.names, vortex.shape, reversed_data)
+        grid = worker.SpeedGrid.from_frame(smooth, 'pixel')
+        reversed_grid = worker.SpeedGrid.from_frame(reversed_vortex, 'pixel')
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / f'PIVlab_{i + 1:04}.dat' for i in range(10)]
+            for index, path in enumerate(paths):
+                (reversed_vortex if index == 1 else smooth).write(path, 'pixel')
+            plan = worker.prepare_auto_seed_plan(grid, paths, smooth, 0, 'pixel', None)
+            second = worker.prepare_auto_seed_plan(reversed_grid, paths, reversed_vortex, 1, 'pixel', None)
+            self.assertTrue(plan.features[58, 4])
+            self.assertEqual(plan.points, second.points)
+            self.assertEqual(worker.seed_mesh_segments(grid, plan), worker.seed_mesh_segments(reversed_grid, second))
+
+    def test_shared_grid_can_seed_a_separate_region_valid_in_one_sample(self):
+        y, x = np.indices((65, 65), dtype=float)
+        left = x <= 30
+        pocket = (x >= 50) & (y >= 50)
+        core = (x - 56)**2 + (y - 57)**2 <= 16
+
+        def field(rotates):
+            valid = left | (pocket & rotates)
+            u = np.where(core & rotates, -.34 * (y - 57), 1.)
+            v = np.where(core & rotates, .34 * (x - 56), 0.)
+            values = np.stack((x, y, u, v, ~valid), axis=-1).reshape(-1, 5)
+            return worker.Frame(worker.SPEED_INPUT, x.shape, values)
+
+        smooth, vortex = field(False), field(True)
+        grid = worker.SpeedGrid.from_frame(smooth, 'pixel')
+        plan = worker.auto_seed_plan(grid, [worker.SeedField(grid, smooth)] * 9 + [worker.SeedField(grid, vortex)])
+        pocket_points = [point for point in plan.points if point[0] > 50 and point[1] > 50]
+        self.assertTrue(pocket_points)
+        self.assertEqual(grid.invalid_seeds(vortex, pocket_points), [])
 
     def test_preview_binds_velocity_and_uses_true_magnitude_and_valid_points(self):
         result, files, macros, _ = self.render(preview={'frame': 2, 'points': [[0.5, 0.5], [-1, 1]], 'direction': 'reverse'})

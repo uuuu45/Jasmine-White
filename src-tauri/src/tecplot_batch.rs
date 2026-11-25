@@ -372,6 +372,8 @@ struct RenderRequest<'a> {
     speed_workflow: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<&'a PreviewRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed_sample_positions: Option<Vec<usize>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -516,12 +518,12 @@ struct PreviewInput {
 }
 
 impl PreviewInput {
-    fn read(settings: &RuntimeSettings, dat: &DatBatch) -> Result<Self, String> {
+    fn read(settings: &RuntimeSettings, dat: &DatBatch, matlab_preview: bool) -> Result<Self, String> {
         fn stamp(path: &Path) -> Result<(u64, SystemTime), String> {
             let meta = fs::metadata(path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
             Ok((meta.len(), meta.modified().map_err(|error| error.to_string())?))
         }
-        let total = if settings.limit == 0 { dat.files.len() } else { settings.limit.min(dat.files.len()) };
+        let total = if matlab_preview || settings.limit == 0 { dat.files.len() } else { settings.limit.min(dat.files.len()) };
         let sources = dat.files[..total].iter().map(|path| {
             let (size, modified) = stamp(path)?;
             Ok((path.clone(), size, modified))
@@ -529,6 +531,7 @@ impl PreviewInput {
         let calibration = (settings.physical() && !settings.calibration.is_empty())
             .then(|| stamp(Path::new(&settings.calibration))).transpose()?;
         let mut settings = settings.clone();
+        if matlab_preview { settings.limit = 0; }
         settings.streamline_seeds = None;
         settings.uses_experiment_streamline_seeds = false;
         Ok(Self { settings, sources, calibration })
@@ -598,9 +601,9 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
         let folder = selected_case(&root, &case)?;
         let configuration = preview_configuration(&root, &folder, draft.as_ref())?;
         let settings = &configuration.settings;
-        let (dat, _) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
+        let (dat, matlab_preview) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         check_units(settings, Some(&dat))?;
-        let input = PreviewInput::read(settings, &dat)?;
+        let input = PreviewInput::read(settings, &dat, matlab_preview)?;
         let total = input.sources.len();
         if !(1..=total).contains(&frame) {
             return Err(format!("Tecplot 预览帧必须在 1–{total} 之间。"));
@@ -622,8 +625,9 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
             }
         };
         let preview_request = PreviewRequest { frame, points, direction, embedded: false, auto_seeds: false, range };
-        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: Some(&tools.exe), settings,
-            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
+        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: Some(&tools.exe),
+            settings: &input.settings, shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true,
+            preview: Some(&preview_request), seed_sample_positions: None };
         let rendered: WorkerPreview = invoke_worker(&tools.python, &workspace.0, &request, None)?;
         let preview = rendered.preview;
         let picker_png = preview_image(&output.join("picker.png"), &output)?;
@@ -650,7 +654,7 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
             || settings.streamline_seeds.as_ref().is_none_or(|selection| selection.points.is_empty()));
         let (dat, matlab_preview) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
         check_units(settings, Some(&dat))?;
-        let input = PreviewInput::read(settings, &dat)?;
+        let input = PreviewInput::read(settings, &dat, matlab_preview)?;
         let total = input.sources.len();
         if !(1..=total).contains(&frame) {
             return Err(format!("预览帧必须在 1–{total} 之间。"));
@@ -665,8 +669,10 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let workspace = JobDirectory::create(&cache, &format!("tecplot-field-{}", job_id()?))?;
         let output = workspace.0.join("output");
-        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: None, settings,
-            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: Some(&preview_request) };
+        let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: None,
+            settings: &input.settings, shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true,
+            preview: Some(&preview_request),
+            seed_sample_positions: automatic.then(|| piv_tecplot_preview::sample_positions(total)) };
         let rendered: WorkerFieldPreview = invoke_worker(&crate::builtin_python::executable()?, &workspace.0, &request, None)?;
         rendered.field.validate()?;
         let result = FieldPreviewResult { preview: rendered.preview, picker_png: preview_image(&output.join("picker.png"), &output)?,
@@ -694,8 +700,8 @@ pub(crate) async fn save_tecplot_configuration(root: String, case: Option<String
                 selected_case(&root, preview_case.as_deref().ok_or("请选择预览工况。")?)
             }, |folder| Ok(folder.clone()))?;
             let name = case.as_deref().or(preview_case.as_deref()).ok_or("请选择预览工况。")?;
-            let (dat, _) = preview_dat(&root, &folder, name, preprocessing.as_ref())?;
-            let input = PreviewInput::read(&config.settings, &dat)?;
+            let (dat, matlab_preview) = preview_dat(&root, &folder, name, preprocessing.as_ref())?;
+            let input = PreviewInput::read(&config.settings, &dat, matlab_preview)?;
             let session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
             let session = session.as_ref().filter(|session| session.case == folder)
                 .ok_or("请先加载当前预览工况的速度场。")?;
@@ -717,8 +723,8 @@ pub(crate) async fn open_tecplot_preview(root: String, case: String, template: P
         let preview = session.as_ref().filter(|preview| preview.case == folder && preview.template == template)
             .ok_or("此 Tecplot 预览已失效，请重新生成。")?;
         let config = preview_configuration(&root, &folder, draft.as_ref())?;
-        let (dat, _) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
-        if preview.input != PreviewInput::read(&config.settings, &dat)? {
+        let (dat, matlab_preview) = preview_dat(&root, &folder, &case, preprocessing.as_ref())?;
+        if preview.input != PreviewInput::read(&config.settings, &dat, matlab_preview)? {
             return Err("DAT 或配置发生变化，请重新加载内置预览再打开 Tecplot。".into());
         }
         preview_file(&preview.template, &preview.workspace.0, None)?;
@@ -811,7 +817,8 @@ pub(crate) async fn run_tecplot_case(
         let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
         let output = scratch.0.join("output");
         let request = RenderRequest { sources, output: &output, exe: Some(&tools.exe), settings,
-            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: None };
+            shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: None,
+            seed_sample_positions: Some(piv_tecplot_preview::sample_positions(sources.len())) };
         let rendered: RenderResult = invoke_worker(&tools.python, &scratch.0, &request, Some(&on_progress))?;
         let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
         if rendered.files == 0 || rendered.path != output || !directory_exists(&output)?
