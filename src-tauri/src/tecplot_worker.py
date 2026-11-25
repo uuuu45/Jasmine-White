@@ -851,16 +851,16 @@ class AutoSeedPlan:
         return refine_points(grid, candidates, [field], [covered], min(8, AUTO_SEED_LIMIT - len(points)))
 
 
-def auto_seed_plan(grid, frames):
-    fields = [SeedField(grid, frame) for frame in frames]
-    valid = np.count_nonzero([field.valid for field in fields], axis=0) >= (len(fields) + 1) // 2
+def auto_seed_plan(grid, fields):
+    valid_counts = np.count_nonzero([field.valid for field in fields], axis=0)
+    common = valid_counts >= (len(fields) + 1) // 2
+    valid = valid_counts > 0
     features = np.logical_or.reduce([field.features for field in fields])
     padded = np.pad(valid, 1)
     boundary = valid & ~(padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:])
     edge = valid & (boundary | adjacent(boundary))
     interior = valid & features
     target = edge | interior
-    rotation = np.logical_or.reduce([field.rotation for field in fields])
     width = max(8, 2**math.ceil(math.log2(math.sqrt(valid.size / 60))))
     while math.ceil(valid.shape[0] / width) * math.ceil(valid.shape[1] / width) > 60:
         width *= 2
@@ -872,10 +872,10 @@ def auto_seed_plan(grid, frames):
     for tile in tiles:
         # Coarse anchors stay on the same coordinates for a coincident DAT grid.
         centre = ((tile.top + tile.bottom - 1) // 2, (tile.left + tile.right - 1) // 2)
-        if valid[centre]:
+        if common[centre]:
             shared.append(cell_point(grid, centre))
         else:
-            base_candidates.append(tile.centre(valid))
+            base_candidates.append(tile.centre(common) or tile.centre(valid))
     points.extend(shared)
     paths = [field.paths(shared) for field in fields]
     for index in range(len(shared)):
@@ -886,10 +886,10 @@ def auto_seed_plan(grid, frames):
         remaining = AUTO_BATCH_SEED_LIMIT - len(points)
         if remaining <= 0:
             break
-        uncovered = target & ~np.logical_or.reduce(covered)
-        uncovered_edge = uncovered & edge
-        uncovered_interior = uncovered & interior
-        rotating = uncovered & rotation
+        uncovered_edge = edge & np.logical_or.reduce([field.valid & ~seen for field, seen in zip(fields, covered)])
+        uncovered_interior = valid & np.logical_or.reduce([field.features & ~seen for field, seen in zip(fields, covered)])
+        uncovered = uncovered_edge | uncovered_interior
+        rotating = uncovered_interior & np.logical_or.reduce([field.rotation & ~seen for field, seen in zip(fields, covered)])
         boundary_candidates, field_candidates, next_tiles = [], [], []
         for tile in tiles:
             refine = (target if iteration == 0 else uncovered)[tile.region].any()
@@ -912,14 +912,20 @@ def auto_seed_plan(grid, frames):
     return AutoSeedPlan(points, shared, tiles, valid, features)
 
 
-def prepare_auto_seed_plan(grid, sources, frame, index, units, calibration):
-    samples = []
-    for position in np.linspace(0, len(sources) - 1, min(5, len(sources)), dtype=int):
-        sample = frame if position == index else read_speed_frame(sources[position], units, calibration)
-        if SpeedGrid.from_frame(sample, units).key != grid.key:
+def prepare_auto_seed_plan(grid, sources, frame, index, units, calibration, positions=None):
+    if positions is None:
+        positions = np.linspace(0, len(sources) - 1, min(10, len(sources)), dtype=int)
+    fields = []
+    for position in positions:
+        if position == index:
+            sample, sample_grid = frame, grid
+        else:
+            sample = read_speed_frame(sources[position], units, calibration)
+            sample_grid = SpeedGrid.from_frame(sample, units)
+        if sample_grid.key != grid.key:
             raise ValueError(f'DAT 批次网格或单位不一致：{sources[position].name}')
-        samples.append(sample)
-    return auto_seed_plan(grid, samples)
+        fields.append(SeedField(sample_grid, sample))
+    return auto_seed_plan(grid, fields)
 
 
 def seed_mesh_tiles(plan):
@@ -1236,7 +1242,7 @@ def build_speed_layout(exe, output, frame, grid, limits, units, points, directio
             publish_png(stage / 'preview.png', output.parent / 'preview.png', width)
 
 
-def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom, calibration):
+def speed_preview(exe, output, sources, frame, index, preview, limits, units, timeout, custom, calibration, seed_positions):
     grid = SpeedGrid.from_frame(frame, units)
     levels = speed_levels(limits)
     palette = speed_band_colors(levels)
@@ -1248,7 +1254,7 @@ def speed_preview(exe, output, sources, frame, index, preview, limits, units, ti
     write_picker(output / 'picker.png', frame, grid, levels, palette)
     if preview.get('embedded') is True:
         if preview.get('autoSeeds') is True:
-            plan = prepare_auto_seed_plan(grid, sources, frame, index, units, calibration)
+            plan = prepare_auto_seed_plan(grid, sources, frame, index, units, calibration, seed_positions)
             invalid = set(grid.invalid_seeds(frame, plan.points))
             points = [point for i, point in enumerate(plan.points) if i not in invalid]
             details['autoPoints'] = points + plan.supplement(grid, frame, points)
@@ -1345,15 +1351,17 @@ def execute_speed(request):
         raise ValueError('未知的 Tecplot 色标方式。')
     custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')
     custom = Path(custom) if custom else None
+    seed_positions = request.get('seedSamplePositions')
     if preview is not None:
-        return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom, calibration)
+        return speed_preview(exe, output, sources, first, index, preview, ranges['speed'], units, timeout, custom,
+                             calibration, seed_positions)
 
     stored = settings.get('streamlineSeeds') or {}
     grid = SpeedGrid.from_frame(first, units)
     automatic = None
     if settings.get('automaticSeeds') or not stored.get('points'):
         progress('seeds', 0, 1, '从采样 DAT 迭代生成布种网格。')
-        automatic = prepare_auto_seed_plan(grid, sources, first, 0, units, calibration)
+        automatic = prepare_auto_seed_plan(grid, sources, first, 0, units, calibration, seed_positions)
         speed = SpeedRendering(units, calibration, automatic.points, 'both', grid.key, {}, automatic, {}, {})
         progress('seeds', 1, 1, f'已生成 {len(automatic.points)} 个自动流线起点。')
     else:

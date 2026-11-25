@@ -464,7 +464,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
       </div>
       <button type="button" className="button" disabled={!desktop || busy || generating || batchBusy || Boolean(previewUnavailable)
         || !requestedCases.length} onClick={() => void generatePreviews()}>
-        {generating ? '正在生成…' : automatic ? '预跑并生成流线预览' : '生成前 10 帧预览 DAT'}
+        {generating ? '正在生成…' : automatic ? '预跑并生成流线预览' : '生成分层抽样 DAT'}
       </button>
       {previewUnavailable && <small>{previewUnavailable}</small>}
       {generation?.root === root && generating
