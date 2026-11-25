@@ -676,8 +676,9 @@ class SpeedGrid:
         return np.flatnonzero(~(inside & unblanked & ((u != 0) | (v != 0)))).tolist()
 
 
-AUTO_SEED_LIMIT = 80
 AUTO_BATCH_SEED_LIMIT = 64
+AUTO_BOUNDARY_SEED_LIMIT = 32
+AUTO_FRAME_SEED_LIMIT = 8
 
 
 def adjacent(mask):
@@ -825,6 +826,53 @@ def refine_points(grid, candidates, fields, covered, budget):
     return accepted
 
 
+def boundary_seed_points(grid, fields, valid, points):
+    from scipy.ndimage import distance_transform_edt
+
+    valid_rows, valid_cols = np.nonzero(valid)
+    if not len(valid_rows):
+        return []
+    span = min(np.ptp(valid_rows) + 1, np.ptp(valid_cols) + 1)
+    depth = max(2, math.ceil(span * .12))
+    distance = distance_transform_edt(np.pad(valid, 1))[1:-1, 1:-1]
+    rows, cols = np.nonzero((distance > 1) & (distance <= depth))
+    if not len(rows):
+        return []
+
+    # Only use cells that can launch a streamline in at least one sample.
+    moving = np.zeros(len(rows), dtype=bool)
+    rotating = np.zeros(len(rows), dtype=bool)
+    for field in fields:
+        u, v = (field.grid.interpolate(component, rows, cols, .5, .5) for component in field.uv)
+        moving |= field.valid[rows, cols] & ((u != 0) | (v != 0))
+        rotating |= field.rotation[rows, cols]
+    near = distance[rows, cols] <= max(2, depth / 2)
+    from_row_end = np.minimum(rows - valid_rows.min(), valid_rows.max() - rows)
+    from_col_end = np.minimum(cols - valid_cols.min(), valid_cols.max() - cols)
+    corners = (from_row_end <= depth * 1.5) & (from_col_end <= depth * 1.5)
+    weights = np.where(rotating, 1.5, 1.) * np.where(corners, 1.8, 1.)
+    minimum_spacing_sq = max(2, depth // 4)**2
+    closest = np.full(len(rows), np.inf)
+    if points:
+        occupied_rows, occupied_cols, _, _ = grid.cells(*np.asarray(points).T)
+        for row, col in zip(occupied_rows, occupied_cols):
+            np.minimum(closest, (rows - row)**2 + (cols - col)**2, out=closest)
+
+    # Alternate the shallow and deeper edge bands and fill the largest gaps first.
+    result = []
+    for index in range(AUTO_BOUNDARY_SEED_LIMIT):
+        eligible = moving & (closest >= minimum_spacing_sq)
+        if not eligible.any():
+            break
+        band = eligible & (near == (index % 2 == 0))
+        weights_in_band = np.where(band if band.any() else eligible, closest * weights, -1.)
+        choice = weights_in_band.argmax()
+        row, col = rows[choice], cols[choice]
+        result.append(cell_point(grid, (row, col)))
+        np.minimum(closest, (rows - row)**2 + (cols - col)**2, out=closest)
+    return result
+
+
 @dataclass
 class AutoSeedPlan:
     points: list
@@ -834,8 +882,6 @@ class AutoSeedPlan:
     features: np.ndarray
 
     def supplement(self, grid, frame, points):
-        if len(points) >= AUTO_SEED_LIMIT:
-            return []
         field = SeedField(grid, frame)
         target = field.features & ~(self.features | adjacent(self.features))
         target &= adjacent(target)
@@ -848,7 +894,7 @@ class AutoSeedPlan:
         tiles = seed_tiles(target.shape, 3)
         rotating = target & field.rotation
         candidates = [tile.centre(rotating) for tile in tiles] + [tile.centre(target) for tile in tiles]
-        return refine_points(grid, candidates, [field], [covered], min(8, AUTO_SEED_LIMIT - len(points)))
+        return refine_points(grid, candidates, [field], [covered], AUTO_FRAME_SEED_LIMIT)
 
 
 def auto_seed_plan(grid, fields):
@@ -909,6 +955,7 @@ def auto_seed_plan(grid, fields):
         if next_tiles == tiles and not additions:
             break
         tiles = next_tiles
+    points.extend(boundary_seed_points(grid, fields, common if common.any() else valid, points))
     return AutoSeedPlan(points, shared, tiles, valid, features)
 
 
