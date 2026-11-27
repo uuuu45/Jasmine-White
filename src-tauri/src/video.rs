@@ -13,7 +13,8 @@ use walkdir::WalkDir;
 
 use crate::{
     conditions::{blocking, experiment_root},
-    experiment::{is_link, publish_export},
+    experiment::{is_link, publish_export, PREPROCESSED_STAGE},
+    piv_checkpoint::lock_job,
     pivlab::{job_id, JobDirectory},
     toolchain::{hidden_command, installed_exe},
 };
@@ -24,6 +25,7 @@ pub(crate) static EXPORT: Mutex<()> = Mutex::new(());
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     Raw,
+    Preprocessed,
     Tecplot,
 }
 
@@ -31,13 +33,19 @@ impl Source {
     fn stage(self, name: &str) -> bool {
         match self {
             Self::Raw => matches!(name, "00_raw" | "raw"),
+            Self::Preprocessed => name == PREPROCESSED_STAGE.0,
             Self::Tecplot => matches!(name, "03_result" | "003_result" | "003_results" | "02_tecplot" | "002_TECPLOT"),
         }
     }
 
     fn accepts(self, folder: &Path) -> bool {
-        self == Self::Raw || folder.file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("png_"))
+        match self {
+            Self::Raw => true,
+            Self::Preprocessed => folder.components().skip(2).map(|part| part.as_os_str())
+                .eq([std::ffi::OsStr::new("matlab"), std::ffi::OsStr::new("frames")]),
+            Self::Tecplot => folder.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("png_")),
+        }
     }
 }
 
@@ -120,15 +128,15 @@ fn fingerprint(files: &[PathBuf]) -> Result<String, String> {
 
 fn label(folder: &Path, source: Source) -> String {
     folder.components().enumerate().filter(|(index, item)| {
-        !(*index == 1 && source.stage(&item.as_os_str().to_string_lossy()))
+        !(*index == 1 && source.stage(&item.as_os_str().to_string_lossy()) || source == Source::Preprocessed && *index > 1)
     }).map(|(_, item)| item.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" / ")
 }
 
 fn video_file_name(folder: &Path, source: Source) -> String {
-    let prefix = match source { Source::Raw => "raw", Source::Tecplot => "tecplot" };
+    let prefix = match source { Source::Raw => "raw", Source::Preprocessed => "preprocessed", Source::Tecplot => "tecplot" };
     let parts = folder.components().enumerate().filter_map(|(index, item)| {
         let part = item.as_os_str().to_str()?;
-        if index == 1 && source.stage(part) {
+        if index == 1 && source.stage(part) || source == Source::Preprocessed && index > 1 {
             return None;
         }
         if source == Source::Tecplot && index > 1 {
@@ -186,8 +194,9 @@ pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Se
             });
         for entry in walk {
             let entry = entry.map_err(|error| error.to_string())?;
-            if entry.depth() < 2 || !source.accepts(entry.path()) { continue; }
+            if entry.depth() < 2 { continue; }
             let relative = entry.path().strip_prefix(&root).map_err(|error| error.to_string())?;
+            if !source.accepts(relative) { continue; }
             let files = local_images(entry.path(), None)?;
             let mut groups: std::collections::BTreeMap<&str, Vec<PathBuf>> = Default::default();
             for file in files {
@@ -248,26 +257,36 @@ pub struct Export {
     frames: usize,
     start: usize,
     limit: usize,
-    fps: f64,
+    fps: Option<f64>,
     capture_fps: Option<f64>,
     duration: Option<f64>,
+    playback_seconds: Option<f64>,
     output: String,
     encoder: String,
 }
 
-fn plan(files: &[PathBuf], request: &Export) -> Result<Vec<PathBuf>, String> {
-    if !request.fps.is_finite() || request.fps <= 0.0 {
-        return Err("视频播放 FPS 必须为正数。".into());
-    }
-    if request.source == Source::Raw && !request.capture_fps.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
-        return Err("请填写 RAW 原图的实际采集 FPS。".into());
+fn plan(files: &[PathBuf], request: &Export) -> Result<(Vec<PathBuf>, f64), String> {
+    let positive = |value: f64| value.is_finite() && value > 0.0;
+    if request.source == Source::Raw && request.capture_fps.is_some_and(|fps| !positive(fps)) {
+        return Err("RAW 原图的采集 FPS 必须为正数。".into());
     }
     let start = request.start.checked_sub(1).filter(|&offset| offset < files.len()).ok_or("起始序号超出序列范围。")?;
     let available = files.len() - start;
     let count = if request.limit == 0 { available } else { available.min(request.limit) };
+    let fps = if let Some(seconds) = request.playback_seconds {
+        if !positive(seconds) || request.duration.is_some() {
+            return Err("请为全帧导出填写有效的播放时长。".into());
+        }
+        count as f64 / seconds
+    } else {
+        request.fps.unwrap_or(0.0)
+    };
+    if !positive(fps) || !positive(count as f64 / fps) {
+        return Err("视频播放 FPS 必须为有效的正数。".into());
+    }
     let selected = match request.duration {
-        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
-            let target = (seconds * request.fps).round();
+        Some(seconds) if positive(seconds) => {
+            let target = (seconds * fps).round();
             if target < if count == 1 { 1.0 } else { 2.0 } || target > count as f64 {
                 return Err("目标时长需要的帧数超出可抽帧范围。".into());
             }
@@ -276,10 +295,11 @@ fn plan(files: &[PathBuf], request: &Export) -> Result<Vec<PathBuf>, String> {
         Some(_) => return Err("目标时长必须为正数。".into()),
         None => count,
     };
-    Ok((0..selected).map(|index| {
+    let frames = (0..selected).map(|index| {
         let offset = if selected == 1 { 0 } else { (index as f64 * (count - 1) as f64 / (selected - 1) as f64).round() as usize };
         files[start + offset].clone()
-    }).collect())
+    }).collect();
+    Ok((frames, fps))
 }
 
 #[derive(Serialize, Clone)]
@@ -307,14 +327,18 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
         }
         let folder = root.join(relative);
         let resolved = dunce::canonicalize(&folder).map_err(|error| error.to_string())?;
-        if resolved != folder || !request.source.accepts(&folder) {
+        if resolved != folder || !request.source.accepts(relative) {
             return Err("图片序列路径发生变化，请重新扫描。".into());
         }
+        let _sequence = if request.source == Source::Preprocessed {
+            let stage = folder.parent().and_then(Path::parent).ok_or("预处理目录无效。")?;
+            lock_job(stage, true)?
+        } else { None };
         let files = local_images(&folder, Some(&request.format))?;
         if files.len() != request.frames || fingerprint(&files)? != request.fingerprint {
             return Err("图片序列已变化，请重新扫描后加入队列。".into());
         }
-        let frames = plan(&files, &request)?;
+        let (frames, fps) = plan(&files, &request)?;
         let dimensions = image::image_dimensions(&frames[0]).map_err(|error| error.to_string())?;
         for frame in &frames[1..] {
             let size = image::image_dimensions(frame)
@@ -345,7 +369,7 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
         let log = stage.0.join("ffmpeg.log");
         let stderr = fs::File::create(&log).map_err(|error| error.to_string())?;
         let mut child = hidden_command(&encoder).current_dir(&stage.0)
-            .args(["-hide_banner", "-nostdin", "-n", "-r", &request.fps.to_string(),
+            .args(["-hide_banner", "-nostdin", "-n", "-r", &fps.to_string(),
                 "-f", "concat", "-safe", "0", "-i", "frames.ffconcat",
                 "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
@@ -370,7 +394,7 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
             return Err("导出期间图片序列发生变化，请重新扫描。".into());
         }
         let path = publish_video(&pending, &output, &video_file_name(relative, request.source))?;
-        Ok(Output { path, frames: frames.len(), seconds: frames.len() as f64 / request.fps })
+        Ok(Output { path, frames: frames.len(), seconds: frames.len() as f64 / fps })
     }).await
 }
 
@@ -379,24 +403,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_capture_fps_is_required_only_for_raw() {
+    fn playback_duration_keeps_the_selected_frames_and_derives_fps() {
+        let files: Vec<_> = (1..=6).map(|index| PathBuf::from(format!("{index}.png"))).collect();
+        let request: Export = serde_json::from_value(serde_json::json!({
+            "root": "", "source": "raw", "folder": "", "format": "PNG", "frames": 6,
+            "start": 2, "limit": 3, "playbackSeconds": 2, "output": "", "encoder": ""
+        })).unwrap();
+        let (selected, fps) = plan(&files, &request).unwrap();
+        assert_eq!(selected, files[1..4]);
+        assert_eq!(fps, 1.5);
+    }
+
+    #[test]
+    fn video_sampling_preserves_old_queue_requests_and_capture_fps_is_optional() {
         let files: Vec<_> = (1..=5).map(|index| PathBuf::from(format!("{index}.png"))).collect();
         let mut params = serde_json::json!({
             "root": "", "source": "tecplot", "folder": "", "format": "png", "frames": 5,
             "start": 1, "limit": 0, "fps": 8, "output": "", "encoder": ""
         });
         let parse = |value: &serde_json::Value| serde_json::from_value::<Export>(value.clone());
-        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap(), files);
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap().0, files);
         params["duration"] = serde_json::json!(0.375);
-        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap(), [
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap().0, [
             files[0].clone(), files[2].clone(), files[4].clone(),
         ]);
         params["source"] = serde_json::json!("raw");
-        assert!(plan(&files, &parse(&params).unwrap()).is_err());
+        assert!(plan(&files, &parse(&params).unwrap()).is_ok());
         params["captureFps"] = serde_json::json!(0);
         assert!(plan(&files, &parse(&params).unwrap()).is_err());
         params["captureFps"] = serde_json::json!(250);
-        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap().len(), 3);
+        assert_eq!(plan(&files, &parse(&params).unwrap()).unwrap().0.len(), 3);
         params["fps"] = serde_json::json!(0);
         assert!(plan(&files, &parse(&params).unwrap()).is_err());
     }

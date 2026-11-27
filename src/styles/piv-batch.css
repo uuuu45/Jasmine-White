@@ -82,7 +82,8 @@
 }
 
 .piv-run-limit small { display: block; }
-.piv-run-limit input[type='number'] { min-height: 34px; padding-inline: 8px; }
+.piv-run-limit :is(input[type='number'], select) { min-height: 34px; padding-inline: 8px; }
+.field.piv-run-prepared { grid-template-columns: auto auto; }
 
 .piv-run-flow h2 { padding: 8px 16px 0; }
 
@@ -357,7 +358,8 @@
 
 @media (max-width: 950px) {
   .piv-run-layout { grid-template-columns: minmax(0, 1fr); }
-  .panel.piv-run-settings { grid-template-columns: minmax(100px, .72fr) minmax(0, 1.8fr) max-content; column-gap: 9px; }
+  .panel.piv-run-settings { grid-template-columns: minmax(100px, .72fr) minmax(0, 1.8fr); column-gap: 9px; }
+  .piv-run-limits { grid-column: 1 / -1; justify-content: flex-start; }
   .piv-run-flowline { grid-template-columns: minmax(110px, .7fr) auto minmax(0, 1.8fr) auto minmax(0, 1.6fr); gap: 8px; }
 }
 

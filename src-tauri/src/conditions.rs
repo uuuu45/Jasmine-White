@@ -57,6 +57,7 @@ fn reserved(name: &str) -> bool {
         "00_config",
         "01_raw_videos",
         "02_tecplot_videos",
+        "03_preprocessed_videos",
         "05_archive",
     ]
     .iter()

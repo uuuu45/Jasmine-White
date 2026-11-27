@@ -10,9 +10,10 @@ use crate::{
     piv_batch::{batch_image_prefix, configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
     piv_checkpoint as checkpoint,
     piv_dat::{Engine, RunEngines},
+    piv_preprocessed::PreparedImages,
     pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
     pivlab_calculation::{effective_calculation, Calculation, Trial, TrialImages},
-    pivlab_config::load_roi,
+    pivlab_config::{batch_roi, load_roi},
 };
 
 pub fn init<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -46,7 +47,7 @@ async fn trial<R: Runtime>(
         let prepared = if python_preprocessing == Some(false) {
             let prepared = JobDirectory::create(&job.0, "prepared")?;
             prepare_with_matlab(&prepared.0, files, first_frame, 2, &preprocessing, &root, &case,
-                geometry.as_deref(), None, |_| {})?;
+                geometry.as_deref(), None, false, |_| {})?;
             Some(prepared)
         } else { None };
         let mut request = json!({
@@ -64,7 +65,7 @@ async fn trial<R: Runtime>(
 #[tauri::command]
 async fn analyze(
     root: String, case: String, images: usize, preprocessing: Settings,
-    on_progress: Channel<Event>, python_preprocessing: Option<bool>, run_id: Option<String>,
+    on_progress: Channel<Event>, python_preprocessing: Option<bool>, run_id: Option<String>, reuse_preprocessed: Option<bool>,
 ) -> Result<BatchOutcome, String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 Python 任务正在运行。")?;
@@ -108,6 +109,7 @@ async fn analyze(
         };
         if let Some(prepared) = &prepared {
             request["prepared"] = json!(prepared);
+            if let Some(reuse) = reuse_preprocessed { request["reusePreprocessed"] = json!(reuse); }
         }
         let sources = if backgrounds.is_empty() { &files } else { &backgrounds };
         job.set_signature(&request, sources, geometry.as_deref())?;
@@ -120,20 +122,30 @@ async fn analyze(
         fs::write(directory.join("jasmine_batch.py"), include_bytes!("jasmine_batch.py"))
             .map_err(|error| error.to_string())?;
         if let Some(prepared) = prepared {
+            let cache = if let Some(reuse) = reuse_preprocessed {
+                let legacy = if geometry.is_none() { batch_roi(&root, &case)? } else { None };
+                Some(PreparedImages::open(&raw, &available, &preprocessing, geometry.as_deref(),
+                    legacy.as_deref(), prepared.clone(), &id, images, reuse)?)
+            } else { None };
             if !directory_exists(&prepared)? {
                 fs::create_dir(&prepared).map_err(|error| error.to_string())?;
             }
             let complete = prepared.join("complete");
-            if !complete.is_file() {
+            let reused = cache.as_ref().is_some_and(|cache| cache.reused);
+            if !complete.is_file() && !cache.as_ref().is_some_and(PreparedImages::ready) {
                 checkpoint::clear_pause(&prepared)?;
                 prepare_with_matlab(&prepared, sources, 0, images, &preprocessing, &root, &case,
-                    geometry.as_deref(), Some(&job.pause_file()), |progress| {
+                    geometry.as_deref(), Some(&job.pause_file()), cache.is_some(), |progress| {
                         let _ = on_progress.send(Event { progress, preview: None });
                     })?;
                 if prepared.join("paused.json").is_file() {
                     return Ok(BatchOutcome::Paused { paused: true });
                 }
                 fs::write(complete, []).map_err(|error| error.to_string())?;
+            }
+            if let Some(cache) = &cache {
+                if reused { Progress::notice(&on_progress, "复用工况已保存的 MATLAB 预处理图片。"); }
+                if cache.publish()? { Progress::notice(&on_progress, "MATLAB 预处理图片已保存，可在视频页扫描。"); }
             }
             if !backgrounds.is_empty() {
                 let count = if preprocessing.pairing == "pairwise" { backgrounds.len() / 2 * 2 } else { backgrounds.len() };

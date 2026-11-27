@@ -11,9 +11,11 @@ const MAX_CASES: u64 = 20_000;
 // Keep canonical names and aliases aligned with Gradio's directory_layout.json.
 pub(crate) const TECPLOT_STAGE: (&str, &[&str]) = ("02_tecplot", &["002_TECPLOT"]);
 pub(crate) const RESULTS_STAGE: (&str, &[&str]) = ("03_result", &["003_result", "003_results"]);
+pub(crate) const PREPROCESSED_STAGE: (&str, &[&str]) = ("01_preprocessed", &[]);
 pub(crate) const STAGES: &[(&str, &[&str])] = &[
     ("00_raw", &[]),
     ("01_pivlab", &["01__pivlab"]),
+    PREPROCESSED_STAGE,
     TECPLOT_STAGE,
     RESULTS_STAGE,
 ];
