@@ -105,6 +105,8 @@ fn main() {
             experiment::generate_experiment,
             conditions::scan_conditions,
             archive::scan_archive_inventory,
+            archive::plan_archive_cleanup,
+            archive::execute_archive_cleanup,
             conditions::list_condition_images,
             conditions::preview_condition_image,
             conditions::plan_empty_case_cleanup,

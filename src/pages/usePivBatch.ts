@@ -19,7 +19,7 @@ export function stepPercent(step?: PhaseProgress) {
 
 export const jobLabels = { waiting: '等待中', running: '运行中', paused: '已暂停', done: '已完成', error: '失败', cancelled: '已取消' }
 type Input = { name: string; images: number }
-type RunInput = Input & { stage: WorkbenchStage; datPath?: string; datCount?: number }
+type RunInput = Input & { stage: WorkbenchStage; datPath?: string; datCount?: number; missingDat?: boolean }
 export type BatchJob = Input & {
   id: string
   engine: PivEngine
@@ -335,7 +335,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     preprocessingPath?: string, reusePreprocessed?: boolean) {
     if (!root || running.current || resettingRef.current || !cases.length) return
     const known = new Map(stored.current[root]?.jobs.map(job => [job.name, job]))
-    const jobs = cases.flatMap<BatchJob>(item => {
+    const jobs = cases.flatMap<BatchJob>(({ missingDat, ...item }) => {
       const previous = known.get(item.name)
       const regenerate = previous?.status === 'error' && reusePreprocessed === false && previous.reusePreprocessed === true
         && previous.error?.includes('无法复用 MATLAB 预处理图片')
@@ -346,7 +346,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
       }
       if (item.stage === 'piv' && previous && !regenerate && previous.stage !== 'tecplot'
         && isValidPivBatchImageCount(previous.images) && previous.images === item.images) {
-        if (previous?.status === 'done' && mode === 'piv') return []
+        if (previous?.status === 'done' && mode === 'piv' && !missingDat) return []
         if (previous?.status === 'waiting' || previous?.status === 'paused') {
           return [{ ...previous, mode, stage: 'piv' }]
         }
@@ -390,6 +390,15 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     return execute(root, queueJobs(stored.current[root] ?? emptyHistory).filter(job => (job.mode ?? 'piv') === mode), matlabWorkers)
   }
 
+  function swapPending(mode: WorkbenchMode, name: string, other: string) {
+    if (!root || running.current || resettingRef.current) return
+    const pending = queueJobs(stored.current[root] ?? emptyHistory).filter(job => (job.mode ?? 'piv') === mode)
+    const first = pending.find(job => job.name === name)?.id
+    const second = pending.find(job => job.name === other)?.id
+    if (!first || !second || first === second) return
+    save(root, previous => ({ ...previous, queue: previous.queue.map(id => id === first ? second : id === second ? first : id) }), true)
+  }
+
   async function reset(name: string) {
     if (!root || running.current || resettingRef.current) return
     resettingRef.current = true
@@ -419,7 +428,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
   }
 
   const records = history[root] ?? emptyHistory
-  return { jobs: records.jobs, pendingJobs: queueJobs(records), busy, now, run, pauseCurrent, pausing, pauseError, resume, reset, resetting, cancelling, cancelRemaining,
+  return { jobs: records.jobs, pendingJobs: queueJobs(records), busy, now, run, pauseCurrent, pausing, pauseError, resume, swapPending, reset, resetting, cancelling, cancelRemaining,
     jobsForRoot: (path: string) => (history[path] ?? emptyHistory).jobs,
     recovering: Boolean(root && scan.root !== root), recoveryError: scan.root === root ? scan.error : '' }
 }

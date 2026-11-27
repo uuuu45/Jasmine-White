@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
-import { Activity, AlertTriangle, ArrowRight, ChartNoAxesColumn, Check, ChevronDown, Circle, CircleCheck, CirclePlay, Folder, Image, Info, Layers3, Pause, Play, Search, XCircle } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowDown, ArrowRight, ArrowUp, ChartNoAxesColumn, Check, ChevronDown, Circle, CircleCheck, CirclePlay, Folder, Image, Info, Layers3, Pause, Play, Search, XCircle } from 'lucide-react'
 import { Empty, Panel, Tabs } from '../components'
 import { BatchTaskDetails } from './BatchTaskDetails'
 import { TecplotTaskDetails } from './TecplotTaskDetails'
@@ -324,21 +324,24 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const validLimit = perCase === undefined || isValidPivBatchImageCount(perCase)
   const planFor = (item: Condition) => planWorkbenchCase(mode, item, byReadiness.get(item.name), currentReadiness?.error)
   const casePlans = new Map(cases.map(item => [item.name, planFor(item)]))
+  const casesByName = new Map(cases.map(item => [item.name, item]))
   const usable = (item: Condition) => Boolean(casePlans.get(item.name)?.stage)
-  const selectedCases = cases.filter(item => usable(item) && selected.has(item.name))
+  const selectedCases = [...selected].map(name => casesByName.get(name))
+    .filter((item): item is Condition => item !== undefined && usable(item))
   const runnableCases = selectedCases.filter(item => {
     const job = jobsByName.get(item.name)
-    return mode !== 'piv' || job?.status !== 'done' || job.images !== requestedImages(item.frames)
+    return mode !== 'piv' || !item.dat || job?.status !== 'done' || job.images !== requestedImages(item.frames)
   })
   const pending = model.pendingJobs.filter(job => (job.mode ?? 'piv') === mode)
   const resumingQueue = selectedCases.length === 0 && pending.length > 0
   function requestedImages(frames: number) {
     return pivBatchImageCount(frames, perCase)
   }
-  const planned = runnableCases.flatMap(({ name, frames }) => {
+  const planned = runnableCases.flatMap(({ name, frames, dat }) => {
     const plan = casePlans.get(name)
-    return plan?.stage ? [{ ...plan, name, images: plan.stage === 'piv' ? requestedImages(frames) : 0 }] : []
+    return plan?.stage ? [{ ...plan, name, images: plan.stage === 'piv' ? requestedImages(frames) : 0, missingDat: dat === 0 }] : []
   })
+  const runOrder = (resumingQueue ? pending : planned).map(item => item.name)
   const storedJob = ({ name, images }: { name: string; images: number }) => {
     const job = jobsByName.get(name)
     return job && job.stage !== 'tecplot' && isValidPivBatchImageCount(job.images) && job.images === images
@@ -407,6 +410,13 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
       }
       return result
     })
+  }
+  function moveCase(index: number, offset: number) {
+    const name = runOrder[index]
+    const other = runOrder[index + offset]
+    if (queueLocked || !name || !other) return
+    model.swapPending(mode, name, other)
+    if (!resumingQueue) setSelected(previous => new Set([...previous].map(item => item === name ? other : item === other ? name : item)))
   }
   function changeMode(value: WorkbenchMode) {
     setMode(value)
@@ -501,6 +511,18 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
           })}
           {!visible.length && <tr><td colSpan={3}><Empty icon={Layers3} label={cases.length ? '没有匹配的工况' : '暂无工况'} /></td></tr>}</tbody>
         </table></div>
+        {runOrder.length > 0 && <section className="piv-run-order" aria-labelledby="piv-run-order-heading">
+          <h3 id="piv-run-order-heading">运行顺序</h3>
+          <ol aria-labelledby="piv-run-order-heading">
+            {runOrder.map((name, index) => <li key={name}><div>
+              <span title={name}>{name}</span>
+              <button type="button" className="button" aria-label={`上移 ${name}`} title="上移"
+                disabled={queueLocked || index === 0} onClick={() => moveCase(index, -1)}><ArrowUp size={14} aria-hidden="true" /></button>
+              <button type="button" className="button" aria-label={`下移 ${name}`} title="下移"
+                disabled={queueLocked || index === runOrder.length - 1} onClick={() => moveCase(index, 1)}><ArrowDown size={14} aria-hidden="true" /></button>
+            </div></li>)}
+          </ol>
+        </section>}
         <div className="piv-run-queue-foot">当前显示 {visible.length.toLocaleString()} / {cases.length.toLocaleString()} 个工况</div>
       </Panel>
       <TaskMonitor job={inspectedJob} item={monitoredCase} status={inspectedStatus} now={model.now} root={root} visible={pageVisible}
