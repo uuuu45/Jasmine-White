@@ -16,6 +16,7 @@ use crate::{
     pivlab::{copy_geometry, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
     piv_checkpoint::{self, Checkpoint},
     piv_dat::{self, Engine, RunEngines},
+    piv_preprocessed::PreparedImages,
     pivlab_calculation::{effective_calculation, write_vector_scripts, EffectiveCalculation, Trial},
     pivlab_config::{batch_roi, load_roi, roi_dir, write_preprocessing},
     plugins::python_preprocessing::run_python_script,
@@ -57,7 +58,7 @@ impl Progress {
         });
     }
 
-    fn notice(channel: &Channel<Event>, message: &str) {
+    pub(crate) fn notice(channel: &Channel<Event>, message: &str) {
         let _ = channel.send(Event {
             progress: Self { message: Some(message.into()), ..Self::new("notice", 0, 0) },
             preview: None,
@@ -191,14 +192,17 @@ struct SavedRequest {
     checkpoint: bool,
     analysis_images: usize,
     preprocessing: Settings,
+    reuse_preprocessed: Option<bool>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RecoveredBatch {
     name: String,
     id: String,
     images: usize,
     preprocessing: Settings,
+    reuse_preprocessed: Option<bool>,
     paused: bool,
     error: Option<String>,
     progress: Vec<Progress>,
@@ -281,7 +285,7 @@ fn recover_matlab_directory(name: &str, stage: &Path, directory: &Path) -> Optio
         .max().unwrap_or(SystemTime::UNIX_EPOCH);
     let error = read_checkpoint_text(&directory.join("last-error.txt"), 65536);
     Some((modified, RecoveredBatch { name: name.into(), id: id.into(), images: request.analysis_images,
-        preprocessing: request.preprocessing, paused, error, progress }))
+        preprocessing: request.preprocessing, reuse_preprocessed: request.reuse_preprocessed, paused, error, progress }))
 }
 
 #[tauri::command]
@@ -418,7 +422,7 @@ pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize) -> Result<&[T], 
 #[tauri::command]
 pub(crate) async fn analyze_pivlab_batch(
     root: String, case: String, images: usize, preprocessing: Settings, python_preprocessing: Option<bool>,
-    on_progress: Channel<Event>, run_id: Option<String>, matlab_workers: Option<usize>,
+    on_progress: Channel<Event>, run_id: Option<String>, matlab_workers: Option<usize>, reuse_preprocessed: Option<bool>,
 ) -> Result<BatchOutcome, String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 PIVlab 任务正在运行。")?;
@@ -460,6 +464,8 @@ pub(crate) async fn analyze_pivlab_batch(
             "hasRoi": legacy.is_some(), "nativeGeometry": geometry.is_some(),
             "analysis": &options.settings, "analysisImages": images, "preprocessing": preprocessing,
         });
+        let reuse_preprocessed = reuse_preprocessed.filter(|_| python_preprocessing != Some(true));
+        if let Some(reuse) = reuse_preprocessed { request["reusePreprocessed"] = json!(reuse); }
         if let Some(job) = &checkpoint {
             request["checkpoint"] = json!(true);
             request["pauseFile"] = json!(job.pause_file());
@@ -486,7 +492,18 @@ pub(crate) async fn analyze_pivlab_batch(
         };
         let export = |sessions| finish_dat(directory, &output, &id, names, stride, checkpoint.as_ref(), sessions, engines, &on_progress)
             .map_err(remember_failure);
+        let prepared_directory = directory.join("prepared-matlab");
+        let cache = reuse_preprocessed.filter(|_| !summary_path.is_file() || prepared_directory.is_dir())
+            .map(|reuse| PreparedImages::open(&raw, &available, &preprocessing, geometry.as_deref(), legacy.as_deref(),
+                prepared_directory, &id, images, reuse)).transpose().map_err(remember_failure)?;
+        let publish_preprocessed = || -> Result<(), String> {
+            if let Some(cache) = &cache {
+                if cache.publish()? { Progress::notice(&on_progress, "MATLAB 预处理图片已保存，可在视频页扫描。"); }
+            }
+            Ok(())
+        };
         if summary_path.is_file() {
+            publish_preprocessed().map_err(remember_failure)?;
             if let Some(sessions) = SessionFiles::in_directory(&session_output) {
                 return export(Some(sessions));
             }
@@ -507,7 +524,28 @@ pub(crate) async fn analyze_pivlab_batch(
         if let Some(prepared) = &prepared {
             request["prepared"] = json!(prepared.0);
         }
-        let report = |mut progress: Progress| {
+        let publication_file = directory.join("prepared-publication.txt");
+        if let Some(cache) = &cache {
+            if cache.ready() {
+                publish_preprocessed().map_err(remember_failure)?;
+                request["reusePrepared"] = json!(cache.directory);
+                if cache.reused { Progress::notice(&on_progress, "复用工况已保存的 MATLAB 预处理图片。"); }
+            } else {
+                request["savePreparedImages"] = json!(true);
+                request["preparedPublication"] = json!(publication_file);
+            }
+        }
+        let mut publication = Ok(());
+        let mut report = |mut progress: Progress| {
+            if progress.phase == "preparedImages" {
+                let saved = publish_preprocessed();
+                let status = if saved.is_ok() { "ok" } else { "error" };
+                let pending = publication_file.with_extension("pending");
+                let acknowledgement = fs::write(&pending, status).and_then(|()| fs::rename(pending, &publication_file))
+                    .map_err(|error| format!("无法确认预处理图片的发布状态：{error}"));
+                publication = saved.and(acknowledgement);
+                return;
+            }
             let preview = if progress.phase == "sample" {
                 Trial::read(directory, [names[0].clone(), names[1].clone()]).ok()
             } else { None };
@@ -516,24 +554,36 @@ pub(crate) async fn analyze_pivlab_batch(
             }
             let _ = on_progress.send(Event { progress, preview });
         };
-        for attempt in 0..=1 {
-            match run_matlab_events(directory, &request, report) {
-                Ok(()) => break,
-                Err(error) if error.heap_corruption() => {
-                    if summary_path.is_file() && SessionFiles::in_directory(&session_output).is_some() {
-                        Progress::notice(&on_progress, "MATLAB 退出时发生堆损坏 (0xC0000374)；已保存矢量和 Session，继续核验并导出 DAT。");
-                        break;
+        let run = (|| {
+            for attempt in 0..=1 {
+                if request.get("preparedPublication").is_some() {
+                    match fs::remove_file(&publication_file) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(remember_failure(error.to_string())),
                     }
-                    if paused_path.is_file() { break; }
-                    if attempt == 1 || checkpoint.is_none() { return Err(remember_failure(error.message)); }
-                    fs::rename(directory.join("matlab.log"), directory.join("matlab-before-retry.log"))
-                        .or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) })
-                        .map_err(|error| format!("无法保留 MATLAB 崩溃日志：{error}"))?;
-                    Progress::notice(&on_progress, "MATLAB 原生进程崩溃 (0xC0000374)；从已保存的断点自动续跑一次。");
                 }
-                Err(error) => return Err(remember_failure(error.message)),
+                match run_matlab_events(directory, &request, &mut report) {
+                    Ok(()) => break,
+                    Err(error) if error.heap_corruption() => {
+                        if summary_path.is_file() && SessionFiles::in_directory(&session_output).is_some() {
+                            Progress::notice(&on_progress, "MATLAB 退出时发生堆损坏 (0xC0000374)；已保存矢量和 Session，继续核验并导出 DAT。");
+                            break;
+                        }
+                        if paused_path.is_file() { break; }
+                        if attempt == 1 || checkpoint.is_none() { return Err(remember_failure(error.message)); }
+                        fs::rename(directory.join("matlab.log"), directory.join("matlab-before-retry.log"))
+                            .or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) })
+                            .map_err(|error| format!("无法保留 MATLAB 崩溃日志：{error}"))?;
+                        Progress::notice(&on_progress, "MATLAB 原生进程崩溃 (0xC0000374)；从已保存的断点自动续跑一次。");
+                    }
+                    Err(error) => return Err(remember_failure(error.message)),
+                }
             }
-        }
+            Ok(())
+        })();
+        publication.map_err(remember_failure)?;
+        run?;
         if paused_path.is_file() {
             return Ok(BatchOutcome::Paused { paused: true });
         }
@@ -643,7 +693,7 @@ pub(crate) fn prepare_with_python(
 
 pub(crate) fn prepare_with_matlab(
     directory: &Path, files: &[PathBuf], start: usize, images: usize, settings: &Settings,
-    root: &str, case: &str, geometry: Option<&Path>, pause_file: Option<&Path>, report: impl FnMut(Progress),
+    root: &str, case: &str, geometry: Option<&Path>, pause_file: Option<&Path>, save_images: bool, report: impl FnMut(Progress),
 ) -> Result<(), String> {
     let roi = if geometry.is_none() { batch_roi(root, case)? } else { None };
     copy_geometry(directory, roi.as_deref(), geometry)?;
@@ -652,6 +702,7 @@ pub(crate) fn prepare_with_matlab(
         "files": files, "destination": directory, "firstFrame": start + 1, "prepareImages": images,
         "hasRoi": roi.is_some(), "nativeGeometry": geometry.is_some(),
     });
+    if save_images { request["savePreparedImages"] = json!(true); }
     if let Some(pause_file) = pause_file {
         request["checkpoint"] = json!(true);
         request["pauseFile"] = json!(pause_file);

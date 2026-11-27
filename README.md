@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.11.2`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.12.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -10,7 +10,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | 工况管理 | 可扫描当前实验或打开已有实验，按工况统计原图、DAT 和发布 PNG。支持搜索、筛选、排序、分页、批量选择，以及原图翻页、帧号跳转和悬停放大。清理仅适用于选中的空工况。 |
 | 参数配置 | 支持预处理预览及 MAT 参数、原生 ROI / Mask、FFT 多轮窗口与重叠率、单对矢量试算，以及 Tecplot 配置校验和保存。 |
 | 运行工作站 | 支持仅 PIV 分析、仅 Tecplot 出图、PIV → Tecplot。工作站按工况检查输入与配置，并从可执行的阶段开始运行。使用 MATLAB 矢量计算时保存两份原生 PIVlab Session。 |
-| 图像转视频 | 可扫描 Raw 原图与 Tecplot 瞬态序列、抽帧、配置播放帧率并通过 FFmpeg 批量导出 H.264 MP4。 |
+| 图像转视频 | 可扫描 RAW 原图、MATLAB 预处理图像和 Tecplot 瞬态序列，按播放 FPS 或每段视频的时长通过 FFmpeg 批量导出 H.264 MP4。按时长导出保留指定范围内的每帧，按 FPS 导出时可选均匀抽帧。 |
 | 实验归档 | 可扫描 DAT 和结果图，按预处理 → 矢量计算显示已有 DAT 批次的运行引擎，统计占用空间及预览清理计划。 |
 | 设置 | 支持主题切换、工作区人物背景、内置资源监控、Python 图像预处理和 Python PIV 矢量计算插件启停、重启软件及 MATLAB、PIVlab、Tecplot 360 一键检测。 |
 
@@ -30,7 +30,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
    全 MATLAB 任务遇到 Windows 堆损坏退出（`0xC0000374`）时，若还没完成矢量计算，会从检查点自动重试一次；若矢量摘要和两份 Session 已保存，则继续核验并导出 DAT。仍失败时可勾选该工况，点击「开始运行」。运行日志按本地时间记录阶段和输出。
    重新选择同一实验目录时，工作站会读取磁盘上的全 MATLAB 断点，即使界面的历史记录丢失，也可以从最近一次已保存的进度继续。若原图、ROI 或计算配置已经变化，不会复用旧断点。
    工况的状态、日志和输出列表独立保存。点击工况名称只查看任务监控，点击方框才勾选。点击「开始运行」后，未运行的所选工况从头开始，失败或暂停的尽量从各自的断点继续，已完成的不会重复运行。
-   在任务监控中选定工况，点击「重置进度」并确认后，将删除该工况由工作站生成的断点、预处理及矢量缓存、日志、Session 和 Tecplot DAT。不会删除原图、共享配置、ROI / Mask、其他工况或未标记为软件导出的文件。
+   使用 MATLAB 图像预处理时，完整图像序列会在矢量计算前保存。重跑时先在任务监控中重置工况进度，再在「执行流程 → MATLAB 预处理图片」选择「复用已保存图片」或「删除旧图并重新预处理」。复用检查原图、预处理参数、ROI / Mask 和可用帧数。首次运行自动生成图片。重置进度清理工况的任务断点、运行缓存、日志、Session 和 Tecplot DAT，已发布的预处理序列由下一次运行的选择决定。
    「MATLAB 并行数」用于 FFT 和校核。`0` 根据本机资源自动分配，`1` 串行，`2–32` 请求相应数量的 MATLAB 工作进程。工作站分块读取图像，并调用已安装的 PIVlab 执行 FFT 和校核。没有 Parallel Computing Toolbox 或进程池无法启动时，日志会注明并回退到串行。启用图像相关性校核时，速度校核和插补在同一遍执行，继续使用已保存的过滤参数。
 6. 在「参数配置 → Tecplot」选择全局或单工况配置。没有已保存起点时自动网格选点。有手动或继承起点时，可勾选并保存「优先使用自动网格选点」。自动模式先布置粗网格，在 DAT 的有效区边界和局部流动变化处加密，试积分后按轨迹覆盖补点，并在边界内侧分两层增加最多 32 个固定起点。角落与检测到的局部旋转区域优先填补空隙。同网格的工况在相同粗网格坐标放置可用的基础起点，并按各自的流场细化。
    暂无正式 DAT 时，点击「预跑并生成流线预览」。程序将整段可用图像对按时间顺序划分为最多 10 段，每段随机抽取一对，由 MATLAB / PIVlab 计算瞬时 DAT。沿用已保存的配对、ROI / Mask、FFT 和校核设置。相同序列复用同一抽样位置，启用背景扣除时仍使用完整序列。可用图像对不超过 10 对时全部使用。预览 DAT 保存在实验目录，每个 DAT 文件头记录原图 A/B 的文件名。原图或计算配置有变化时，重新生成预览。
@@ -41,6 +41,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 
 | 产物 | 保存位置和文件名 |
 | --- | --- |
+| MATLAB 预处理图像 | `01_preprocessed/matlab/frames/00000001.png` 等。`matlab/` 同时保存可供矢量计算复用的原精度像素和背景。 |
 | MATLAB / Python 矢量 DAT | 工况 `02_tecplot/` 或其批次子目录下的 `PIVlab_0001.dat`、`PIVlab_0002.dat` 等。 |
 | MATLAB 打点预览 DAT | 工况 `01_pivlab/tecplot_preview/` 的预览批次，用于 Tecplot 配置页。 |
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
@@ -48,7 +49,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 | 自动选点记录 | Tecplot 批次下的 `seed_mesh.dat`、`streamline_seeds.json`，以及 `frame_index.json` 中的每帧有效起点数和补点。`streamline_seeds.json` 记录用于布点的 DAT 文件名。勾选「导出选点网格 PNG」可额外保存 `seed_mesh.png`，蓝点表示基础起点，橙点表示细化补点。 |
 | Tecplot 模板与瞬态帧索引 | `template/speed_pixel.lpk` 或 `template/speed_physical.lpk`，`frame_index.json` 以 UTF-8 保留输出编号与原 DAT 文件名的对应关系。 |
 | Tecplot 多 zone 布局 | 可选 `native_zones/speed_zones.lpk`，每帧 DAT 对应一个 zone，可在 Tecplot 的 `Animate → Zones` 播放或导出。有起点被跳过时，同目录的 `export_speed_zones.mcr` 可按帧重建有效流线并导出。 |
-| H.264 MP4 | 原图视频用 `raw_<工况>.mp4`，Tecplot 视频用 `tecplot_<工况>_<图种>_<分辨率>.mp4`。同名时追加 `_02`、`_03` 等短序号。默认保存到实验的 `01_raw_videos/` 或 `02_tecplot_videos/`，也可以选择其他输出目录。 |
+| H.264 MP4 | 原图、预处理、Tecplot 视频分别默认保存到实验的 `01_raw_videos/`、`03_preprocessed_videos/`、`02_tecplot_videos/`。文件名分别以 `raw_`、`preprocessed_`、`tecplot_` 开头，同名时追加 `_02`、`_03` 等短序号。 |
 
 Tecplot 瞬态按 DAT 顺序从 1 编号，跨并行分块连续。批次按 `Tecplot_01`、`Tecplot_02` 命名。历史批次仍可查看和转视频。预处理与校核缓存保存在任务工作区供运行与恢复，成功发布后删除中间数据，保留用于核验和重试的任务记录，Windows 默认隐藏断点目录。
 

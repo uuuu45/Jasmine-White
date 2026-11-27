@@ -273,6 +273,7 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [limit, setLimit] = useState('')
+  const [reusePreprocessed, setReusePreprocessed] = useState(true)
   const [workers, setWorkers] = useState(() => {
     try { return localStorage.getItem(workerPreference) ?? '0' } catch { return '0' }
   })
@@ -449,6 +450,14 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
               }
             }} />
         </label>}
+        {!engine.pythonPreprocessing && <label className="field piv-run-limit piv-run-prepared">
+          <span>MATLAB 预处理图片 <small>应用到新任务</small></span>
+          <select value={reusePreprocessed ? 'reuse' : 'regenerate'} disabled={queueLocked}
+            onChange={event => setReusePreprocessed(event.target.value === 'reuse')}>
+            <option value="reuse">复用已保存图片</option>
+            <option value="regenerate">删除旧图并重新预处理</option>
+          </select>
+        </label>}
       </div>}
     </section>
     <CurrentFlow job={flowJob} name={flowJob?.name ?? inspectedName} background={background}
@@ -512,7 +521,8 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
           onClick={() => {
             setFocus('')
             if (resumingQueue) void model.resume(matlabWorkers, mode)
-            else void model.run(planned, mode, settings, engine, matlabWorkers, preprocessing.configuration?.path)
+            else void model.run(planned, mode, settings, engine, matlabWorkers, preprocessing.configuration?.path,
+              engine.pythonPreprocessing ? undefined : reusePreprocessed)
           }}>
           <Play size={16} aria-hidden="true" />{model.busy ? '正在运行…' : resumingQueue ? '继续运行' : '开始运行'}
         </button>
@@ -528,8 +538,8 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
     {resetCase && <dialog className="panel case-dialog" ref={resetDialog} aria-labelledby="piv-reset-heading"
       onCancel={event => { event.preventDefault(); if (!model.resetting) setResetCase(null) }}>
       <h2 id="piv-reset-heading">重置工况进度</h2>
-      <p>将永久删除 <strong>{resetCase.name}</strong> 由本软件生成的断点、缓存、运行日志、Session 和 Tecplot DAT。下次运行从头开始。</p>
-      <p className="case-dialog-root">不影响原图、共享配置、ROI / Mask、手动文件或其他工况。</p>
+      <p>将永久删除 <strong>{resetCase.name}</strong> 由本软件生成的断点、运行缓存、日志、Session 和 Tecplot DAT。</p>
+      <p className="case-dialog-root">下次从头计算矢量。使用 MATLAB 预处理时，可在执行流程中选择复用已保存的图片，或删除旧图并重新预处理。</p>
       {resetError && <p className="piv-run-error" role="alert">{resetError}</p>}
       <div className="row">
         <button type="button" className="button" autoFocus disabled={model.resetting} onClick={() => setResetCase(null)}>取消</button>

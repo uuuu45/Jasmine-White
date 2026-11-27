@@ -76,6 +76,7 @@ export type RecoveredBatch = {
   id: string
   images: number
   preprocessing: Preprocessing
+  reusePreprocessed?: boolean | null
   paused: boolean
   error: string | null
   progress: AnalysisProgress[]
@@ -91,13 +92,13 @@ export function resetPivCase(root: string, name: string) {
 
 export function analyzeImages(
   engine: PivEngine, root: string, name: string, images: number, preprocessing: Preprocessing, runId: string,
-  matlabWorkers: number, report: (event: BatchEvent) => void,
+  matlabWorkers: number, reusePreprocessed: boolean | undefined, report: (event: BatchEvent) => void,
 ) {
   const onProgress = new Channel<BatchEvent>()
   onProgress.onmessage = report
   const command = engine.python ? 'plugin:' + pythonPivPreview.id + '|analyze' : 'analyze_pivlab_batch'
   return invoke<AnalysisResult | { paused: true }>(command, { root, case: name, images, preprocessing, pythonPreprocessing: engine.pythonPreprocessing,
-    runId, onProgress, ...(engine.python ? {} : { matlabWorkers }) })
+    runId, onProgress, reusePreprocessed, ...(engine.python ? {} : { matlabWorkers }) })
 }
 
 export function pausePivBatch(runId: string) {

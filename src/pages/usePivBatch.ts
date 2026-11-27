@@ -44,6 +44,7 @@ export type BatchJob = Input & {
   configuration?: BatchConfiguration
   preprocessing: Preprocessing
   preprocessingPath?: string
+  reusePreprocessed?: boolean
   recovered?: boolean
   error?: string
   log: string[]
@@ -161,13 +162,14 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
         const known = stored.current[root] ?? emptyHistory
         const jobs = [...known.jobs]
         const queue = [...known.queue]
-        for (const { name, id, images, preprocessing, paused, progress, error } of batches) {
+        for (const { name, id, images, preprocessing, reusePreprocessed, paused, progress, error } of batches) {
           const index = jobs.findIndex(job => job.name === name)
           const existing = jobs[index]
           if (existing && (existing.stage === 'tecplot' || existing.id !== id
             || !['error', 'paused', 'running'].includes(existing.status))) continue
           const message = paused ? '已从磁盘恢复暂停断点。' : '上次 MATLAB 任务未完成，已从磁盘恢复断点。'
-          const initial: BatchJob = existing ?? { name, id, images, preprocessing, recovered: true, engine: { python: false, pythonPreprocessing: false },
+          const initial: BatchJob = existing ?? { name, id, images, preprocessing, reusePreprocessed: reusePreprocessed ?? undefined,
+            recovered: true, engine: { python: false, pythonPreprocessing: false },
             status: paused ? 'paused' : 'error', error: paused ? undefined : error ?? message, steps: {},
             log: timestamped(error ? `${message}\n${error}` : message) }
           const resumed = progress.reduce((job, step) => {
@@ -262,7 +264,7 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
             await runTecplot(job.datPath, job.datCount ?? 0)
             continue
           }
-          const result = await analyzeImages(engine, root, name, images, preprocessing, id, matlabWorkers, progress => {
+          const result = await analyzeImages(engine, root, name, images, preprocessing, id, matlabWorkers, job.reusePreprocessed, progress => {
             update(id, previous => {
               if (previous.status !== 'running') return previous
               if (progress.phase === 'configuration') return { ...previous, configuration: progress.configuration }
@@ -329,17 +331,20 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
     }
   }
 
-  function run(cases: RunInput[], mode: WorkbenchMode, preprocessing: Preprocessing, engine: PivEngine, matlabWorkers: number, preprocessingPath?: string) {
+  function run(cases: RunInput[], mode: WorkbenchMode, preprocessing: Preprocessing, engine: PivEngine, matlabWorkers: number,
+    preprocessingPath?: string, reusePreprocessed?: boolean) {
     if (!root || running.current || resettingRef.current || !cases.length) return
     const known = new Map(stored.current[root]?.jobs.map(job => [job.name, job]))
     const jobs = cases.flatMap<BatchJob>(item => {
       const previous = known.get(item.name)
+      const regenerate = previous?.status === 'error' && reusePreprocessed === false && previous.reusePreprocessed === true
+        && previous.error?.includes('无法复用 MATLAB 预处理图片')
       if (previous?.status === 'running') return []
       if (item.stage === 'tecplot' && previous?.mode === mode && previous.status === 'paused'
         && previous.stage === 'tecplot' && previous.datPath && previous.tecplotProgress?.phase === 'awaitSeeds') {
         return [previous]
       }
-      if (item.stage === 'piv' && previous && previous.stage !== 'tecplot'
+      if (item.stage === 'piv' && previous && !regenerate && previous.stage !== 'tecplot'
         && isValidPivBatchImageCount(previous.images) && previous.images === item.images) {
         if (previous?.status === 'done' && mode === 'piv') return []
         if (previous?.status === 'waiting' || previous?.status === 'paused') {
@@ -348,11 +353,12 @@ export function usePivBatch(root: string, refreshPublished: (root: string) => Pr
         if (previous?.status === 'error') {
           if (supportsCheckpoint(previous.engine)) return [{ ...previous, mode, stage: 'piv' }]
           return [{ ...item, mode, images: previous.images, engine: previous.engine, preprocessing: previous.preprocessing,
-            preprocessingPath: previous.preprocessingPath, id: newRunId(), status: 'waiting', steps: {}, log: [] }]
+            preprocessingPath: previous.preprocessingPath, reusePreprocessed: previous.reusePreprocessed,
+            id: newRunId(), status: 'waiting', steps: {}, log: [] }]
         }
       }
       const priorResult = item.stage === 'tecplot' && item.datPath === previous?.result?.path ? previous?.result : undefined
-      return [{ ...item, mode, engine, preprocessing, preprocessingPath, id: newRunId(), result: priorResult,
+      return [{ ...item, mode, engine, preprocessing, preprocessingPath, reusePreprocessed, id: newRunId(), result: priorResult,
         status: 'waiting', steps: {}, log: [] }]
     })
     if (!jobs.length) return

@@ -4,12 +4,12 @@ import { CheckCircle2, ChevronRight, Clock3, Clapperboard, FolderOpen, Layers, L
 import { Empty, Panel, Toggle } from '../components'
 import '../styles/video.css'
 
-type Source = 'raw' | 'tecplot'
+type Source = 'raw' | 'preprocessed' | 'tecplot'
 type Sequence = { folder: string; label: string; format: string; fingerprint: string; frames: number; width: number; height: number }
-type Config = { captureFps: string; fps: string; start: string; limit: string; sample: boolean; duration: string }
+type Config = { captureFps: string; fps: string; start: string; limit: string; sample: boolean; duration: string; timing: 'fps' | 'length'; length: string }
 type Request = {
   root: string; source: Source; folder: string; format: string; fingerprint: string; frames: number
-  start: number; limit: number; captureFps?: number; fps: number; duration?: number; output: string; encoder: string
+  start: number; limit: number; captureFps?: number; fps: number; duration?: number; playbackSeconds?: number; output: string; encoder: string
 }
 type Exported = { path: string; frames: number; seconds: number }
 type State = 'waiting' | 'running' | 'done' | 'error'
@@ -19,8 +19,15 @@ type Job = {
 }
 const statusLabels: Record<State, string> = { waiting: '等待中', running: '导出中', done: '已完成', error: '失败' }
 const queueKey = 'jasmine-white.video-queue.v1'
-const defaults: Config = { captureFps: '', fps: '30', start: '1', limit: '0', sample: false, duration: '' }
+const defaults: Config = { captureFps: '', fps: '30', start: '1', limit: '0', sample: false, duration: '', timing: 'fps', length: '' }
+const sources: Record<Source, { label: string; output: string }> = {
+  raw: { label: 'RAW 原图', output: '01_raw_videos' },
+  preprocessed: { label: 'MATLAB 预处理图像', output: '03_preprocessed_videos' },
+  tecplot: { label: 'Tecplot 瞬态结果', output: '02_tecplot_videos' },
+}
 const sequenceKey = ({ folder, format }: Sequence) => JSON.stringify([folder, format])
+const positive = (value: number) => Number.isFinite(value) && value > 0
+const displayFps = (fps: number) => Number(fps.toPrecision(7)).toString()
 
 function restoreQueue(): Job[] {
   try {
@@ -32,17 +39,18 @@ function restoreQueue(): Job[] {
   } catch { return [] }
 }
 
-function estimated(frames: number, config: Config): number {
+function estimate(frames: number, config: Config) {
   const start = Number(config.start)
   const limit = Number(config.limit)
-  const fps = Number(config.fps)
-  if (!(Number.isInteger(start) && start > 0 && start <= frames && Number.isInteger(limit) && limit >= 0
-    && Number.isFinite(fps) && fps > 0)) return 0
+  if (!(Number.isSafeInteger(start) && start > 0 && start <= frames && Number.isSafeInteger(limit) && limit >= 0)) return
   const available = frames-start+1
   const count = limit === 0 ? available : Math.min(available,limit)
-  if (!config.sample) return count
-  const sampled = Math.round(Number(config.duration)*fps)
-  return Number.isFinite(sampled) && sampled >= Math.min(2,count) && sampled <= count ? sampled : 0
+  const seconds = Number(config.length)
+  const byLength = config.timing === 'length'
+  const fps = byLength ? count / seconds : Number(config.fps)
+  if (!positive(fps) || !positive(count / fps)) return
+  const total = !byLength && config.sample ? Math.round(Number(config.duration) * fps) : count
+  if (total >= Math.min(2,count) && total <= count) return { total, fps, seconds: total / fps, count }
 }
 
 function PathInput({ label, value, purpose, onChange, onError }: {
@@ -82,19 +90,23 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   const queueSerial = useRef(0)
   const pause = useRef(false)
   const input = directory ?? root
-  const output = outputDir ?? (input ? input.replace(/[\\/]+$/, '') + (source === 'raw' ? '\\01_raw_videos' : '\\02_tecplot_videos') : '')
+  const output = outputDir ?? (input ? input.replace(/[\\/]+$/, '') + '\\' + sources[source].output : '')
   const ffmpeg = encoder ?? detected
   const listingKey = JSON.stringify([input,source])
   const sequences = listing?.key === listingKey ? listing.sequences : []
   const selectedItems = sequences.filter(item => selected.has(sequenceKey(item)))
-  const count = selectedItems.reduce((total,item) => total + estimated(item.frames,config),0)
-  const captureFps = source === 'raw' ? Number(config.captureFps) : undefined
-  const captureValid = captureFps === undefined || (Number.isFinite(captureFps) && captureFps > 0)
-  const valid = captureValid && selectedItems.length > 0 && selectedItems.every(item => estimated(item.frames, config) > 0)
-  const sourceDuration = valid && captureFps !== undefined ? selectedItems.reduce((total,item) => {
-    const available = item.frames-Number(config.start)+1
-    return total + (Number(config.limit) === 0 ? available : Math.min(available,Number(config.limit)))
-  },0)/captureFps : undefined
+  const plans = selectedItems.flatMap(item => {
+    const plan = estimate(item.frames, config)
+    return plan ? [{ item, ...plan }] : []
+  })
+  const count = plans.reduce((total, plan) => total + plan.total, 0)
+  const seconds = plans.reduce((total, plan) => total + plan.seconds, 0)
+  const captureFps = source === 'raw' && config.captureFps.trim() ? Number(config.captureFps) : undefined
+  const captureValid = captureFps === undefined || positive(captureFps)
+  const valid = captureValid && plans.length > 0 && plans.length === selectedItems.length
+  const sourceDuration = valid && captureFps !== undefined ? plans.reduce((total, plan) => total + plan.count, 0) / captureFps : undefined
+  const rates = new Set(plans.map(plan => plan.fps))
+  const fpsSummary = rates.size === 1 ? displayFps(plans[0].fps) + ' FPS' : '各序列单独计算 FPS'
   const current = jobs.find(item => item.status === 'running')
   const done = jobs.filter(item => item.status === 'done').length
   const waiting = jobs.filter(item => item.status === 'waiting').length
@@ -111,7 +123,7 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
     const time = new Date().toLocaleTimeString('zh-CN',{hour12:false})
     setMessages(previous => [...previous.slice(-29), '['+time+'] '+text])
   }
-  function setNumber(key: keyof Omit<Config,'sample'>, value: string) {
+  function setNumber(key: keyof Omit<Config,'sample' | 'timing'>, value: string) {
     setConfig(previous => ({ ...previous, [key]: value }))
   }
 
@@ -131,13 +143,12 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   function add() {
     if (!valid || !output.trim() || !ffmpeg.trim()) return
     const stamp = Date.now().toString(36)+'-'+queueSerial.current++
-    const additions: Job[] = selectedItems.map((item,index) => {
-      const total = estimated(item.frames,config)
-      const fps = Number(config.fps)
-      return { id:stamp+'-'+index, name:item.label,total,completed:0,seconds:total/fps,status:'waiting',
+    const additions: Job[] = plans.map(({ item, total, fps, seconds }, index) => {
+      return { id:stamp+'-'+index, name:item.label,total,completed:0,seconds,status:'waiting',
         request:{root:input,source,folder:item.folder,format:item.format,fingerprint:item.fingerprint,frames:item.frames,
           start:Number(config.start),limit:Number(config.limit),fps,captureFps,
-          duration:config.sample ? Number(config.duration) : undefined,output,encoder:ffmpeg} }
+          duration:config.timing === 'fps' && config.sample ? Number(config.duration) : undefined,
+          playbackSeconds:config.timing === 'length' ? Number(config.length) : undefined,output,encoder:ffmpeg} }
     })
     setJobs(previous => [...previous,...additions])
     log('已加入 '+additions.length+' 项')
@@ -195,7 +206,7 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   }
   let errorHint = ''
   if (selectedItems.length && !valid) {
-    errorHint = captureValid ? '检查播放 FPS、帧范围和目标时长。' : '请填写 RAW 原图的实际采集 FPS。'
+    errorHint = captureValid ? '检查帧范围和播放时间设置。' : '源图采集 FPS 必须为正数。'
   }
 
   return <>
@@ -205,10 +216,12 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
     <div className="layout video-workspace">
       <Panel title="图片来源" className="video-settings">
         <fieldset className="video-source"><legend>视频图片来源</legend>
-          <label data-active={source === 'raw'}><input type="radio" name="video-source" checked={source === 'raw'}
-            onChange={() => setSource('raw')} />Raw 原图</label>
-          <label data-active={source === 'tecplot'}><input type="radio" name="video-source" checked={source === 'tecplot'}
-            onChange={() => setSource('tecplot')} />Tecplot 瞬态结果</label>
+          {(Object.keys(sources) as Source[]).map(kind => <label key={kind} data-active={source === kind}>
+            <input type="radio" name="video-source" checked={source === kind} onChange={() => {
+              setSource(kind)
+              setConfig(previous => ({ ...previous, sample: false }))
+            }} />{sources[kind].label}
+          </label>)}
         </fieldset>
         <PathInput label="实验目录" value={input} purpose="source" onChange={setDirectory} onError={setError} />
         <PathInput label="FFmpeg 路径" value={ffmpeg} purpose="encoder" onChange={setEncoder} onError={setError} />
@@ -237,24 +250,30 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
       </Panel>
       <Panel title="导出参数设置" className="video-settings">
         <div className="video-field-grid">
-          {source === 'raw' && <label className="field"><span>源图采集 FPS</span><input type="number" min="0.001" step="any" value={config.captureFps}
-            onChange={event => setNumber('captureFps',event.target.value)} required /></label>}
-          <label className="field"><span>视频播放 FPS</span><input type="number" min="0.001" step="any" value={config.fps}
+          <label className="field"><span>播放时间设置</span><select value={config.timing}
+            onChange={event => setConfig(previous => ({ ...previous, timing: event.target.value === 'length' ? 'length' : 'fps' }))}>
+            <option value="fps">按播放 FPS</option><option value="length">按播放时长</option>
+          </select></label>
+          {config.timing === 'fps' ? <label className="field"><span>视频播放 FPS</span><input type="number" min="0.001" step="any" value={config.fps}
             onChange={event => setNumber('fps',event.target.value)} /></label>
+            : <label className="field"><span>每段视频播放时长（秒）</span><input type="number" min="0.001" step="any" value={config.length}
+              onChange={event => setNumber('length',event.target.value)} /></label>}
           <label className="field"><span>起始序号</span><input type="number" min="1" step="1" value={config.start}
             onChange={event => setNumber('start',event.target.value)} /></label>
           <label className="field"><span>使用帧数（0 为全部）</span><input type="number" min="0" step="1" value={config.limit}
             onChange={event => setNumber('limit',event.target.value)} /></label>
+          {source === 'raw' && <label className="field"><span>源图采集 FPS（可选）</span><input type="number" min="0.001" step="any" value={config.captureFps}
+            onChange={event => setNumber('captureFps',event.target.value)} /></label>}
         </div>
-        <div className="video-sampling">
+        {config.timing === 'fps' && <div className="video-sampling">
           <Toggle checked={config.sample} onChange={sample => setConfig(previous=>({...previous,sample}))}>按目标时长均匀抽帧</Toggle>
           {config.sample && <label className="field"><span>目标时长（秒）</span><input type="number" min="0.001" step="any" value={config.duration}
             onChange={event => setNumber('duration',event.target.value)} /></label>}
-        </div>
+        </div>}
         <PathInput label="输出目录" value={output} purpose="output" onChange={setOutputDir} onError={setError} />
         <dl className="info"><div><dt>输出格式</dt><dd>MP4 (H.264)</dd></div></dl>
         <div className="video-estimate"><Clapperboard size={15}/><strong>导出预览</strong>
-          <span title={sourceDuration === undefined ? undefined : '源图时长 '+sourceDuration.toFixed(2)+' 秒'}>{valid ? count.toLocaleString()+' 帧 · '+(count/Number(config.fps)).toFixed(2)+' 秒 · '+config.fps+' FPS' : '—'}</span>
+          <span title={sourceDuration === undefined ? undefined : '源图时长 '+sourceDuration.toFixed(2)+' 秒'}>{valid ? count.toLocaleString()+' 帧 · '+seconds.toFixed(2)+' 秒 · '+fpsSummary : '—'}</span>
         </div>
       </Panel>
     </div>
@@ -275,7 +294,7 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
         <thead><tr><th>序列名称</th><th>播放 FPS</th><th>状态</th><th>已处理／总帧数</th>
           <th>进度</th><th>输出文件</th><th>预计时长</th></tr></thead>
         <tbody>{jobs.length ? jobs.map(job => <tr key={job.id}>
-          <td className="video-truncate" title={job.name}>{job.name}</td><td>{job.request.fps}</td>
+          <td className="video-truncate" title={job.name}>{job.name}</td><td>{displayFps(job.request.fps)}</td>
           <td><span className="video-status" data-status={job.status}>{statusLabels[job.status]}</span></td>
           <td>{job.completed.toLocaleString()} / {job.total.toLocaleString()}</td>
           <td><div className="video-queue-progress"><progress value={job.completed} max={job.total} aria-label={'进度 '+job.name}/>

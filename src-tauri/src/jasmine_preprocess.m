@@ -28,6 +28,8 @@ trial = isfield(request, 'trial');
 prepareOnly = isfield(request, 'prepareImages');
 preview = isfield(request, 'previewImages');
 prepared = isfield(request, 'prepared');
+reusePrepared = isfield(request, 'reusePrepared');
+savePreparedImages = isfield(request, 'savePreparedImages') && request.savePreparedImages;
 checkpoint = (batch || prepareOnly) && isfield(request,'checkpoint') && request.checkpoint;
 pauseFile = '';
 if (prepareOnly || checkpoint) && isfield(request,'pauseFile'), pauseFile = request.pauseFile; end
@@ -46,7 +48,13 @@ end
 assert(count >= 2, 'JasmineWhite:Frames', 'PIVlab requires at least two images.');
 background = {[], []};
 progressAt = -inf;
-if settings.background_mode ~= 0 && ~prepared
+if reusePrepared
+    if settings.background_mode ~= 0
+        background{1} = jasmine_read_piv_pixels(fullfile(request.reusePrepared,'background-0.pixels'));
+        background{2} = jasmine_read_piv_pixels(fullfile(request.reusePrepared,sprintf('background-%d.pixels',settings.pairing_mode)));
+    end
+    emit('background',0,count,true);
+elseif settings.background_mode ~= 0 && ~prepared
     if prepareBackground(), return; end
 elseif batch && prepared && settings.background_mode ~= 0
     background{1} = jasmine_read_piv_pixels(fullfile(request.prepared,'background-0.pixels'));
@@ -72,11 +80,14 @@ if preview
         end
     end
 elseif prepareOnly
-    prepareSelected(request.destination,request.firstFrame,request.prepareImages);
+    if prepareSelected(request.destination,request.firstFrame,request.prepareImages), return; end
 elseif batch
     assert(request.analysisImages <= count, 'JasmineWhite:Frames', 'The selected image count exceeds the available paired frames.');
     if prepared
         preparedDirectory = request.prepared;
+    elseif reusePrepared
+        preparedDirectory = request.reusePrepared;
+        emit('preprocess',request.analysisImages,request.analysisImages,true);
     else
         preparedDirectory = fullfile(request.destination,'prepared-matlab');
         if ~isfolder(preparedDirectory)
@@ -108,9 +119,15 @@ end
 function paused = prepareSelected(directory,firstFrame,frameCount)
     assert(firstFrame >= 1 && firstFrame+frameCount-1 <= numel(files), ...
         'JasmineWhite:Frames', 'The requested frames are outside the source sequence.');
+    imageDirectory = fullfile(directory,'frames');
+    if savePreparedImages && ~isfolder(imageDirectory)
+        [made,message] = mkdir(imageDirectory);
+        assert(made,'JasmineWhite:Output','Unable to stage prepared images: %s',message);
+    end
     completed = 0;
     if checkpoint
-        while completed < frameCount && isCompletePrepared(directory,firstFrame+completed)
+        while completed < frameCount && isCompletePrepared(directory,firstFrame+completed) ...
+                && (~savePreparedImages || isfile(fullfile(imageDirectory,sprintf('%08d.png',firstFrame+completed))))
             completed = completed + 1;
         end
     end
@@ -122,8 +139,14 @@ function paused = prepareSelected(directory,firstFrame,frameCount)
     end
     for position = completed+1:frameCount
         index = firstFrame + position - 1;
+        imagePath = fullfile(imageDirectory,sprintf('%08d.png',index));
         if ~checkpoint || ~isCompletePrepared(directory,index)
-            writePrepared(prepareFrame(index),directory,index);
+            frame = prepareFrame(index);
+            writePrepared(frame,directory,index);
+            if savePreparedImages, writePreparedImage(frame,imagePath); end
+        elseif savePreparedImages && ~isfile(imagePath)
+            frame = jasmine_read_piv_pixels(fullfile(directory,sprintf('%08d.pixels',index)));
+            writePreparedImage(frame,imagePath);
         end
         paused = pauseRequested();
         if paused || toc(started) - progressAt >= 0.3 || position == frameCount
@@ -139,6 +162,27 @@ function paused = prepareSelected(directory,firstFrame,frameCount)
             if position < frameCount, emit('preprocess',position,frameCount); end
             publishPause('preprocess',position,frameCount);
             return
+        end
+    end
+    if savePreparedImages
+        if settings.background_mode ~= 0
+            for group = 0:settings.pairing_mode
+                writePixels(background{group+1},fullfile(directory,sprintf('background-%d.pixels',group)));
+            end
+        end
+        marker = fullfile(directory,'images-ready');
+        file = fopen([marker '.tmp'],'w');
+        assert(file >= 0, 'JasmineWhite:Output', 'Unable to write prepared image completion marker.');
+        fclose(file);
+        publishFile([marker '.tmp'],marker);
+        emit('preparedImages',frameCount,frameCount);
+        if isfield(request,'preparedPublication')
+            waiting = tic;
+            while ~isfile(request.preparedPublication) && toc(waiting) < 600
+                pause(0.1);
+            end
+            assert(isfile(request.preparedPublication) && strcmp(fileread(request.preparedPublication),'ok'), ...
+                'JasmineWhite:Output','Unable to publish the prepared image sequence.');
         end
     end
 end
@@ -292,10 +336,13 @@ function [processed,rawFrame] = prepareFrame(index)
 end
 
 function writePrepared(frame,directory,index)
+    writePixels(frame,fullfile(directory,sprintf('%08d.pixels',index)));
+end
+
+function writePixels(frame,path)
     types = {'uint8','uint16','single','double'};
     kind = find(strcmp(types,class(frame)));
     assert(ismatrix(frame) && isscalar(kind), 'JasmineWhite:PixelType', 'Unsupported prepared pixel type.');
-    path = fullfile(directory,sprintf('%08d.pixels',index));
     temp = [path '.tmp'];
     file = fopen(temp, 'w','ieee-le');
     assert(file >= 0, 'JasmineWhite:Output', 'Unable to open the prepared frame.');
@@ -305,6 +352,13 @@ function writePrepared(frame,directory,index)
     assert(fwrite(file,frame.',types{kind}) == numel(frame), ...
         'JasmineWhite:Output', 'Unable to write the complete prepared frame.');
     clear closeFile
+    publishFile(temp,path);
+end
+
+function writePreparedImage(frame,path)
+    if isfloat(frame), frame = im2uint16(frame); end
+    temp = [path '.tmp.png'];
+    imwrite(frame,temp);
     publishFile(temp,path);
 end
 

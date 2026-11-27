@@ -10,6 +10,7 @@ mod matlab_desktop;
 mod piv_batch;
 mod piv_checkpoint;
 mod piv_dat;
+mod piv_preprocessed;
 mod piv_tecplot_preview;
 mod pivlab;
 mod pivlab_config;
