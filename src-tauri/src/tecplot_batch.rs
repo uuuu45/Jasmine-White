@@ -183,14 +183,19 @@ fn choose_dat(stage: &Path, requested: Option<&str>) -> Result<DatBatch, String>
     if let Some(time) = marker(&stage)? {
         published.push((time, stage.clone()));
     }
-    if let Some((_, path)) = published.into_iter().max() {
-        return read_batch(&path, true);
+    published.sort_unstable();
+    for (_, path) in published.into_iter().rev() {
+        let files = dat_files(&path, true)?;
+        if !files.is_empty() { return validate_batch(&path, true, files); }
     }
     read_batch(&stage, false)
 }
 
 fn read_batch(folder: &Path, managed: bool) -> Result<DatBatch, String> {
-    let mut files = dat_files(folder, managed)?;
+    validate_batch(folder, managed, dat_files(folder, managed)?)
+}
+
+fn validate_batch(folder: &Path, managed: bool, mut files: Vec<PathBuf>) -> Result<DatBatch, String> {
     if files.is_empty() {
         return Err(format!("此工况没有已完成的 DAT：{}", folder.display()));
     }
@@ -888,6 +893,11 @@ mod tests {
         let batch = choose_dat(&stage, Some(selected))?;
         assert_eq!(batch.files, [published.join("PIVlab_0001.dat")]);
         assert_eq!(batch.header.units, DatUnits::Pixel);
+        assert_eq!(choose_dat(&stage, None)?.path, published);
+        let archived_id = "ffffffffffffffffffffffffffffffff";
+        let archived = stage.join(format!("PIVlab_{archived_id}"));
+        fs::create_dir(&archived).map_err(|error| error.to_string())?;
+        fs::write(archived.join(crate::piv_dat::MARKER), archived_id).map_err(|error| error.to_string())?;
         assert_eq!(choose_dat(&stage, None)?.path, published);
         assert!(choose_dat(&stage, fixture.0.to_str()).is_err());
         fs::write(published.join("PIVlab_0003.dat"), FRAME).map_err(|error| error.to_string())?;

@@ -153,7 +153,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
         previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}
       {item.id === 'video' && <Video root={root} onRunningChange={setVideoBusy} />}
-      {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} />}
+      {item.id === 'archive' && <ArchivePage root={root} jobsForRoot={batch.jobsForRoot} onCleaned={conditions.refreshPublished} />}
       {item.id === 'settings' && <Settings theme={theme} applyTheme={applyTheme} background={background}
         portraits={portraits} selectedPortrait={portrait.id} changeBackground={setBackground}
         onImport={addImportedPortraits} onRename={updatePortraitName}

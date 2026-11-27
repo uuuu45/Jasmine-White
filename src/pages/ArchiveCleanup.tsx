@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useEffect, useRef, useState } from 'react'
-import { ChartLine, Circle, CircleCheck, Database, FileText, FolderOpen, Image, Layers3, RefreshCw, Search, Terminal } from 'lucide-react'
+import { ChartLine, Circle, CircleCheck, Database, FileText, FolderOpen, Image, Layers3, RefreshCw, Search, Terminal, Trash2 } from 'lucide-react'
 import { Empty, Panel } from '../components'
 import type { BatchJob } from './usePivBatch'
 import '../styles/archive.css'
@@ -13,6 +13,9 @@ type Case = { name: string; dat: Artifacts; datSources: DatSource[]; images: Art
 type Inventory = { root: string; cases: Case[] }
 type Scope = 'all' | 'artifacts' | 'selected'
 type PlanRow = { name: string; dat: number; images: number; bytes: number }
+type CleanupScope = { cases: string[]; dat: boolean; images: boolean }
+type CleanupPlan = { root: string; scope: CleanupScope; rows: PlanRow[]; signature: string }
+type CleanupResult = { removed: number; bytes: number; failed: number; failures: string[] }
 type LogEntry = { time: string; message: string; error?: boolean }
 const formatTime = new Intl.DateTimeFormat('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const bytesFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
@@ -72,7 +75,9 @@ function EngineBadges({ item, jobs }: { item: Case; jobs: ReadonlyMap<string, Ba
   </div>
 }
 
-export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: (path: string) => BatchJob[] }) {
+export function ArchivePage({ root, jobsForRoot, onCleaned }: {
+  root: string; jobsForRoot: (path: string) => BatchJob[]; onCleaned: (path: string) => Promise<void>
+}) {
   const [directory, setDirectory] = useState<string>()
   const [revision, setRevision] = useState(0)
   const [readingDirectory, setReadingDirectory] = useState(false)
@@ -83,7 +88,9 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
   const [dat, setDat] = useState(true)
   const [images, setImages] = useState(true)
   const [messages, setMessages] = useState<LogEntry[]>([])
-  const [plan, setPlan] = useState<{ root: string; rows: PlanRow[] }>()
+  const [plan, setPlan] = useState<CleanupPlan>()
+  const [action, setAction] = useState<'plan' | 'delete'>()
+  const [actionError, setActionError] = useState('')
   const dialog = useRef<HTMLDialogElement>(null)
   const input = directory ?? root
   const desktop = isTauri()
@@ -158,10 +165,47 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
     setSelection({ input, names: updated })
   }
 
-  function openPlan() {
-    if (!inventory || loading || !planned.length) return
-    setPlan({ root: inventory.root, rows: planned })
-    addLog('清理计划包含 ' + planned.length.toLocaleString() + ' 个工况、' + fileCount.toLocaleString() + ' 个文件')
+  async function openPlan() {
+    if (!inventory || loading || action || !planned.length) return
+    setAction('plan')
+    setActionError('')
+    try {
+      const scope: CleanupScope = { cases: planned.map(item => item.name), dat, images }
+      const next = await invoke<CleanupPlan>('plan_archive_cleanup', { root: inventory.root, scope })
+      setPlan(next)
+      const files = next.rows.reduce((total, item) => total + item.dat + item.images, 0)
+      addLog(`清理计划包含 ${next.rows.length.toLocaleString()} 个工况、${files.toLocaleString()} 个文件`)
+    } catch (error) {
+      setActionError(String(error))
+      addLog(String(error), true)
+      setRevision(value => value + 1)
+    } finally {
+      setAction(undefined)
+    }
+  }
+
+  async function confirmCleanup() {
+    if (!plan || action) return
+    setAction('delete')
+    setActionError('')
+    try {
+      const { root, scope, signature } = plan
+      const result = await invoke<CleanupResult>('execute_archive_cleanup', { root, scope, signature })
+      addLog(`已删除 ${result.removed.toLocaleString()} 个文件（${formatBytes(result.bytes)}）`)
+      if (result.failed) {
+        const listed = result.failed > result.failures.length ? `前 ${result.failures.length} 条` : '详情'
+        setActionError(`${result.failed.toLocaleString()} 个文件清理失败，操作记录已列出${listed}。`)
+        for (const failure of result.failures) addLog(failure, true)
+      }
+      if (result.removed) void onCleaned(root)
+    } catch (error) {
+      setActionError(String(error))
+      addLog(String(error), true)
+    } finally {
+      setPlan(undefined)
+      setAction(undefined)
+      setRevision(value => value + 1)
+    }
   }
 
   return <div className="archive-layout">
@@ -169,7 +213,7 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
       <div className="panel archive-card archive-directory">
         <span className="archive-icon"><FolderOpen size={24} aria-hidden="true" /></span>
         <div><small>实验目录</small><strong title={inventory?.root ?? input}>{inventory?.root ?? (input || '未选择目录')}</strong></div>
-        <button className="button" type="button" disabled={!desktop || readingDirectory} aria-label="浏览实验目录"
+        <button className="button" type="button" disabled={!desktop || readingDirectory || !!action} aria-label="浏览实验目录"
           title="浏览实验目录" onClick={() => void browse()}><FolderOpen size={17} aria-hidden="true" /></button>
       </div>
       <div className="panel archive-card">
@@ -185,19 +229,19 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
         <div><small>预计释放</small><strong>{inventory ? formatBytes(estimate) : '—'}</strong></div>
       </div>
     </div>
-    {(pickError || current?.error) && <p className="archive-error" role="alert">{pickError || current?.error}</p>}
+    {(actionError || pickError || current?.error) && <p className="archive-error" role="alert">{actionError || pickError || current?.error}</p>}
     <div className="archive-work">
       <Panel title="选择清理范围" className="archive-options">
         <label className="archive-scope field"><span>工况范围</span>
           <span className="archive-scope-control"><Search size={16} aria-hidden="true" />
-            <select value={scope} onChange={event => setScope(event.target.value as Scope)}>
+            <select value={scope} disabled={!!action} onChange={event => setScope(event.target.value as Scope)}>
               <option value="all">全部工况（{cases.length}）</option>
               <option value="artifacts">有产物的工况（{cases.filter(eligible).length}）</option>
               <option value="selected">已选工况（{chosen.length}）</option>
             </select>
           </span>
         </label>
-        <fieldset>
+        <fieldset disabled={!!action}>
           <legend>清理内容</legend>
           <label className="archive-option">
             <input type="checkbox" checked={dat} onChange={event => setDat(event.target.checked)} />
@@ -209,10 +253,10 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
           </label>
         </fieldset>
         <div className="archive-actions">
-          <button className="button" type="button" disabled={!desktop || !input || loading}
+          <button className="button" type="button" disabled={!desktop || !input || loading || !!action}
             onClick={() => setRevision(value => value + 1)}><RefreshCw size={16} aria-hidden="true" />刷新工况列表</button>
-          <button className="button primary" type="button" disabled={!planned.length || loading}
-            onClick={openPlan}><FileText size={16} aria-hidden="true" />查看清理计划</button>
+          <button className="button danger" type="button" disabled={!desktop || !planned.length || loading || !!action}
+            onClick={() => void openPlan()}><Trash2 size={16} aria-hidden="true" />{action === 'plan' ? '正在核对…' : '清理所选产物'}</button>
         </div>
       </Panel>
       <Panel title="工况列表" className="archive-table-panel">
@@ -220,7 +264,7 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
           <table aria-label="工况产物">
             <thead><tr>
               <th scope="col"><input type="checkbox" aria-label="全选当前工况" checked={allSelected}
-                disabled={!selectable.length || loading} onChange={event => select(selectable, event.target.checked)} /> 工况名称</th>
+                disabled={!selectable.length || loading || !!action} onChange={event => select(selectable, event.target.checked)} /> 工况名称</th>
               <th scope="col" className="archive-engine">运行引擎<small>预处理 → 矢量计算</small></th>
               <th scope="col">DAT 文件<small>02_tecplot</small></th>
               <th scope="col">结果图<small>03_result</small></th>
@@ -229,7 +273,7 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
             <tbody>
               {shown.map(item => <tr key={item.name} data-selected={selected.has(item.name)}>
                 <td><label className="archive-case">
-                  <input type="checkbox" disabled={!eligible(item) || loading} checked={selected.has(item.name)}
+                  <input type="checkbox" disabled={!eligible(item) || loading || !!action} checked={selected.has(item.name)}
                     onChange={event => select([item.name], event.target.checked)} /><span>{item.name}</span>
                 </label></td>
                 <td className="archive-engine"><EngineBadges item={item} jobs={jobs} /></td>
@@ -265,9 +309,11 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
         </dl>
       </div>
     </div>
-    {plan && <dialog className="panel archive-plan" ref={dialog} aria-labelledby="archive-plan-heading" onCancel={() => setPlan(undefined)}>
+    {plan && <dialog className="panel archive-plan" ref={dialog} aria-labelledby="archive-plan-heading"
+      onCancel={event => { event.preventDefault(); if (!action) setPlan(undefined) }}>
       <h2 id="archive-plan-heading">清理计划</h2>
       <p className="archive-plan-root">{plan.root}</p>
+      <p className="archive-plan-root">确认后将永久删除下表所列工况中选定类型的文件。</p>
       <div className="table-wrap">
         <table><thead><tr><th scope="col">工况</th><th scope="col">DAT 文件</th><th scope="col">结果图</th><th scope="col">预计释放</th></tr></thead>
           <tbody>{plan.rows.map(item => <tr key={item.name}>
@@ -275,7 +321,12 @@ export function ArchivePage({ root, jobsForRoot }: { root: string; jobsForRoot: 
           </tr>)}</tbody>
         </table>
       </div>
-      <div className="row"><button type="button" autoFocus className="button" onClick={() => setPlan(undefined)}>关闭</button></div>
+      <div className="row">
+        <button type="button" autoFocus className="button" disabled={!!action} onClick={() => setPlan(undefined)}>取消</button>
+        <button type="button" className="button danger" disabled={!!action} onClick={() => void confirmCleanup()}>
+          {action === 'delete' ? '正在清理…' : '确认清理'}
+        </button>
+      </div>
     </dialog>}
   </div>
 }

@@ -203,6 +203,13 @@
 .piv-run-case-link:hover { color: var(--tab-text); text-decoration: underline; text-underline-offset: 2px; }
 .piv-run-status-link:hover .piv-run-status { border-color: currentColor; }
 
+.piv-run-order { margin: 10px 0 8px; border-top: 1px solid var(--line); padding-top: 7px; }
+.piv-run-order h3 { margin: 0 0 4px; font-size: 13px; }
+.piv-run-order ol { margin: 0; max-height: 128px; overflow: auto; padding: 0 2px 0 26px; font-size: 12px; }
+.piv-run-order li > div { display: grid; grid-template-columns: minmax(0, 1fr) 30px 30px; align-items: center; gap: 4px; padding-block: 2px; }
+.piv-run-order li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.piv-run-order .button { min-height: 26px; padding: 0; }
+
 .piv-run-status {
   display: inline-flex;
   align-items: center;
