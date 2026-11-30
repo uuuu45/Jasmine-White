@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs, io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -11,12 +12,14 @@ const MAX_CASES: u64 = 20_000;
 // Keep canonical names and aliases aligned with Gradio's directory_layout.json.
 pub(crate) const TECPLOT_STAGE: (&str, &[&str]) = ("02_tecplot", &["002_TECPLOT"]);
 pub(crate) const RESULTS_STAGE: (&str, &[&str]) = ("03_result", &["003_result", "003_results"]);
-pub(crate) const POD_STAGE: &str = "04_POD";
-pub(crate) const PREPROCESSED_STAGE: (&str, &[&str]) = ("01_preprocessed", &[]);
+pub(crate) const POD_STAGE: &str = "04_pod";
+pub(crate) const LEGACY_POD_STAGE: &str = "04_POD";
+pub(crate) const PIVLAB_STAGE: (&str, &[&str]) = ("01_pivlab", &["01__pivlab"]);
+pub(crate) const LEGACY_PREPROCESSED_STAGE: &str = "01_preprocessed";
+pub(crate) const PREPROCESSED_FOLDER: &str = "preprocessed";
 pub(crate) const STAGES: &[(&str, &[&str])] = &[
     ("00_raw", &[]),
-    ("01_pivlab", &["01__pivlab"]),
-    PREPROCESSED_STAGE,
+    PIVLAB_STAGE,
     TECPLOT_STAGE,
     RESULTS_STAGE,
     (POD_STAGE, &[]),
@@ -36,7 +39,7 @@ pub struct ExperimentDraft {
     nogain: bool,
     config: bool,
     #[serde(default)]
-    velocity_sample_rate_hz: String,
+    case_sample_rates: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +56,8 @@ pub struct DirectoryPreview {
     date: String,
     shared: Vec<&'static str>,
     cases: Vec<CasePreview>,
+    case_names: Vec<String>,
+    case_sample_rates: BTreeMap<String, f64>,
     case_count: u64,
     directory_count: usize,
 }
@@ -63,22 +68,41 @@ pub struct GenerationResult {
     preview: DirectoryPreview,
     created: usize,
     existing: usize,
-    pod_settings_created: Option<bool>,
+    pod_settings_status: Option<PodSettingsStatus>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum PodSettingsStatus {
+    Created,
+    Updated,
+    Kept,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PodSettings {
     schema_version: u8,
+    #[serde(default)]
+    case_settings: BTreeMap<String, CasePodSettings>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CasePodSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
     velocity_sample_rate_hz: Option<f64>,
-    case_settings: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 struct Plan {
     parent: PathBuf,
     preview: DirectoryPreview,
     paths: Vec<PathBuf>,
-    pod_settings: Option<PodSettings>,
+    case_rate_changes: BTreeMap<String, Option<f64>>,
 }
 
 fn number(value: &str, label: &str) -> Result<u64, String> {
@@ -147,6 +171,29 @@ pub(crate) fn stage_name(
     Ok(existing.unwrap_or(name))
 }
 
+pub(crate) fn pod_stage_name(case: &Path) -> Result<String, String> {
+    if !directory_exists(case)? {
+        return Ok(POD_STAGE.to_owned());
+    }
+    // Windows resolves both spellings to the same entry. Read the actual name
+    // so preview and output agree without treating it as a duplicate.
+    let entries = fs::read_dir(case)
+        .map_err(|error| format!("无法读取 {}：{error}", case.display()))?;
+    let mut existing = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let filename = entry.file_name();
+        let Some(candidate) = filename.to_str().filter(|name| name.eq_ignore_ascii_case(POD_STAGE)) else {
+            continue;
+        };
+        directory_exists(&entry.path())?;
+        if existing.replace(candidate.to_owned()).is_some() {
+            return Err(format!("同时存在两个 POD 目录，请确认数据归属：{}", case.display()));
+        }
+    }
+    Ok(existing.unwrap_or_else(|| POD_STAGE.to_owned()))
+}
+
 fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     let date = draft.date.trim();
     validate_date(date)?;
@@ -155,18 +202,6 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     let maximum = number(&draft.maximum, "最大功率")?;
     let step = number(&draft.step, "功率步长")?;
     let repeats = number(&draft.repeats, "每工况组数")?;
-    let pod_settings = if draft.config {
-        let input = draft.velocity_sample_rate_hz.trim();
-        let velocity_sample_rate_hz = if input.is_empty() {
-            None
-        } else {
-            Some(input.parse::<f64>().ok().filter(|rate| rate.is_finite() && *rate > 0.0)
-                .ok_or("PIV 速度场采样率须为有限正数，或留空。")?)
-        };
-        Some(PodSettings { schema_version: 1, velocity_sample_rate_hz, case_settings: Default::default() })
-    } else {
-        None
-    };
 
     if angle > 360 {
         return Err("角度需要在 0～360 之间。".into());
@@ -222,34 +257,55 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     }
 
     let mut cases = Vec::new();
+    let mut case_names = Vec::new();
+    let mut case_rate_changes = BTreeMap::new();
     for mode in modes {
         for step_index in 0..=steps {
             let power = start + step_index * step;
             for run in 1..=repeats {
                 let name = format!("d{angle:03}_{mode}_v{power:03}_r{run:02}");
+                if draft.config {
+                    if let Some(input) = draft.case_sample_rates.get(&name) {
+                        case_rate_changes.insert(name.clone(), parse_case_rate(&name, input)?);
+                    }
+                }
                 let case = root.join(&name);
                 directory_exists(&case)?;
                 paths.push(case.clone());
                 let mut stages = Vec::new();
                 for &(canonical, aliases) in STAGES {
-                    let stage = stage_name(&case, canonical, aliases)?;
-                    paths.push(case.join(stage));
+                    let stage = if canonical == POD_STAGE {
+                        pod_stage_name(&case)?
+                    } else {
+                        stage_name(&case, canonical, aliases)?.to_owned()
+                    };
+                    paths.push(case.join(&stage));
                     if cases.len() < PREVIEW_LIMIT {
-                        stages.push(stage.to_owned());
+                        stages.push(stage);
                     }
                 }
                 if cases.len() < PREVIEW_LIMIT {
-                    cases.push(CasePreview { name, stages });
+                    cases.push(CasePreview { name: name.clone(), stages });
                 }
+                case_names.push(name);
             }
         }
     }
 
+    let case_sample_rates = if draft.config {
+        read_pod_settings(&root.join("00_config/pivpod.json"))?
+            .map(|settings| planned_rates(&settings,&case_names))
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
     let preview = DirectoryPreview {
         root: root.display().to_string(),
         date: date.to_owned(),
         shared,
         cases,
+        case_names,
+        case_sample_rates,
         case_count,
         directory_count: paths.len(),
     };
@@ -257,7 +313,7 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
         parent,
         preview,
         paths,
-        pod_settings,
+        case_rate_changes,
     })
 }
 
@@ -297,11 +353,12 @@ fn create_directory(path: &Path, selected_parent: &Path) -> Result<bool, String>
 }
 
 fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
+    let config = draft.config;
     let Plan {
         parent,
-        preview,
+        mut preview,
         paths,
-        pod_settings,
+        case_rate_changes,
     } = build_plan(draft)?;
     let mut created = 0;
     let mut existing = 0;
@@ -317,43 +374,114 @@ fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
             Err(error) => return Err(error),
         }
     }
-    let pod_settings_created = pod_settings
-        .map(|settings| write_pod_settings(&parent.join(&preview.date).join("00_config"), &settings))
-        .transpose()?;
+    let pod_settings_status = if config {
+        let folder = parent.join(&preview.date).join("00_config");
+        let (status, settings) = save_pod_settings(&folder, case_rate_changes)?;
+        preview.case_sample_rates = planned_rates(&settings, &preview.case_names);
+        Some(status)
+    } else {
+        None
+    };
     Ok(GenerationResult {
         preview,
         created,
         existing,
-        pod_settings_created,
+        pod_settings_status,
     })
 }
 
-fn write_pod_settings(folder: &Path, settings: &PodSettings) -> Result<bool, String> {
-    require_directory(folder)?;
-    let target = folder.join("pivpod.json");
-    let existing = || match fs::symlink_metadata(&target) {
+fn parse_case_rate(case: &str, value: &str) -> Result<Option<f64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value.parse::<f64>().ok()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .map(Some)
+        .ok_or_else(|| format!("{case} 的速度场采样率须为有限正数，或留空。"))
+}
+
+fn planned_rates(settings: &PodSettings, names: &[String]) -> BTreeMap<String, f64> {
+    names.iter().filter_map(|name| {
+        let rate = settings.case_settings.get(name)?.velocity_sample_rate_hz?;
+        (rate.is_finite() && rate > 0.0).then(|| (name.clone(), rate))
+    }).collect()
+}
+
+fn pod_file_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(true),
-        Ok(_) => Err(format!("PIVPOD 设置路径被目录或链接占用：{}", target.display())),
+        Ok(_) => Err(format!("PIVPOD 设置路径被目录或链接占用：{}", path.display())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("无法检查 {}：{error}", target.display())),
-    };
-    if existing()? {
-        return Ok(false);
+        Err(error) => Err(format!("无法检查 {}：{error}", path.display())),
+    }
+}
+
+fn read_pod_settings(path: &Path) -> Result<Option<PodSettings>, String> {
+    if !pod_file_exists(path)? {
+        return Ok(None);
+    }
+    let content = fs::read(path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
+    let json = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&content);
+    let settings: PodSettings = serde_json::from_slice(json)
+        .map_err(|error| format!("无法解析 {}：{error}", path.display()))?;
+    if settings.schema_version != 1 {
+        return Err(format!("无法识别 {} 的设置版本。", path.display()));
+    }
+    Ok(Some(settings))
+}
+
+fn save_pod_settings(
+    folder: &Path,
+    changes: BTreeMap<String, Option<f64>>,
+) -> Result<(PodSettingsStatus, PodSettings), String> {
+    require_directory(folder)?;
+    let lock_path = folder.join(".pivpod.lock");
+    pod_file_exists(&lock_path)?;
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(&lock_path).map_err(|error| format!("无法打开 PIVPOD 设置锁：{error}"))?;
+    lock.lock().map_err(|error| format!("无法锁定 PIVPOD 设置：{error}"))?;
+    let target = folder.join("pivpod.json");
+    let previous = read_pod_settings(&target)?;
+    let created = previous.is_none();
+    let mut settings = previous.unwrap_or_else(|| PodSettings {
+        schema_version: 1,
+        case_settings: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    });
+    let mut changed = false;
+    for (name, rate) in changes {
+        if let Some(rate) = rate {
+            let case = settings.case_settings.entry(name).or_default();
+            changed |= case.velocity_sample_rate_hz.replace(rate) != Some(rate);
+        } else if let Some(case) = settings.case_settings.get_mut(&name) {
+            changed |= case.velocity_sample_rate_hz.take().is_some();
+            if case.extra.is_empty() {
+                settings.case_settings.remove(&name);
+            }
+        }
+    }
+    if !created && !changed {
+        return Ok((PodSettingsStatus::Kept, settings));
     }
     let temporary = folder.join(format!(".pivpod-{:016x}.tmp", fastrand::u64(..)));
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
         .map_err(|error| format!("无法创建 {}：{error}", temporary.display()))?;
-    let write_result = serde_json::to_vec_pretty(settings)
+    let write_result = serde_json::to_vec_pretty(&settings)
         .map_err(io::Error::other)
         .and_then(|content| file.write_all(&content).and_then(|()| file.write_all(b"\n")));
     drop(file);
-    let published = write_result.and_then(|()| publish_export(&temporary, &target));
+    let published = write_result.and_then(|()| {
+        if created {
+            publish_export(&temporary, &target)
+        } else {
+            fs::rename(&temporary, &target)
+        }
+    });
     let _ = fs::remove_file(&temporary);
-    match published {
-        Ok(()) => Ok(true),
-        Err(_) if existing()? => Ok(false),
-        Err(error) => Err(format!("无法保存 {}：{error}", target.display())),
-    }
+    published.map_err(|error| format!("无法保存 {}：{error}", target.display()))?;
+    let status = if created { PodSettingsStatus::Created } else { PodSettingsStatus::Updated };
+    Ok((status, settings))
 }
 
 #[tauri::command]
@@ -437,37 +565,72 @@ mod tests {
     use crate::pivlab::{job_id, JobDirectory};
 
     #[test]
-    fn prepares_pod_stage_and_preserves_existing_settings() -> Result<(), Box<dyn std::error::Error>> {
+    fn prepares_lowercase_stages_and_edits_only_named_case_rates() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-pod-{}", job_id()?))?;
-        let draft = |rate: &str, config: bool| ExperimentDraft {
+        let first = "d090_gain_v010_r01";
+        let second = "d090_gain_v010_r02";
+        let last = "d090_gain_v010_r16";
+        let draft = |rates: &[(&str, &str)]| ExperimentDraft {
             parent: fixture.0.display().to_string(),
             date: "261130".into(), angle: "90".into(),
-            start: "10".into(), maximum: "10".into(), step: "10".into(), repeats: "1".into(),
-            gain: true, nogain: false, config, velocity_sample_rate_hz: rate.into(),
+            start: "10".into(), maximum: "10".into(), step: "10".into(), repeats: "16".into(),
+            gain: true, nogain: false, config: true,
+            case_sample_rates: rates.iter().map(|&(name, rate)| (name.into(),rate.into())).collect(),
         };
         let root = fixture.0.join("261130");
-        assert!(build_plan(draft("0", true)).is_err());
-        assert!(build_plan(draft("inf", true)).is_err());
-        let preview = build_plan(draft("125.5", true))?.preview;
-        assert!(preview.cases[0].stages.iter().any(|stage| stage == POD_STAGE));
+        assert!(build_plan(draft(&[(first,"0")])).is_err());
+        assert!(build_plan(draft(&[(first,"inf")])).is_err());
+        let preview = build_plan(draft(&[(first,"125.5")]))?.preview;
+        let stages = ["00_raw","01_pivlab","02_tecplot","03_result","04_pod"];
+        assert_eq!(preview.cases[0].stages, stages);
+        assert_eq!(preview.case_names.len(),16);
+        assert_eq!(preview.case_names.last().map(String::as_str),Some(last));
+        assert_eq!(preview.cases.len(),PREVIEW_LIMIT);
         assert!(!root.exists());
-        let created = generate(draft("125.5", true))?;
-        assert_eq!(created.pod_settings_created, Some(true));
-        assert!(root.join("d090_gain_v010_r01").join(POD_STAGE).is_dir());
+        let created = generate(draft(&[(first,"125.5"),(last,"240"),("outside","300")]))?;
+        assert_eq!(created.pod_settings_status, Some(PodSettingsStatus::Created));
+        let mut created_stages = fs::read_dir(root.join(first))?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>,_>>()?;
+        created_stages.sort();
+        assert_eq!(created_stages, stages);
         let settings_path = root.join("00_config/pivpod.json");
         let original = fs::read(&settings_path)?;
-        let settings: serde_json::Value = serde_json::from_slice(&original)?;
+        let mut settings: serde_json::Value = serde_json::from_slice(&original)?;
         assert_eq!(settings, serde_json::json!({
-            "schemaVersion": 1, "velocitySampleRateHz": 125.5, "caseSettings": {}
+            "schemaVersion": 1, "caseSettings": {
+                (first): {"velocitySampleRateHz":125.5},
+                (last): {"velocitySampleRateHz":240.0}
+            }
         }));
-        let repeated = generate(draft("200", true))?;
-        assert_eq!(repeated.pod_settings_created, Some(false));
+        assert_eq!(created.preview.case_sample_rates.get(last), Some(&240.0));
+        assert!(!created.preview.case_sample_rates.contains_key(second));
+        let repeated = generate(draft(&[]))?;
+        assert_eq!(repeated.pod_settings_status, Some(PodSettingsStatus::Kept));
         assert_eq!(repeated.created, 0);
         assert_eq!(fs::read(&settings_path)?, original);
-        fs::remove_file(settings_path)?;
-        fs::remove_dir(root.join("00_config"))?;
-        assert_eq!(generate(draft("", false))?.pod_settings_created, None);
-        assert!(!root.join("00_config").exists());
+        settings["velocitySampleRateHz"] = serde_json::json!(80.0);
+        settings["caseSettings"][first]["note"] = serde_json::json!("keep");
+        let mut legacy_settings = b"\xef\xbb\xbf".to_vec();
+        legacy_settings.extend(serde_json::to_vec(&settings)?);
+        fs::write(&settings_path,legacy_settings)?;
+        let edited = generate(draft(&[(first,""),(second,"100")]))?;
+        assert_eq!(edited.pod_settings_status, Some(PodSettingsStatus::Updated));
+        assert_eq!(edited.preview.case_sample_rates, BTreeMap::from([(second.into(),100.0),(last.into(),240.0)]));
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
+        assert_eq!(settings["velocitySampleRateHz"],80.0);
+        assert_eq!(settings["caseSettings"][first],serde_json::json!({"note":"keep"}));
+        assert_eq!(settings["caseSettings"][second]["velocitySampleRateHz"],100.0);
+
+        let mut without = draft(&[]);
+        without.date = "261201".into();
+        without.config = false;
+        assert_eq!(generate(without)?.pod_settings_status,None);
+        assert!(!fixture.0.join("261201/00_config").exists());
+        let legacy = fixture.0.join("legacy");
+        fs::create_dir(&legacy)?;
+        fs::create_dir(legacy.join(LEGACY_POD_STAGE))?;
+        assert_eq!(pod_stage_name(&legacy)?,LEGACY_POD_STAGE);
         Ok(())
     }
 }

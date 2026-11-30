@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::{
     conditions::{blocking, experiment_root},
-    experiment::{is_link, publish_export, PREPROCESSED_STAGE},
+    experiment::{is_link, publish_export, LEGACY_PREPROCESSED_STAGE, PIVLAB_STAGE, PREPROCESSED_FOLDER},
     piv_checkpoint::lock_job,
     pivlab::{job_id, JobDirectory},
     toolchain::{hidden_command, installed_exe},
@@ -33,16 +33,40 @@ impl Source {
     fn stage(self, name: &str) -> bool {
         match self {
             Self::Raw => matches!(name, "00_raw" | "raw"),
-            Self::Preprocessed => name == PREPROCESSED_STAGE.0,
+            Self::Preprocessed => Self::preprocessed_frames(name).is_some(),
             Self::Tecplot => matches!(name, "03_result" | "003_result" | "003_results" | "02_tecplot" | "002_TECPLOT"),
         }
+    }
+
+    fn preprocessed_frames(stage: &str) -> Option<&'static [&'static str]> {
+        if stage == LEGACY_PREPROCESSED_STAGE {
+            Some(&["matlab", "frames"])
+        } else if stage == PIVLAB_STAGE.0 || PIVLAB_STAGE.1.contains(&stage) {
+            Some(&[PREPROCESSED_FOLDER, "matlab", "frames"])
+        } else {
+            None
+        }
+    }
+
+    fn preprocessed_path(folder: &Path, require_frames: bool) -> bool {
+        let mut parts = folder.iter().skip(1);
+        let Some(expected) = parts.next().and_then(|stage| stage.to_str()).and_then(Self::preprocessed_frames) else {
+            return false;
+        };
+        for name in expected {
+            match parts.next() {
+                Some(actual) if actual == *name => (),
+                Some(_) => return false,
+                None => return !require_frames,
+            }
+        }
+        parts.next().is_none()
     }
 
     fn accepts(self, folder: &Path) -> bool {
         match self {
             Self::Raw => true,
-            Self::Preprocessed => folder.components().skip(2).map(|part| part.as_os_str())
-                .eq([std::ffi::OsStr::new("matlab"), std::ffi::OsStr::new("frames")]),
+            Self::Preprocessed => Self::preprocessed_path(folder, true),
             Self::Tecplot => folder.file_name().and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("png_")),
         }
@@ -189,8 +213,10 @@ pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Se
                 if entry.depth() == 0 { return true; }
                 let name = entry.file_name().to_string_lossy();
                 entry.file_type().is_dir() && !name.starts_with('.') &&
-                    entry.metadata().is_ok_and(|meta| !is_link(&meta)) &&
-                    (entry.depth() != 2 || source.stage(&name))
+                    (entry.depth() != 2 || source.stage(&name)) &&
+                    (entry.depth() <= 2 || source != Source::Preprocessed ||
+                        entry.path().strip_prefix(&root).is_ok_and(|path| Source::preprocessed_path(path, false))) &&
+                    entry.metadata().is_ok_and(|meta| !is_link(&meta))
             });
         for entry in walk {
             let entry = entry.map_err(|error| error.to_string())?;
@@ -401,6 +427,35 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_preprocessed_sequences_in_current_and_legacy_folders() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let sequences = [
+            "case_a/01_pivlab/preprocessed/matlab/frames",
+            "case_b/01_preprocessed/matlab/frames",
+            "case_c/01__pivlab/preprocessed/matlab/frames",
+        ];
+        let unrelated = [
+            "case_a/01_pivlab/session/matlab/frames",
+            "case_b/01_preprocessed/other/matlab/frames",
+        ];
+        for folder in sequences.into_iter().chain(unrelated) {
+            let directory = fixture.0.join(folder);
+            fs::create_dir_all(&directory)?;
+            image::GrayImage::new(2, 3).save(directory.join("00000001.png"))?;
+        }
+        let scanned = tauri::async_runtime::block_on(scan_video_sequences(
+            fixture.0.to_string_lossy().into_owned(), Source::Preprocessed,
+        ))?;
+        assert_eq!(scanned.len(), sequences.len());
+        for (sequence, folder) in scanned.into_iter().zip(sequences) {
+            assert_eq!(Path::new(&sequence.folder), Path::new(folder));
+            assert_eq!(sequence.label, folder.split('/').next().unwrap());
+            assert_eq!((sequence.frames, sequence.width, sequence.height), (1, 2, 3));
+        }
+        Ok(())
+    }
 
     #[test]
     fn playback_duration_keeps_the_selected_frames_and_derives_fps() {

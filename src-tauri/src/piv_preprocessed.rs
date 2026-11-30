@@ -8,7 +8,10 @@ use std::{
 };
 
 use crate::{
-    experiment::{directory_exists, is_link, publish_export, PREPROCESSED_STAGE},
+    experiment::{
+        directory_exists, is_link, publish_export, stage_name, LEGACY_PREPROCESSED_STAGE,
+        PIVLAB_STAGE, PREPROCESSED_FOLDER,
+    },
     piv_checkpoint::lock_job,
     pivlab::{job_id, JobDirectory, Settings},
 };
@@ -38,8 +41,17 @@ impl PreparedImages {
         raw: &Path, names: &[String], settings: &Settings, geometry: Option<&Path>, legacy: Option<&[u8]>,
         directory: PathBuf, run: &str, frames: usize, reuse: bool,
     ) -> Result<Self, String> {
-        let stage = raw.parent().ok_or("无法读取工况目录。")?.join(PREPROCESSED_STAGE.0);
-        ensure_directory(&stage)?;
+        let case = raw.parent().ok_or("无法读取工况目录。")?;
+        let legacy_stage = case.join(LEGACY_PREPROCESSED_STAGE);
+        let stage = if directory_exists(&legacy_stage)? {
+            legacy_stage
+        } else {
+            let pivlab = case.join(stage_name(case, PIVLAB_STAGE.0, PIVLAB_STAGE.1)?);
+            ensure_directory(&pivlab)?;
+            let stage = pivlab.join(PREPROCESSED_FOLDER);
+            ensure_directory(&stage)?;
+            stage
+        };
         let background_groups = match (settings.background.as_str(), settings.pairing.as_str()) {
             ("off", _) => 0,
             (_, "pairwise") => 2,
@@ -195,9 +207,23 @@ mod tests {
 
     #[test]
     fn publishes_only_complete_images_then_reuses_or_regenerates_the_case_cache() -> Result<(), String> {
+        for (existing_stage, published_stage) in [
+            (None, "01_pivlab/preprocessed"),
+            (Some("01__pivlab"), "01__pivlab/preprocessed"),
+            (Some("01_preprocessed"), "01_preprocessed"),
+        ] {
+            verify_cache_lifecycle(existing_stage, published_stage)?;
+        }
+        Ok(())
+    }
+
+    fn verify_cache_lifecycle(existing_stage: Option<&str>, published_stage: &str) -> Result<(), String> {
         let case = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-prepared-{}", job_id()?))?;
         let raw = case.0.join("00_raw");
         ensure_directory(&raw)?;
+        if let Some(stage) = existing_stage {
+            ensure_directory(&case.0.join(stage))?;
+        }
         let names: Vec<_> = (1..=3).map(|index| format!("{index}.tif")).collect();
         for name in &names {
             fs::write(raw.join(name), b"raw").map_err(|error| error.to_string())?;
@@ -208,7 +234,7 @@ mod tests {
             "wiener": false, "wienerSize": 3,
         })).map_err(|error| error.to_string())?;
         let cache = PreparedImages::open(&raw, &names, &settings, None, None, case.0.join("first"), "first", 2, true)?;
-        let published = case.0.join(PREPROCESSED_STAGE.0).join("matlab");
+        let published = case.0.join(published_stage).join("matlab");
         assert!(!cache.publish()?);
         assert!(!published.exists());
         ensure_directory(&cache.directory.join("frames"))?;
@@ -218,6 +244,10 @@ mod tests {
             fs::write(cache.directory.join(name), b"data").map_err(|error| error.to_string())?;
         }
         assert!(cache.publish()?);
+        assert!(published.join("frames/00000002.png").is_file());
+        if existing_stage != Some("01_preprocessed") {
+            assert!(!case.0.join("01_preprocessed").exists());
+        }
         assert!(!cache.publish()?);
         let reuse = PreparedImages::open(&raw, &names, &settings, None, None, case.0.join("second"), "second", 2, true)?;
         assert!(reuse.ready() && reuse.reused);

@@ -12,7 +12,7 @@ interface Draft {
   gain: boolean
   nogain: boolean
   config: boolean
-  velocitySampleRateHz: string
+  caseSampleRates: Record<string, string>
 }
 
 export interface ActiveExperiment {
@@ -23,6 +23,8 @@ export interface ActiveExperiment {
 interface DirectoryPreview extends ActiveExperiment {
   shared: string[]
   cases: { name: string; stages: string[] }[]
+  caseNames: string[]
+  caseSampleRates: Record<string, number>
   caseCount: number
   directoryCount: number
 }
@@ -31,7 +33,13 @@ interface GenerationResult {
   preview: DirectoryPreview
   created: number
   existing: number
-  podSettingsCreated: boolean | null
+  podSettingsStatus: 'created' | 'updated' | 'kept' | null
+}
+
+const podSettingsMessage = {
+  created: '已生成 PIVPOD 设置。',
+  updated: '已更新 PIVPOD 设置。',
+  kept: '已沿用当天已有的 PIVPOD 设置。',
 }
 
 function makeDraft(): Draft {
@@ -48,7 +56,7 @@ function makeDraft(): Draft {
     gain: true,
     nogain: true,
     config: true,
-    velocitySampleRateHz: '',
+    caseSampleRates: {},
   }
 }
 
@@ -60,9 +68,19 @@ export function useExperimentPreparation() {
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const desktop = isTauri()
 
-  function update<K extends keyof Draft>(key: K, value: Draft[K]) {
-    setDraft(previous => ({ ...previous, [key]: value }))
+  function update<K extends Exclude<keyof Draft, 'caseSampleRates'>>(key: K, value: Draft[K]) {
+    if (draft[key] === value) return
+    setDraft(previous => ({
+      ...previous,
+      [key]: value,
+      caseSampleRates: key === 'parent' || key === 'date' ? {} : previous.caseSampleRates,
+    }))
     setPreview(null)
+    setNotice(null)
+  }
+
+  function updateCaseSampleRate(name: string, value: string) {
+    setDraft(previous => ({ ...previous, caseSampleRates: { ...previous.caseSampleRates, [name]: value } }))
     setNotice(null)
   }
 
@@ -88,27 +106,26 @@ export function useExperimentPreparation() {
 
   function previewDirectories() {
     return run('正在检查目录…', async () => {
-      setPreview(null)
-      setPreview(await invoke<DirectoryPreview>('preview_experiment', { draft }))
+      setPreview(await invoke<DirectoryPreview>('preview_experiment', { draft: { ...draft, caseSampleRates: {} } }))
     })
   }
 
   function generateDirectories() {
     return run('正在生成目录…', async () => {
-      setPreview(null)
-      const result = await invoke<GenerationResult>('generate_experiment', { draft })
+      const caseSampleRates = draft.config ? draft.caseSampleRates : {}
+      const result = await invoke<GenerationResult>('generate_experiment', { draft: { ...draft, caseSampleRates } })
       setPreview(result.preview)
+      if (draft.config) setDraft(previous => ({ ...previous, caseSampleRates: {} }))
       setActiveExperiment({ root: result.preview.root, date: result.preview.date })
       setNotice({
         tone: 'success',
         text: `新建 ${result.created} 个目录，保留 ${result.existing} 个已有目录。`
-          + (result.podSettingsCreated === null ? '' : result.podSettingsCreated
-            ? ' 已生成 PIVPOD 设置。' : ' 已沿用当天已有的 PIVPOD 设置。'),
+          + (result.podSettingsStatus ? ` ${podSettingsMessage[result.podSettingsStatus]}` : ''),
       })
     })
   }
 
-  return { draft, preview, activeExperiment, setActiveExperiment, busy, notice, desktop, update, browse, previewDirectories, generateDirectories }
+  return { draft, preview, activeExperiment, setActiveExperiment, busy, notice, desktop, update, updateCaseSampleRate, browse, previewDirectories, generateDirectories }
 }
 
 export type ExperimentPreparation = ReturnType<typeof useExperimentPreparation>

@@ -11,7 +11,8 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 use crate::experiment::{
-    directory_exists, is_link, stage_name, POD_STAGE, RESULTS_STAGE, STAGES, TECPLOT_STAGE,
+    directory_exists, is_link, pod_stage_name, stage_name, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE,
+    RESULTS_STAGE, STAGES, TECPLOT_STAGE,
 };
 
 const RAW: &str = "00_raw";
@@ -104,11 +105,10 @@ fn is_case(path: &Path, name: &str) -> bool {
     !reserved(name)
         && !name.starts_with('.')
         && (has_case_name(name)
-            || STAGES.iter().any(|(stage, aliases)| {
-                std::iter::once(stage)
-                    .chain(aliases.iter())
-                    .any(|name| fs::symlink_metadata(path.join(name)).is_ok())
-            }))
+            || STAGES.iter()
+                .flat_map(|(stage, aliases)| std::iter::once(*stage).chain(aliases.iter().copied()))
+                .chain([LEGACY_PREPROCESSED_STAGE, LEGACY_POD_STAGE])
+                .any(|stage| fs::symlink_metadata(path.join(stage)).is_ok()))
 }
 
 fn child(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -286,7 +286,7 @@ fn inspect_case(case: &Path, name: String) -> Condition {
 }
 
 fn inspect_pod(case: &Path) -> Option<PodSummary> {
-    let pod = case.join(POD_STAGE);
+    let pod = case.join(pod_stage_name(case).ok()?);
     let data = pod.join("00_data");
     if !directory_exists(&pod).ok()? || !directory_exists(&data).ok()? {
         return None;
@@ -595,10 +595,20 @@ mod tests {
 
     #[test]
     fn pod_status_requires_complete_manifest_and_modes_file() -> Result<(), Box<dyn std::error::Error>> {
+        for stage in ["04_pod", "04_POD"] {
+            verify_pod_status(stage)?;
+        }
+        Ok(())
+    }
+
+    fn verify_pod_status(stage: &str) -> Result<(), Box<dyn std::error::Error>> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-pod-status-{}", job_id()?))?;
         let name = "d090_gain_v010_r01";
         let case = fixture.0.join(name);
-        let pod = case.join(POD_STAGE);
+        let pod = case.join(stage);
+        fs::create_dir(&case)?;
+        assert!(inspect_case(&case, name.into()).pod.is_none());
+        assert_eq!(fs::read_dir(&case)?.count(), 0);
         let data = pod.join("00_data");
         fs::create_dir_all(&data)?;
         assert!(inspect_case(&case, name.into()).pod.is_none());
@@ -612,6 +622,15 @@ mod tests {
         assert!(empty_case(&fixture.0, name).is_err());
         fs::write(manifest, br#"{"status":"running"}"#)?;
         assert!(inspect_case(&case, name.into()).pod.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recognizes_custom_case_with_only_legacy_preprocessing() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-legacy-case-{}", job_id()?))?;
+        let case = fixture.0.join("custom");
+        fs::create_dir_all(case.join("01_preprocessed"))?;
+        assert_eq!(case_directories(&fixture.0)?, [("custom".to_owned(), case)]);
         Ok(())
     }
 }
