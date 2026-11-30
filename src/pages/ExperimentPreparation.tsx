@@ -1,4 +1,4 @@
-import { Database, Folder, FolderOpen, FolderTree, Info, Plus } from 'lucide-react'
+import { Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
 import type { ExperimentPreparation } from './useExperimentPreparation'
 import '../styles/experiment.css'
@@ -44,8 +44,11 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
           </fieldset>
           <label className="toggle wide">
             <input type="checkbox" checked={draft.config} onChange={event => update('config', event.target.checked)} />
-            创建当天公用 00_config 目录
+            创建当天公用设置目录及 PIVPOD 设置
           </label>
+          {draft.config && <Field label="PIV 速度场采样率 (Hz)" type="number" step="any"
+            placeholder="可留空，按帧序绘图" title="相邻 DAT 速度场的采样频率"
+            value={draft.velocitySampleRateHz} onChange={event => update('velocitySampleRateHz', event.target.value)} />}
         </fieldset>
       </Panel>
 
@@ -56,7 +59,10 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
             <details open key={preview.root}>
               <summary className="experiment-tree-root" title={preview.root}><FolderOpen size={16} aria-hidden="true" />{preview.date}</summary>
               <ul>
-                {preview.shared.map(folder => <li key={folder}><Folder size={15} aria-hidden="true" />{folder}</li>)}
+                {preview.shared.map(folder => folder === '00_config' ? <li key={folder}><details open>
+                  <summary><Folder size={15} aria-hidden="true" />{folder}</summary>
+                  <ul><li><FileText size={15} aria-hidden="true" />pivpod.json</li></ul>
+                </details></li> : <li key={folder}><Folder size={15} aria-hidden="true" />{folder}</li>)}
                 {preview.cases.map(entry => <li key={entry.name}><details>
                   <summary><Folder size={15} aria-hidden="true" />{entry.name}</summary>
                   <ul>{entry.stages.map(stage => <li key={stage}><Folder size={15} aria-hidden="true" />{stage}</li>)}</ul>

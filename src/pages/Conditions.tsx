@@ -46,7 +46,11 @@ function compareConditions(left: Condition, right: Condition, column: SortColumn
 }
 
 function Status({ row }: { row: Condition }) {
-  return <span className="case-status" data-stage={row.status} title={row.problem ?? undefined}>{conditionStates[row.status]}</span>
+  const podDetails = row.pod && `${row.pod.frames.toLocaleString()} 帧 · ${row.pod.modes.toLocaleString()} 阶模态`
+  return <div className="case-statuses">
+    <span className="case-status" data-stage={row.status} title={row.problem ?? undefined}>{conditionStates[row.status]}</span>
+    {row.pod && <span className="case-status" data-stage="rendered" title={podDetails || undefined}>POD 已完成</span>}
+  </div>
 }
 
 function CaseFrame({ root, name, sample }: { root: string; name: string; sample: string }) {
