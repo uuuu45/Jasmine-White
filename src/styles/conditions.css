@@ -17,6 +17,7 @@
   text-align: left;
 }
 .case-name:hover { text-decoration: underline; text-underline-offset: 3px; }
+.case-statuses { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .case-status {
   padding: 2px 7px;
   border: 1px solid color-mix(in srgb, currentColor 38%, var(--panel));

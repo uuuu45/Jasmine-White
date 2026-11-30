@@ -18,6 +18,7 @@ export interface Condition {
   frames: number
   dat: number
   png: number
+  pod: { frames: number; modes: number } | null
   formats: string[]
   sample: string | null
   modified: number | null

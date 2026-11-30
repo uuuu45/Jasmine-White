@@ -11,7 +11,7 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 use crate::experiment::{
-    directory_exists, is_link, stage_name, RESULTS_STAGE, STAGES, TECPLOT_STAGE,
+    directory_exists, is_link, stage_name, POD_STAGE, RESULTS_STAGE, STAGES, TECPLOT_STAGE,
 };
 
 const RAW: &str = "00_raw";
@@ -25,11 +25,28 @@ struct Condition {
     frames: usize,
     dat: usize,
     png: usize,
+    pod: Option<PodSummary>,
     formats: BTreeSet<String>,
     sample: Option<String>,
     modified: Option<u64>,
     status: &'static str,
     problem: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PodSummary {
+    frames: usize,
+    modes: usize,
+}
+
+#[derive(Deserialize)]
+struct PodManifest {
+    schema_version: u32,
+    algorithm: String,
+    status: String,
+    frame_count: usize,
+    modes_kept: usize,
 }
 
 #[derive(Serialize)]
@@ -209,6 +226,7 @@ fn inspect_case(case: &Path, name: String) -> Condition {
         frames: 0,
         dat: 0,
         png: 0,
+        pod: inspect_pod(case),
         formats: BTreeSet::new(),
         sample: None,
         modified: fs::metadata(case)
@@ -265,6 +283,29 @@ fn inspect_case(case: &Path, name: String) -> Condition {
         _ => "insufficient",
     };
     row
+}
+
+fn inspect_pod(case: &Path) -> Option<PodSummary> {
+    let pod = case.join(POD_STAGE);
+    let data = pod.join("00_data");
+    if !directory_exists(&pod).ok()? || !directory_exists(&data).ok()? {
+        return None;
+    }
+    let manifest_path = pod.join("run_info.json");
+    for path in [&manifest_path, &data.join("POD_modes.mat")] {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() || is_link(&metadata) || metadata.len() == 0 {
+            return None;
+        }
+    }
+    let run: PodManifest = serde_json::from_slice(&fs::read(manifest_path).ok()?).ok()?;
+    (run.schema_version == 1
+        && run.algorithm == "piv_velocity_vector_snapshot_pod"
+        && run.status == "completed"
+        && run.frame_count >= 2
+        && run.modes_kept > 0
+        && run.modes_kept <= run.frame_count)
+        .then_some(PodSummary { frames: run.frame_count, modes: run.modes_kept })
 }
 
 pub(crate) fn case_directories(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
@@ -545,4 +586,32 @@ pub async fn plan_empty_case_cleanup(
 #[tauri::command]
 pub async fn remove_empty_cases(plan: CleanupPlan) -> Result<CleanupResult, String> {
     blocking(move || execute_cleanup(plan)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pivlab::{job_id, JobDirectory};
+
+    #[test]
+    fn pod_status_requires_complete_manifest_and_modes_file() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-pod-status-{}", job_id()?))?;
+        let name = "d090_gain_v010_r01";
+        let case = fixture.0.join(name);
+        let pod = case.join(POD_STAGE);
+        let data = pod.join("00_data");
+        fs::create_dir_all(&data)?;
+        assert!(inspect_case(&case, name.into()).pod.is_none());
+        assert!(empty_case(&fixture.0, name).is_ok());
+        let manifest = pod.join("run_info.json");
+        fs::write(&manifest, br#"{"schema_version":1,"algorithm":"piv_velocity_vector_snapshot_pod","status":"completed","frame_count":5,"modes_kept":2}"#)?;
+        assert!(inspect_case(&case, name.into()).pod.is_none());
+        fs::write(data.join("POD_modes.mat"), b"modes")?;
+        let summary = inspect_case(&case, name.into()).pod.unwrap();
+        assert_eq!((summary.frames, summary.modes), (5, 2));
+        assert!(empty_case(&fixture.0, name).is_err());
+        fs::write(manifest, br#"{"status":"running"}"#)?;
+        assert!(inspect_case(&case, name.into()).pod.is_none());
+        Ok(())
+    }
 }

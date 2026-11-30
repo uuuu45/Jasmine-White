@@ -12,6 +12,7 @@ interface Draft {
   gain: boolean
   nogain: boolean
   config: boolean
+  velocitySampleRateHz: string
 }
 
 export interface ActiveExperiment {
@@ -30,6 +31,7 @@ interface GenerationResult {
   preview: DirectoryPreview
   created: number
   existing: number
+  podSettingsCreated: boolean | null
 }
 
 function makeDraft(): Draft {
@@ -46,6 +48,7 @@ function makeDraft(): Draft {
     gain: true,
     nogain: true,
     config: true,
+    velocitySampleRateHz: '',
   }
 }
 
@@ -98,7 +101,9 @@ export function useExperimentPreparation() {
       setActiveExperiment({ root: result.preview.root, date: result.preview.date })
       setNotice({
         tone: 'success',
-        text: `新建 ${result.created} 个目录，保留 ${result.existing} 个已有目录。`,
+        text: `新建 ${result.created} 个目录，保留 ${result.existing} 个已有目录。`
+          + (result.podSettingsCreated === null ? '' : result.podSettingsCreated
+            ? ' 已生成 PIVPOD 设置。' : ' 已沿用当天已有的 PIVPOD 设置。'),
       })
     })
   }

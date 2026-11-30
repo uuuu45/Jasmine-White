@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs, io::{self, Write},
     path::{Path, PathBuf},
 };
 use tauri::WebviewWindow;
@@ -11,6 +11,7 @@ const MAX_CASES: u64 = 20_000;
 // Keep canonical names and aliases aligned with Gradio's directory_layout.json.
 pub(crate) const TECPLOT_STAGE: (&str, &[&str]) = ("02_tecplot", &["002_TECPLOT"]);
 pub(crate) const RESULTS_STAGE: (&str, &[&str]) = ("03_result", &["003_result", "003_results"]);
+pub(crate) const POD_STAGE: &str = "04_POD";
 pub(crate) const PREPROCESSED_STAGE: (&str, &[&str]) = ("01_preprocessed", &[]);
 pub(crate) const STAGES: &[(&str, &[&str])] = &[
     ("00_raw", &[]),
@@ -18,6 +19,7 @@ pub(crate) const STAGES: &[(&str, &[&str])] = &[
     PREPROCESSED_STAGE,
     TECPLOT_STAGE,
     RESULTS_STAGE,
+    (POD_STAGE, &[]),
 ];
 
 #[derive(Deserialize)]
@@ -33,6 +35,8 @@ pub struct ExperimentDraft {
     gain: bool,
     nogain: bool,
     config: bool,
+    #[serde(default)]
+    velocity_sample_rate_hz: String,
 }
 
 #[derive(Serialize)]
@@ -59,12 +63,22 @@ pub struct GenerationResult {
     preview: DirectoryPreview,
     created: usize,
     existing: usize,
+    pod_settings_created: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PodSettings {
+    schema_version: u8,
+    velocity_sample_rate_hz: Option<f64>,
+    case_settings: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 struct Plan {
     parent: PathBuf,
     preview: DirectoryPreview,
     paths: Vec<PathBuf>,
+    pod_settings: Option<PodSettings>,
 }
 
 fn number(value: &str, label: &str) -> Result<u64, String> {
@@ -141,6 +155,18 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     let maximum = number(&draft.maximum, "最大功率")?;
     let step = number(&draft.step, "功率步长")?;
     let repeats = number(&draft.repeats, "每工况组数")?;
+    let pod_settings = if draft.config {
+        let input = draft.velocity_sample_rate_hz.trim();
+        let velocity_sample_rate_hz = if input.is_empty() {
+            None
+        } else {
+            Some(input.parse::<f64>().ok().filter(|rate| rate.is_finite() && *rate > 0.0)
+                .ok_or("PIV 速度场采样率须为有限正数，或留空。")?)
+        };
+        Some(PodSettings { schema_version: 1, velocity_sample_rate_hz, case_settings: Default::default() })
+    } else {
+        None
+    };
 
     if angle > 360 {
         return Err("角度需要在 0～360 之间。".into());
@@ -231,6 +257,7 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
         parent,
         preview,
         paths,
+        pod_settings,
     })
 }
 
@@ -274,6 +301,7 @@ fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
         parent,
         preview,
         paths,
+        pod_settings,
     } = build_plan(draft)?;
     let mut created = 0;
     let mut existing = 0;
@@ -289,11 +317,43 @@ fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
             Err(error) => return Err(error),
         }
     }
+    let pod_settings_created = pod_settings
+        .map(|settings| write_pod_settings(&parent.join(&preview.date).join("00_config"), &settings))
+        .transpose()?;
     Ok(GenerationResult {
         preview,
         created,
         existing,
+        pod_settings_created,
     })
+}
+
+fn write_pod_settings(folder: &Path, settings: &PodSettings) -> Result<bool, String> {
+    require_directory(folder)?;
+    let target = folder.join("pivpod.json");
+    let existing = || match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(true),
+        Ok(_) => Err(format!("PIVPOD 设置路径被目录或链接占用：{}", target.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("无法检查 {}：{error}", target.display())),
+    };
+    if existing()? {
+        return Ok(false);
+    }
+    let temporary = folder.join(format!(".pivpod-{:016x}.tmp", fastrand::u64(..)));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
+        .map_err(|error| format!("无法创建 {}：{error}", temporary.display()))?;
+    let write_result = serde_json::to_vec_pretty(settings)
+        .map_err(io::Error::other)
+        .and_then(|content| file.write_all(&content).and_then(|()| file.write_all(b"\n")));
+    drop(file);
+    let published = write_result.and_then(|()| publish_export(&temporary, &target));
+    let _ = fs::remove_file(&temporary);
+    match published {
+        Ok(()) => Ok(true),
+        Err(_) if existing()? => Ok(false),
+        Err(error) => Err(format!("无法保存 {}：{error}", target.display())),
+    }
 }
 
 #[tauri::command]
@@ -368,5 +428,46 @@ pub(crate) fn publish_export(source: &Path, target: &Path) -> std::io::Result<()
         } else {
             fs::rename(source, target)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pivlab::{job_id, JobDirectory};
+
+    #[test]
+    fn prepares_pod_stage_and_preserves_existing_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-pod-{}", job_id()?))?;
+        let draft = |rate: &str, config: bool| ExperimentDraft {
+            parent: fixture.0.display().to_string(),
+            date: "261130".into(), angle: "90".into(),
+            start: "10".into(), maximum: "10".into(), step: "10".into(), repeats: "1".into(),
+            gain: true, nogain: false, config, velocity_sample_rate_hz: rate.into(),
+        };
+        let root = fixture.0.join("261130");
+        assert!(build_plan(draft("0", true)).is_err());
+        assert!(build_plan(draft("inf", true)).is_err());
+        let preview = build_plan(draft("125.5", true))?.preview;
+        assert!(preview.cases[0].stages.iter().any(|stage| stage == POD_STAGE));
+        assert!(!root.exists());
+        let created = generate(draft("125.5", true))?;
+        assert_eq!(created.pod_settings_created, Some(true));
+        assert!(root.join("d090_gain_v010_r01").join(POD_STAGE).is_dir());
+        let settings_path = root.join("00_config/pivpod.json");
+        let original = fs::read(&settings_path)?;
+        let settings: serde_json::Value = serde_json::from_slice(&original)?;
+        assert_eq!(settings, serde_json::json!({
+            "schemaVersion": 1, "velocitySampleRateHz": 125.5, "caseSettings": {}
+        }));
+        let repeated = generate(draft("200", true))?;
+        assert_eq!(repeated.pod_settings_created, Some(false));
+        assert_eq!(repeated.created, 0);
+        assert_eq!(fs::read(&settings_path)?, original);
+        fs::remove_file(settings_path)?;
+        fs::remove_dir(root.join("00_config"))?;
+        assert_eq!(generate(draft("", false))?.pod_settings_created, None);
+        assert!(!root.join("00_config").exists());
+        Ok(())
     }
 }
