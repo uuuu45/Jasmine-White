@@ -40,15 +40,16 @@
 }
 
 .panel.piv-run-settings {
-  display: grid;
-  grid-template-columns: minmax(120px, .8fr) minmax(0, 2fr) max-content;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 8px 16px;
   min-height: 61px;
   padding: 7px 16px;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
 }
 
+.piv-run-settings-heading { flex: none; min-inline-size: 120px; }
 .piv-run-settings-heading h2, .piv-run-flow h2 { font-size: 15px; font-weight: 650; }
 
 .piv-run-settings-heading > span {
@@ -62,15 +63,22 @@
 
 .piv-run-engines {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: none;
+  grid-template-columns: repeat(2, max-content);
   padding-block: 1px;
 }
 
-.piv-run-engines > div { min-width: 0; padding-inline: 14px 10px; border-left: 1px solid var(--line); }
+.piv-run-engines > div { padding-inline: 14px 10px; border-left: 1px solid var(--line); }
 .piv-run-engines dt { color: var(--muted); font-size: 12px; }
-.piv-run-engines dd { font-weight: 650; overflow-wrap: anywhere; }
+.piv-run-engines dd { font-weight: 650; }
 
-.piv-run-limits { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px 16px; }
+.piv-run-limits {
+  display: flex;
+  flex: 1 1 max-content;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+  gap: 8px 16px;
+}
 
 .field.piv-run-limit {
   grid-template-columns: auto 67px;
@@ -365,8 +373,6 @@
 
 @media (max-width: 950px) {
   .piv-run-layout { grid-template-columns: minmax(0, 1fr); }
-  .panel.piv-run-settings { grid-template-columns: minmax(100px, .72fr) minmax(0, 1.8fr); column-gap: 9px; }
-  .piv-run-limits { grid-column: 1 / -1; justify-content: flex-start; }
   .piv-run-flowline { grid-template-columns: minmax(110px, .7fr) auto minmax(0, 1.8fr) auto minmax(0, 1.6fr); gap: 8px; }
 }
 
@@ -375,9 +381,6 @@
   .piv-run-metrics .metric { min-height: 63px; gap: 9px; }
   .piv-run-metrics .metric > svg { width: 24px; height: 24px; }
   .piv-run-metrics .metric strong { font-size: 24px; }
-  .panel.piv-run-settings { grid-template-columns: minmax(0, 1fr) auto; gap: 9px; }
-  .piv-run-engines { grid-column: 1 / -1; grid-row: 2; padding-top: 7px; border-top: 1px solid var(--line); }
-  .piv-run-engines > div:first-child { padding-left: 0; border-left: 0; }
   .piv-run-flowline { grid-template-columns: minmax(0, 1fr); }
   .piv-run-flowline > .piv-run-connector { transform: rotate(90deg); }
   .piv-run-flowline > .piv-run-connector:first-of-type { display: none; }
