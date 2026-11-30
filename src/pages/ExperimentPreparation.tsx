@@ -1,4 +1,5 @@
-import { Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus } from 'lucide-react'
+import { useState } from 'react'
+import { ChevronLeft, ChevronRight, Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
 import type { ExperimentPreparation } from './useExperimentPreparation'
 import '../styles/experiment.css'
@@ -11,8 +12,48 @@ const numericFields = [
   ['repeats', '每工况组数', 1, 999],
 ] as const
 
+const ratesPerPage = 8
+
+function CaseSampleRates({ preview, edits, disabled, onChange }: {
+  preview: NonNullable<ExperimentPreparation['preview']>
+  edits: Record<string, string>
+  disabled: boolean
+  onChange: (name: string, value: string) => void
+}) {
+  const [pageIndex, setPageIndex] = useState(0)
+  const pages = Math.ceil(preview.caseNames.length / ratesPerPage)
+  const page = Math.min(pageIndex, pages - 1)
+  const names = preview.caseNames.slice(page * ratesPerPage, (page + 1) * ratesPerPage)
+
+  return <fieldset className="experiment-rates" disabled={disabled} aria-describedby="experiment-rate-hint">
+    <legend>工况采样率</legend>
+    <p id="experiment-rate-hint" className="experiment-rate-hint">填写相邻 DAT 速度场的采样率。留空时按帧序绘图。</p>
+    <div className="table-wrap">
+      <table aria-label="各工况的采样率">
+        <thead><tr><th scope="col">工况目录名</th><th scope="col" className="experiment-rate-value">采样率 (Hz)</th></tr></thead>
+        <tbody>{names.map(name => <tr key={name}>
+          <td>{name}</td>
+          <td><input type="text" inputMode="decimal" aria-label={`${name} 的采样率 (Hz)`}
+            value={edits[name] ?? preview.caseSampleRates[name]?.toString() ?? ''}
+            onChange={event => onChange(name, event.target.value)} /></td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    {pages > 1 && <div className="row experiment-rate-pagination">
+      <button className="button" type="button" aria-label="采样率上一页" disabled={page === 0}
+        onClick={() => setPageIndex(page - 1)}><ChevronLeft size={16} aria-hidden="true" /></button>
+      <small aria-live="polite">{page + 1} / {pages}</small>
+      <button className="button" type="button" aria-label="采样率下一页" disabled={page + 1 === pages}
+        onClick={() => setPageIndex(page + 1)}><ChevronRight size={16} aria-hidden="true" /></button>
+    </div>}
+  </fieldset>
+}
+
 export function Experiment({ model }: { model: ExperimentPreparation }) {
-  const { draft, preview, activeExperiment, busy, notice, desktop, update, browse, previewDirectories, generateDirectories } = model
+  const {
+    draft, preview, activeExperiment, busy, notice, desktop, update, updateCaseSampleRate,
+    browse, previewDirectories, generateDirectories,
+  } = model
 
   return <>
     <div className="context experiment-context">
@@ -46,10 +87,10 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
             <input type="checkbox" checked={draft.config} onChange={event => update('config', event.target.checked)} />
             创建当天公用设置目录及 PIVPOD 设置
           </label>
-          {draft.config && <Field label="PIV 速度场采样率 (Hz)" type="number" step="any"
-            placeholder="可留空，按帧序绘图" title="相邻 DAT 速度场的采样频率"
-            value={draft.velocitySampleRateHz} onChange={event => update('velocitySampleRateHz', event.target.value)} />}
         </fieldset>
+        {draft.config && (preview ? <CaseSampleRates key={preview.root} preview={preview} edits={draft.caseSampleRates}
+          disabled={Boolean(busy)} onChange={updateCaseSampleRate} />
+          : <p className="experiment-rate-hint experiment-rate-intro">预览后可逐工况填写 DAT 速度场采样率。</p>)}
       </Panel>
 
       <Panel title="目录结构预览" icon={FolderTree} className="tree-panel">

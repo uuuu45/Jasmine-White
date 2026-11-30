@@ -24,6 +24,28 @@
 }
 .experiment-notice.error { border-inline-start-color: var(--danger); }
 
+.experiment-rates {
+  min-inline-size: 0;
+  margin: 18px 0 0;
+  padding: 0;
+  border: 0;
+}
+.experiment-rates legend {
+  width: 100%;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+  font-weight: 650;
+}
+.experiment-rate-hint { margin: 5px 0 10px; color: var(--muted); font-size: 12px; }
+.experiment-rate-intro { margin: 8px 0 0; }
+.experiment-rates table { table-layout: fixed; }
+.experiment-rate-value { width: clamp(104px, 37%, 152px); }
+.experiment-rates td { padding: 4px 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.experiment-rates tr:last-child td { border-bottom: 0; }
+.experiment-rates input[type='text'] { min-height: 30px; padding: 4px 8px; }
+.experiment-rate-pagination { justify-content: flex-end; margin-top: 8px; }
+.experiment-rate-pagination .button { padding-inline: 9px; }
+
 .tree-count {
   margin: 0 0 10px;
   color: var(--muted);

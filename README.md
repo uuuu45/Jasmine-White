@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.14.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.14.1`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -22,9 +22,9 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 
 ## 与 PIVPOD 联动
 
-「实验准备」在每个工况中预留 `04_POD`。勾选公用设置时创建 `实验日期/00_config/pivpod.json`，其中的 `velocitySampleRateHz` 是相邻 DAT 速度场的采样频率。留空会保存 `null`，PIVPOD 的时间系数页按帧序显示。重复生成同一天的目录时保留已有设置。
+「实验准备」按 `00_raw`、`01_pivlab`、`02_tecplot`、`03_result`、`04_pod` 生成工况一级目录。首次保存预处理图像时，在 PIVlab 阶段内创建 `preprocessed` 子目录。已有的 `01_preprocessed` 和 `04_POD` 仍可读取。
 
-一天内不同工况使用不同频率时，可在该文件的 `caseSettings` 中按工况目录名填写，例如 `"d090_gain_v010_r01": {"velocitySampleRateHz": 125}`。PIVPOD 选中该工况时会优先读取它的设置。
+勾选公用设置并预览目录后，可以逐工况填写相邻 DAT 速度场的采样频率。点击生成时将修改的行写入 `实验日期/00_config/pivpod.json` 的 `caseSettings`。例如 `"d090_gain_v010_r01": {"velocitySampleRateHz": 125}`。未填的工况按帧序绘图，清空已有值后重新生成可删除该工况的采样率。PIVPOD v0.2.1 只读取工况自身的设置。
 
 在 PIVPOD 选择同一个工况可读取最新已发布的 PIVlab DAT。完成计算后回到「工况管理」刷新，工况状态显示「POD 已完成」，悬停可查看帧数与保留模态数。
 
@@ -51,7 +51,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 
 | 产物 | 保存位置和文件名 |
 | --- | --- |
-| MATLAB 预处理图像 | `01_preprocessed/matlab/frames/00000001.png` 等。`matlab/` 同时保存可供矢量计算复用的原精度像素和背景。 |
+| MATLAB 预处理图像 | `01_pivlab/preprocessed/matlab/frames/00000001.png` 等。`matlab/` 同时保存可供矢量计算复用的原精度像素和背景。兼容旧工况的 `01_preprocessed`。 |
 | MATLAB / Python 矢量 DAT | 工况 `02_tecplot/` 或其批次子目录下的 `PIVlab_0001.dat`、`PIVlab_0002.dat` 等。 |
 | MATLAB 打点预览 DAT | 工况 `01_pivlab/tecplot_preview/` 的预览批次，用于 Tecplot 配置页。 |
 | MATLAB / PIVlab Session | `01_pivlab/session/<批次ID>/01_fft_session.mat` 与 `02_image_validation_session.mat`。 |
