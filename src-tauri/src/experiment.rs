@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -25,11 +25,12 @@ pub(crate) const STAGES: &[(&str, &[&str])] = &[
     (POD_STAGE, &[]),
 ];
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExperimentDraft {
     parent: String,
     date: String,
+    custom: Option<CustomLayout>,
     angle: String,
     start: String,
     maximum: String,
@@ -38,8 +39,14 @@ pub struct ExperimentDraft {
     gain: bool,
     nogain: bool,
     config: bool,
-    #[serde(default)]
     case_sample_rates: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomLayout {
+    name: String,
+    case_names: String,
 }
 
 #[derive(Serialize)]
@@ -202,9 +209,7 @@ pub(crate) fn pod_stage_name(case: &Path) -> Result<String, String> {
     Ok(existing.unwrap_or_else(|| POD_STAGE.to_owned()))
 }
 
-fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
-    let date = draft.date.trim();
-    validate_date(date)?;
+fn parameterized_case_names(draft: &ExperimentDraft) -> Result<Vec<String>, String> {
     let angle = number(&draft.angle, "角度")?;
     let start = number(&draft.start, "起始功率")?;
     let maximum = number(&draft.maximum, "最大功率")?;
@@ -235,7 +240,75 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     if case_count > MAX_CASES {
         return Err("一次最多生成 20000 组，请缩小范围。".into());
     }
+    let mut names = Vec::with_capacity(case_count as usize);
+    for mode in modes {
+        for step_index in 0..=steps {
+            let power = start + step_index * step;
+            for run in 1..=repeats {
+                names.push(format!("d{angle:03}_{mode}_v{power:03}_r{run:02}"));
+            }
+        }
+    }
+    Ok(names)
+}
 
+pub(crate) fn is_shared_experiment_folder(name: &str) -> bool {
+    ["00_config", "01_raw_videos", "02_tecplot_videos", "03_preprocessed_videos", "05_archive"]
+        .iter().any(|folder| name.eq_ignore_ascii_case(folder))
+}
+
+fn valid_custom_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.')
+        || name.encode_utf16().count() > 255
+        || name.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return false;
+    }
+    !stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+fn custom_case_names(layout: &CustomLayout) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, line) in layout.case_names.lines().enumerate() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !valid_custom_name(name) || is_shared_experiment_folder(name) {
+            return Err(format!("第 {} 行工况名称无效或为系统保留名称：{name}", index + 1));
+        }
+        if !seen.insert(name.to_uppercase()) {
+            return Err(format!("第 {} 行工况名称重复：{name}", index + 1));
+        }
+        if names.len() >= MAX_CASES as usize {
+            return Err("一次最多生成 20000 组，请缩小范围。".into());
+        }
+        names.push(name.to_owned());
+    }
+    if names.is_empty() {
+        return Err("请至少填写一个工况名称。".into());
+    }
+    Ok(names)
+}
+
+fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
+    let (experiment_name, mut case_names) = if let Some(custom) = &draft.custom {
+        let name = custom.name.trim();
+        if !valid_custom_name(name) {
+            return Err("请填写有效的 Windows 实验目录名，不能包含路径分隔符或系统保留名称。".into());
+        }
+        (name, custom_case_names(custom)?)
+    } else {
+        let date = draft.date.trim();
+        validate_date(date)?;
+        (date, parameterized_case_names(&draft)?)
+    };
     let input = draft.parent.trim().trim_matches('"').trim();
     if input.is_empty() {
         return Err("请选择或填写实验父目录。".into());
@@ -250,7 +323,7 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
         return Err("请选择一个已存在的实验父目录。".into());
     }
 
-    let root = parent.join(date);
+    let root = parent.join(experiment_name);
     directory_exists(&root)?;
     let mut paths = vec![root.clone()];
     let mut shared = Vec::new();
@@ -265,38 +338,46 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     }
 
     let mut cases = Vec::new();
-    let mut case_names = Vec::new();
     let mut case_rate_changes = BTreeMap::new();
-    for mode in modes {
-        for step_index in 0..=steps {
-            let power = start + step_index * step;
-            for run in 1..=repeats {
-                let name = format!("d{angle:03}_{mode}_v{power:03}_r{run:02}");
-                if draft.config {
-                    if let Some(input) = draft.case_sample_rates.get(&name) {
-                        case_rate_changes.insert(name.clone(), parse_case_rate(&name, input)?);
-                    }
-                }
-                let case = root.join(&name);
-                directory_exists(&case)?;
-                paths.push(case.clone());
-                let mut stages = Vec::new();
-                for &(canonical, aliases) in STAGES {
-                    let stage = if canonical == POD_STAGE {
-                        pod_stage_name(&case)?
-                    } else {
-                        stage_name(&case, canonical, aliases)?.to_owned()
-                    };
-                    paths.push(case.join(&stage));
-                    if cases.len() < PREVIEW_LIMIT {
-                        stages.push(stage);
-                    }
-                }
-                if cases.len() < PREVIEW_LIMIT {
-                    cases.push(CasePreview { name: name.clone(), stages });
-                }
-                case_names.push(name);
+    let mut resolved_custom_names = BTreeSet::new();
+    for name in &mut case_names {
+        let mut case = root.join(&*name);
+        if directory_exists(&case)? && draft.custom.is_some() {
+            let existing = dunce::canonicalize(&case)
+                .map_err(|error| format!("无法读取工况目录 {}：{error}", case.display()))?;
+            if let Some(existing_name) = existing.file_name().and_then(|value| value.to_str()) {
+                *name = existing_name.to_owned();
+                case = root.join(&*name);
             }
+        }
+        if draft.custom.is_some() {
+            if !valid_custom_name(name) || is_shared_experiment_folder(name) {
+                return Err(format!("工况目录为系统保留或无效名称：{name}"));
+            }
+            if !resolved_custom_names.insert(name.to_uppercase()) {
+                return Err(format!("多个工况名称指向同一目录：{name}"));
+            }
+        }
+        if draft.config {
+            if let Some(input) = draft.case_sample_rates.get(name) {
+                case_rate_changes.insert(name.clone(), parse_case_rate(name, input)?);
+            }
+        }
+        paths.push(case.clone());
+        let mut stages = Vec::new();
+        for &(canonical, aliases) in STAGES {
+            let stage = if canonical == POD_STAGE {
+                pod_stage_name(&case)?
+            } else {
+                stage_name(&case, canonical, aliases)?.to_owned()
+            };
+            paths.push(case.join(&stage));
+            if cases.len() < PREVIEW_LIMIT {
+                stages.push(stage);
+            }
+        }
+        if cases.len() < PREVIEW_LIMIT {
+            cases.push(CasePreview { name: name.clone(), stages });
         }
     }
 
@@ -309,12 +390,12 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     };
     let preview = DirectoryPreview {
         root: root.display().to_string(),
-        date: date.to_owned(),
+        date: experiment_name.to_owned(),
         shared,
         cases,
+        case_count: case_names.len() as u64,
         case_names,
         case_sample_rates,
-        case_count,
         directory_count: paths.len(),
     };
     Ok(Plan {
@@ -613,6 +694,38 @@ mod tests {
     use crate::pivlab::{job_id, JobDirectory};
 
     #[test]
+    fn custom_layout_previews_and_generates_without_rule_parameters() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-custom-{}", job_id()?))?;
+        let root = fixture.0.join("射流实验 A");
+        let draft = |case_names: &str| serde_json::from_value::<ExperimentDraft>(serde_json::json!({
+            "parent": fixture.0, "config": true,
+            "custom": {"name": "射流实验 A", "caseNames": case_names},
+            "caseSampleRates": {"对照组": "125.5"}
+        }));
+        for invalid in ["", "A\na", "../对照组", "A/B", "A\\B", "A:stream", "CON.txt", "COM¹", "形状.", "00_CONFIG", ".hidden"] {
+            assert!(build_plan(draft(invalid)?).is_err(), "{invalid:?}");
+        }
+        let cases = " 对照组\r\n\r\n喷流 02\r\n";
+        let plan = build_plan(draft(cases)?)?;
+        assert_eq!(plan.preview.date, "射流实验 A");
+        assert_eq!(plan.preview.case_names, ["对照组", "喷流 02"]);
+        assert!(!root.exists());
+
+        let result = generate(draft(cases)?)?;
+        assert_eq!(result.preview.case_sample_rates.get("对照组"), Some(&125.5));
+        for name in ["对照组", "喷流 02"] {
+            for &(stage, _) in STAGES {
+                assert!(root.join(name).join(stage).is_dir());
+            }
+        }
+        assert_eq!(crate::conditions::case_directories(&root)?.len(), 2);
+        fs::write(root.join("对照组/00_raw/sample.tif"), b"keep")?;
+        assert_eq!(generate(draft(cases)?)?.created, 0);
+        assert_eq!(fs::read(root.join("对照组/00_raw/sample.tif"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
     fn prepares_lowercase_stages_and_edits_only_named_case_rates() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-pod-{}", job_id()?))?;
         let first = "d090_gain_v010_r01";
@@ -620,6 +733,7 @@ mod tests {
         let last = "d090_gain_v010_r16";
         let draft = |rates: &[(&str, &str)]| ExperimentDraft {
             parent: fixture.0.display().to_string(),
+            custom: None,
             date: "261130".into(), angle: "90".into(),
             start: "10".into(), maximum: "10".into(), step: "10".into(), repeats: "16".into(),
             gain: true, nogain: false, config: true,
