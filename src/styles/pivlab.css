@@ -134,6 +134,23 @@
 .mask-viewport[data-tool="edit"] { cursor: default; }
 .mask-viewport[data-tool="pan"] { cursor: grab; }
 .mask-viewport[data-tool="pan"]:active { cursor: grabbing; }
+
+.mask-assignment-list {
+  display: grid;
+  gap: 4px;
+  max-block-size: min(340px, 48vh);
+  overflow: auto;
+}
+.mask-assignment-list > label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+}
+.mask-assignment-list > label[data-eligible="false"] { opacity: .52; }
+.mask-assignment-list span { overflow-wrap: anywhere; }
+.mask-assignment-list small { color: var(--muted); }
 .mask-shape polygon, .mask-draft polyline, .mask-roi rect, .mask-shape circle, .mask-draft circle, .mask-shape line {
   vector-effect: non-scaling-stroke;
 }

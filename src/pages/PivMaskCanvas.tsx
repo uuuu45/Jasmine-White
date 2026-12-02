@@ -48,6 +48,8 @@ const toolbar = [
   ['roi', Scan], ['mask', Pentagon], ['edit', SquarePen], ['pan', MousePointer2],
 ] as const
 const points = (positions: Point[]) => positions.map(p => p.join(',')).join(' ')
+const margin = 16
+const samePoint = (a: Point, b: Point) => Math.hypot(a[0]-b[0], a[1]-b[1]) <= 1e-9
 const handleDirections: Point[] = [[-1,-1],[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0]]
 const handleCursors = ['nwse-resize','ns-resize','nesw-resize','ew-resize','nwse-resize','ns-resize','nesw-resize','ew-resize']
 const handles = (r: Rectangle): Point[] => {
@@ -63,6 +65,7 @@ export function PivMaskCanvas(props: CanvasProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const surface = useRef<SVGSVGElement>(null)
   const gesture = useRef<Drag | undefined>(undefined)
+  const addedMaskPoint = useRef(false)
   const space = useRef(false)
   const [dimensions, setDimensions] = useState<Point>([1,1])
   const [pan, setPan] = useState<Point>([0,0])
@@ -71,7 +74,8 @@ export function PivMaskCanvas(props: CanvasProps) {
   const [temporary, setTemporary] = useState<Geometry>()
   const [menu, setMenu] = useState<Point>()
   const rendered = temporary ?? geometry
-  const fit = image && display.fit ? Math.min(dimensions[0] / image.width, dimensions[1] / image.height) : 1
+  const fit = image && display.fit ? Math.min(Math.max(1, dimensions[0] - 2 * margin) / image.width,
+    Math.max(1, dimensions[1] - 2 * margin) / image.height) : 1
   const scale = (fit || 1) * zoom
   const x = image ? (dimensions[0] - image.width * scale) / 2 + pan[0] : 0
   const y = image ? (dimensions[1] - image.height * scale) / 2 + pan[1] : 0
@@ -144,6 +148,7 @@ export function PivMaskCanvas(props: CanvasProps) {
 
   function pointerDown(event: PointerEvent<SVGSVGElement>) {
     setMenu(undefined)
+    addedMaskPoint.current = false
     event.currentTarget.focus()
     const point = origin(event)
     const capture = (drag: Drag) => {
@@ -174,13 +179,17 @@ export function PivMaskCanvas(props: CanvasProps) {
         return
       }
     }
-    if (!inside(point)) return
     const p = clamp(point)
     if (tool === 'mask') {
-      const first = props.draft.at(-1)
-      if (props.draft.length < 5000) props.setDraft([...props.draft, event.shiftKey && first ? constrain(first,p) : p])
+      const [first] = props.draft
+      const previous = props.draft.at(-1)
+      const vertex = clamp(event.shiftKey && previous ? constrain(previous, point) : point)
+      if (props.draft.length < 5000 && (!previous || !samePoint(previous, vertex)) && (!first || !samePoint(first, vertex))) {
+        props.setDraft([...props.draft, vertex])
+        addedMaskPoint.current = true
+      }
     } else if (tool === 'edit' && display.mask) {
-      const { vertex, edge } = hitGeometry(geometry.polygons, props.hidden, p, 9 / scale)
+      const { vertex, edge } = hitGeometry(geometry.polygons, props.hidden, point, 9 / scale)
       const hit = vertex ?? edge
       if (!hit) { props.select(-1); props.selectVertices([]); props.selectEdges([]); return }
       props.select(hit[0])
@@ -198,7 +207,8 @@ export function PivMaskCanvas(props: CanvasProps) {
 
   function pointerMove(event: PointerEvent<SVGSVGElement>) {
     const p = origin(event)
-    setPointer(inside(p) ? clamp(p) : undefined)
+    const project = !review && !busy && (tool === 'roi' || tool === 'mask')
+    setPointer(inside(p) || project ? clamp(p) : undefined)
     const drag = gesture.current
     if (drag?.mode === 'pan') {
       setPan([drag.origin[0] + event.clientX - drag.start[0], drag.origin[1] + event.clientY - drag.start[1]])
@@ -239,7 +249,7 @@ export function PivMaskCanvas(props: CanvasProps) {
 
   function insert(event: React.MouseEvent<SVGSVGElement>) {
     if (busy || review || !image) return
-    if (tool === 'mask') { props.finish(props.draft.slice(0,-1)); return }
+    if (tool === 'mask') { props.finish(addedMaskPoint.current ? props.draft.slice(0,-1) : props.draft); return }
     if (tool !== 'edit') return
     const bounds = event.currentTarget.getBoundingClientRect()
     const p = clamp([(event.clientX - bounds.left - x) / scale, (event.clientY - bounds.top - y) / scale])

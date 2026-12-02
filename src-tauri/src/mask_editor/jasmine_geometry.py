@@ -16,13 +16,16 @@ from piv_mask.geometry import ensure_fixed_unchanged, make_edges_collinear, make
 from piv_mask.project import export_pivlab_mat, load_project, save_project
 
 
-def apply_geometry(project, case):
+def apply_geometry(project, case, exported=None):
     editable = case / 'piv_mask_project.json'
     native = case / 'roi_mask.mat'
     with TemporaryDirectory(prefix='.jasmine-mask-', dir=case) as directory:
         stage = Path(directory)
         pending = stage / native.name
-        export_pivlab_mat(project, pending)
+        if exported is None:
+            export_pivlab_mat(project, pending)
+        else:
+            shutil.copyfile(exported, pending)
         previous = stage / editable.name
         if editable.exists():
             shutil.copy2(editable, previous)
@@ -47,17 +50,22 @@ def execute(request):
     source = Path(request['image'])
     shared = Path(request['shared'])
     shared_native = shared / 'roi_mask.mat'
-    shared_editable = shared / 'piv_mask_project.json'
-    using_shared = shared_native.is_file()
+    local_only = request.get('localOnly', False)
+    assigned = request.get('assigned', False)
+    using_shared = not local_only and shared_native.is_file()
     folder = shared if using_shared else Path(request['case'])
     editable = folder / 'piv_mask_project.json'
     native = folder / 'roi_mask.mat'
     with Image.open(source) as image:
         width, height = image.size
-    if editable.is_file():
-        project = load_project(editable)
-        if (project.width, project.height) != (width, height) and not (action == 'load' and using_shared):
+    project = load_project(editable) if editable.is_file() else None
+    if project is not None and (project.width, project.height) != (width, height):
+        if local_only:
+            project = None
+        elif not (action == 'load' and using_shared):
             raise ValueError('工程尺寸与工况原图不同。')
+    saved = project is not None
+    if saved:
         project.image_path = str(source)
     else:
         project = Project(width, height, str(source))
@@ -66,15 +74,31 @@ def execute(request):
             x, y, w, h = legacy['rect']
             project.roi = (x - 1, y - 1, x + w - 1, y + h - 1)
     if action == 'load':
-        applied = native.is_file() and editable.is_file() and native.stat().st_mtime_ns >= editable.stat().st_mtime_ns
-        return {'geometry': geometry(project), 'saved': editable.is_file(), 'applied': applied,
-                'orphanMat': native.is_file() and not editable.is_file(),
-                'shared': using_shared, 'size': [project.width, project.height]}
+        applied = native.is_file() and saved and native.stat().st_mtime_ns >= editable.stat().st_mtime_ns
+        return {'geometry': geometry(project), 'saved': saved, 'applied': applied,
+                'orphanMat': native.is_file() and not saved,
+                'shared': using_shared, 'localOnly': local_only, 'assigned': assigned,
+                'size': [project.width, project.height]}
     data = request['data']
     project.roi = tuple(data['geometry']['roi']) if data['geometry']['roi'] is not None else None
     project.polygons = [Polygon(p['kind'], [tuple(point) for point in p['points']], p['fixed_vertices'])
                         for p in data['geometry']['polygons']]
     validate_project(project)
+    if action == 'assign':
+        applied_cases = []
+        failures = []
+        with TemporaryDirectory(prefix='.jasmine-mask-export-', dir=Path.cwd()) as directory:
+            exported = Path(directory) / 'roi_mask.mat'
+            export_pivlab_mat(project, exported)
+            project.validation_path = ''
+            for target in request['assignments']:
+                try:
+                    project.image_path = target['image']
+                    apply_geometry(project, Path(target['directory']), exported)
+                    applied_cases.append(target['name'])
+                except (OSError, ValueError) as error:
+                    failures.append({'name': target['name'], 'message': str(error)})
+        return {'appliedCases': applied_cases, 'failedCases': failures}
     if action == 'offset':
         index, edge = data['selection'][0]
         project, _ = offset_edge(project, index, edge, *data['delta'], validate=True)
@@ -107,10 +131,12 @@ def execute(request):
         preview.save(buffer, format='PNG')
         return {'url': 'data:image/png;base64,' + b64encode(buffer.getvalue()).decode('ascii')}
     if action == 'apply':
-        if using_shared and not shared_editable.is_file() and not data.get('replaceExisting'):
-            raise ValueError('已有实验共享 ROI / Mask。请确认替换后再应用。')
-        apply_geometry(project, shared)
-        using_shared = True
+        target = folder if local_only else shared
+        target_project = saved if target == folder else (target / 'piv_mask_project.json').is_file()
+        if (target / 'roi_mask.mat').is_file() and not target_project and not data.get('replaceExisting'):
+            raise ValueError('已有独立的 ROI / Mask。请确认替换后再应用。')
+        apply_geometry(project, target)
+        using_shared = not local_only
     elif action == 'save':
         save_project(project, editable)
     return {'geometry': geometry(project), 'shared': using_shared}

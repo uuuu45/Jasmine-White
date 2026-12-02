@@ -12,10 +12,14 @@ interface Session {
   saved?: Geometry
   applied?: Geometry
   shared?: boolean
+  localOnly?: boolean
+  assigned?: boolean
   orphanMat?: boolean
   size?: [number, number]
 }
-interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: boolean; shared?: boolean; orphanMat?: boolean; size?: [number, number]; url?: string }
+interface GeometryResponse { geometry: Geometry; saved?: boolean; applied?: boolean; shared?: boolean; localOnly?: boolean; assigned?: boolean; orphanMat?: boolean; size?: [number, number]; url?: string }
+interface AssignmentTarget { name: string; size: [number, number] | null; eligible: boolean }
+interface AssignmentResult { appliedCases: string[]; failedCases: { name: string; message: string }[] }
 interface ExperimentCache { revision: number; sessions: Map<string, Session> }
 type Operation = 'load' | 'validate' | 'offset' | 'align' | 'parallel' | 'collinear' | 'review' | 'save' | 'apply'
 const initial: Session = { timeline: [emptyGeometry], cursor: 0 }
@@ -60,7 +64,10 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
   const [picture, setPicture] = useState<{ file: string; image: CaseImage }>()
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [busy, setBusy] = useState<Operation>()
+  const [busy, setBusy] = useState<Operation | 'targets' | 'assign'>()
+  const [targets, setTargets] = useState<AssignmentTarget[]>()
+  const [selectedTargets, setSelectedTargets] = useState<string[]>([])
+  const assignmentDialog = useRef<HTMLDialogElement>(null)
   const inFlight = useRef(false)
   const [tool, setTool] = useState<Tool>('roi')
   const [expanded, setExpanded] = useState(false)
@@ -109,7 +116,8 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
     invoke<GeometryResponse>('edit_mask_geometry', { root, case: name, sample, action: 'load', data: null }).then(
       result => {
         if (!active) return
-        const next = { timeline: [result.geometry], cursor: 0, shared: result.shared, orphanMat: result.orphanMat, size: result.size,
+        const next = { timeline: [result.geometry], cursor: 0, shared: result.shared, localOnly: result.localOnly,
+          assigned: result.assigned, orphanMat: result.orphanMat, size: result.size,
           saved: result.saved ? result.geometry : undefined, applied: result.applied ? result.geometry : undefined }
         if (remember(next) === undefined) return
         setSession(next)
@@ -120,6 +128,9 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
     )
     return () => { active = false }
   }, [root, name, sample, unavailable, loaded, revision, remember, resetSelection])
+  useEffect(() => {
+    if (targets) assignmentDialog.current?.showModal()
+  }, [targets])
 
   function updateSession(next: Session, sharedChange = false) {
     const storedRevision = remember(next, sharedChange)
@@ -154,9 +165,10 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
         const shared = result.shared ?? session.shared
         updateSession({ ...session, saved: geometry, applied: action === 'apply' ? geometry : session.applied,
           shared, orphanMat: action === 'apply' ? false : result.orphanMat ?? session.orphanMat,
-          size: result.size ?? session.size }, action === 'apply' || shared === true)
+          size: result.size ?? session.size }, shared === true)
         if (action === 'apply') onApplied(root)
-        setNotice(action === 'apply' ? '已应用到整个实验' : shared ? '已保存实验编辑稿' : '已保存工况编辑稿')
+        setNotice(action === 'apply' ? shared ? '已应用到实验同尺寸工况' : '已应用到工况'
+          : shared ? '已保存实验编辑稿' : '已保存工况编辑稿')
       } else if (action === 'review') setReview(result.url ?? '')
       else commit(result.geometry)
       success?.()
@@ -247,9 +259,45 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
   }
   function save(action: 'save' | 'apply') {
     if (!ready || (action === 'apply' && batchBusy)) return
-    const replaceExisting = action === 'apply' && Boolean(session.shared && session.orphanMat)
-    if (replaceExisting && !window.confirm('实验已有独立的 roi_mask.mat。确认替换该实验配置？')) return
+    const replaceExisting = action === 'apply' && Boolean((session.shared || session.localOnly) && session.orphanMat)
+    if (replaceExisting && !window.confirm(`${session.shared ? '实验' : '工况'}已有独立的 roi_mask.mat。确认替换该配置？`)) return
     void perform(action, geometry, { replaceExisting })
+  }
+  async function openAssignment() {
+    if (!ready || !name || !sample || batchBusy || inFlight.current) return
+    inFlight.current = true
+    setBusy('targets'); setError('')
+    try {
+      const result = await invoke<AssignmentTarget[]>('edit_mask_geometry', {
+        root, case: name, sample, action: 'targets', data: { cases: cases.map(({ name, sample }) => ({ name, sample })) },
+      })
+      setSelectedTargets(result.some(target => target.name === name && target.eligible) ? [name] : [])
+      setTargets(result)
+    } catch (failure) { setError(String(failure)) }
+    finally { setBusy(undefined); inFlight.current = false }
+  }
+  async function assignCases() {
+    if (!name || !sample || !ready || batchBusy || inFlight.current || !selectedTargets.length) return
+    const selected = cases.filter(target => selectedTargets.includes(target.name)).map(({ name, sample }) => ({ name, sample }))
+    setTargets(undefined)
+    inFlight.current = true
+    setBusy('assign'); setError(''); setNotice('')
+    try {
+      const result = await invoke<AssignmentResult>('edit_mask_geometry', {
+        root, case: name, sample, action: 'assign', data: { geometry, cases: selected },
+      })
+      if (result.appliedCases.length) {
+        const next = result.appliedCases.includes(name) ? { ...session, saved: geometry, applied: geometry,
+          shared: false, localOnly: true, assigned: true, orphanMat: false } : session
+        updateSession(next, true)
+        onApplied(root)
+        setNotice(`已应用到 ${result.appliedCases.length} 个工况`)
+      }
+      if (result.failedCases.length) {
+        setError(result.failedCases.map(({ name, message }) => `${name}：${message}`).join('；'))
+      }
+    } catch (failure) { setError(String(failure)) }
+    finally { setBusy(undefined); inFlight.current = false }
   }
   function toggleDisplay<K extends keyof typeof display>(key: K, value: typeof display[K]) {
     setDisplay(previous => ({ ...previous, [key]: value }))
@@ -296,6 +344,8 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
         busy={!loaded || Boolean(busy || unavailable || mismatch)} showOverlay={showOverlay} review={showOverlay ? review : ''} error={error} />
       <div className="mask-sidebar">
         <Panel title="ROI 设置" icon={Scan} className="mask-side-panel">
+          {loaded && session.assigned && <small role="status">当前工况使用专用 ROI / Mask。</small>}
+          {loaded && session.localOnly && !session.assigned && <small role="status">原图与实验共享 ROI / Mask 尺寸不同，此处的编辑和应用仅影响当前工况。</small>}
           <div className="mask-roi-fields">
             {['X','Y','W','H'].map((label,index) => <RoiField key={label} label={label} value={rows[index]} disabled={!ready} onCommit={value => editRoi(index,value)} />)}
           </div>
@@ -325,7 +375,7 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
     </div>
     {(error || unavailable || mismatch) && <p className="piv-error" role="alert">{mismatch || error || unavailable}</p>}
     <Actions className="mask-footer" hint={<span role="status">{busy ? '正在处理…' : notice ||
-      (geometry === session.applied ? session.shared ? '已应用到整个实验' : '已应用到工况'
+      (geometry === session.applied ? session.shared ? '已应用到实验同尺寸工况' : '已应用到工况'
         : geometry === session.saved ? session.shared ? '已保存实验编辑稿' : '已保存工况编辑稿' : '')}</span>}>
       <button type="button" className="button" disabled={!ready} onClick={() => {
         commit(session.saved ?? emptyGeometry)
@@ -333,9 +383,29 @@ function RoiWorkspace({ root, current, cases, selectCase, unavailable, batchBusy
       }}>还原参数</button>
       <button type="button" className="button" disabled={!ready} onClick={() => save('save')}
         title={session.shared ? '保存实验 ROI / Mask 编辑稿' : '保存当前工况 ROI / Mask 编辑稿'}><Save size={16} />保存编辑稿</button>
+      <button type="button" className="button" disabled={!ready || batchBusy} onClick={() => void openAssignment()}>应用到所选工况</button>
       <button type="button" className="button primary" disabled={!ready || batchBusy} onClick={() => save('apply')}
-        title="写入实验的 roi_mask.mat，应用到整个实验"><Play size={15} />应用配置</button>
+        title={session.localOnly ? '写入当前工况的 roi_mask.mat' : '写入实验的 roi_mask.mat，应用到同尺寸工况'}><Play size={15} />应用配置</button>
     </Actions>
+    {targets && <dialog className="panel case-dialog mask-assignment" ref={assignmentDialog}
+      aria-labelledby="mask-assignment-heading" onCancel={() => setTargets(undefined)}>
+      <h2 id="mask-assignment-heading">应用 ROI / Mask 到所选工况</h2>
+      <p>所选工况会使用这套配置。请选择与当前原图同尺寸的工况。</p>
+      <div className="mask-assignment-list">
+        {targets.map(target => <label key={target.name} data-eligible={target.eligible}>
+          <input type="checkbox" aria-label={target.name} disabled={!target.eligible}
+            checked={selectedTargets.includes(target.name)} onChange={event => {
+              setSelectedTargets(previous => event.target.checked ? [...previous, target.name] : previous.filter(name => name !== target.name))
+            }} />
+          <span>{target.name}</span>
+          <small>{target.size ? target.size.join(' × ') + (target.eligible ? '' : ' · 尺寸不同') : '无可读原图'}</small>
+        </label>)}
+      </div>
+      <Actions hint={`已选 ${selectedTargets.length} 个工况`}>
+        <button type="button" className="button" onClick={() => setTargets(undefined)}>取消</button>
+        <button type="button" className="button primary" disabled={!selectedTargets.length || batchBusy} onClick={() => void assignCases()}>确认应用</button>
+      </Actions>
+    </dialog>}
   </>
 }
 
