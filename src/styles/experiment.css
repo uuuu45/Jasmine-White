@@ -16,6 +16,16 @@
 }
 .experiment-gain { padding-top: 8px; }
 .experiment-gain legend { font-weight: 600; }
+.experiment-custom-cases {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--well);
+  font: inherit;
+  resize: vertical;
+}
 .experiment-notice {
   padding: 8px 12px;
   border-inline-start: 2px solid var(--good);

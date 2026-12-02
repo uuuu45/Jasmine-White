@@ -34,7 +34,7 @@ function CaseSampleRates({ preview, edits, disabled, onChange }: {
         <tbody>{names.map(name => <tr key={name}>
           <td>{name}</td>
           <td><input type="text" inputMode="decimal" aria-label={`${name} 的采样率 (Hz)`}
-            value={edits[name] ?? preview.caseSampleRates[name]?.toString() ?? ''}
+            value={Object.hasOwn(edits, name) ? edits[name] : Object.hasOwn(preview.caseSampleRates, name) ? String(preview.caseSampleRates[name]) : ''}
             onChange={event => onChange(name, event.target.value)} /></td>
         </tr>)}</tbody>
       </table>
@@ -73,19 +73,36 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
               <FolderOpen size={17} aria-hidden="true" />
             </button>
           </div>
-          <Field label="日期 (YYMMDD)" type="text" inputMode="numeric" maxLength={6} value={draft.date}
-            onChange={event => update('date', event.target.value)} />
-          {numericFields.map(([key, label, min, max]) => <Field key={key} label={label} type="number"
-            min={min} max={max} step={1} value={draft[key]} onChange={event => update(key, event.target.value)} />)}
-          <fieldset className="wide check-row experiment-gain">
-            <legend>增益状态</legend>
-            {(['gain', 'nogain'] as const).map(mode => <label key={mode}>
-              <input type="checkbox" checked={draft[mode]} onChange={event => update(mode, event.target.checked)} />{mode}
-            </label>)}
+          <fieldset className="wide check-row">
+            <legend>生成方式</legend>
+            <label><input type="radio" name="experiment-mode" checked={draft.mode === 'parameters'}
+              onChange={() => update('mode', 'parameters')} />按参数生成</label>
+            <label><input type="radio" name="experiment-mode" checked={draft.mode === 'custom'}
+              onChange={() => update('mode', 'custom')} />自定义工况</label>
           </fieldset>
+          {draft.mode === 'parameters' ? <>
+            <Field label="日期 (YYMMDD)" type="text" inputMode="numeric" maxLength={6} value={draft.date}
+              onChange={event => update('date', event.target.value)} />
+            {numericFields.map(([key, label, min, max]) => <Field key={key} label={label} type="number"
+              min={min} max={max} step={1} value={draft[key]} onChange={event => update(key, event.target.value)} />)}
+            <fieldset className="wide check-row experiment-gain">
+              <legend>增益状态</legend>
+              {(['gain', 'nogain'] as const).map(mode => <label key={mode}>
+                <input type="checkbox" checked={draft[mode]} onChange={event => update(mode, event.target.checked)} />{mode}
+              </label>)}
+            </fieldset>
+          </> : <>
+            <Field wide label="实验目录名" value={draft.customName}
+              onChange={event => update('customName', event.target.value)} />
+            <label className="field wide">
+              工况名称（每行一个）
+              <textarea className="experiment-custom-cases" rows={5} spellCheck={false} value={draft.customCases}
+                placeholder={'对照组\n喷流 02'} onChange={event => update('customCases', event.target.value)} />
+            </label>
+          </>}
           <label className="toggle wide">
             <input type="checkbox" checked={draft.config} onChange={event => update('config', event.target.checked)} />
-            创建当天公用设置目录及 PIVPOD 设置
+            创建实验公用设置目录及 PIVPOD 设置
           </label>
         </fieldset>
         {draft.config && (preview ? <CaseSampleRates key={preview.root} preview={preview} edits={draft.caseSampleRates}

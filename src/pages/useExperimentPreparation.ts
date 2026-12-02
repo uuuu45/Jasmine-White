@@ -3,7 +3,10 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 
 interface Draft {
   parent: string
+  mode: 'parameters' | 'custom'
   date: string
+  customName: string
+  customCases: string
   angle: string
   start: string
   maximum: string
@@ -45,9 +48,13 @@ const podSettingsMessage = {
 function makeDraft(): Draft {
   const now = new Date()
   const twoDigits = (value: number) => String(value).padStart(2, '0')
+  const date = twoDigits(now.getFullYear() % 100) + twoDigits(now.getMonth() + 1) + twoDigits(now.getDate())
   return {
     parent: '',
-    date: twoDigits(now.getFullYear() % 100) + twoDigits(now.getMonth() + 1) + twoDigits(now.getDate()),
+    mode: 'parameters',
+    date,
+    customName: date,
+    customCases: '',
     angle: '90',
     start: '10',
     maximum: '40',
@@ -57,6 +64,14 @@ function makeDraft(): Draft {
     nogain: true,
     config: true,
     caseSampleRates: {},
+  }
+}
+
+function directoryRequest({ mode, customName, customCases, ...fields }: Draft, caseSampleRates: Record<string, string>) {
+  return {
+    ...fields,
+    caseSampleRates,
+    custom: mode === 'custom' ? { name: customName, caseNames: customCases } : null,
   }
 }
 
@@ -73,7 +88,8 @@ export function useExperimentPreparation() {
     setDraft(previous => ({
       ...previous,
       [key]: value,
-      caseSampleRates: key === 'parent' || key === 'date' ? {} : previous.caseSampleRates,
+      caseSampleRates: key === 'parent' || key === 'date' || key === 'customName' || key === 'mode'
+        ? {} : previous.caseSampleRates,
     }))
     setPreview(null)
     setNotice(null)
@@ -106,14 +122,14 @@ export function useExperimentPreparation() {
 
   function previewDirectories() {
     return run('正在检查目录…', async () => {
-      setPreview(await invoke<DirectoryPreview>('preview_experiment', { draft: { ...draft, caseSampleRates: {} } }))
+      setPreview(await invoke<DirectoryPreview>('preview_experiment', { draft: directoryRequest(draft, {}) }))
     })
   }
 
   function generateDirectories() {
     return run('正在生成目录…', async () => {
       const caseSampleRates = draft.config ? draft.caseSampleRates : {}
-      const result = await invoke<GenerationResult>('generate_experiment', { draft: { ...draft, caseSampleRates } })
+      const result = await invoke<GenerationResult>('generate_experiment', { draft: directoryRequest(draft, caseSampleRates) })
       setPreview(result.preview)
       if (draft.config) setDraft(previous => ({ ...previous, caseSampleRates: {} }))
       setActiveExperiment({ root: result.preview.root, date: result.preview.date })

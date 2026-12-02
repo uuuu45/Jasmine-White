@@ -11,7 +11,7 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 use crate::experiment::{
-    directory_exists, is_link, pod_stage_name, read_case_capture_rates, stage_name,
+    directory_exists, is_link, is_shared_experiment_folder, pod_stage_name, read_case_capture_rates, stage_name,
     write_case_capture_rate, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE, RESULTS_STAGE, STAGES,
     TECPLOT_STAGE,
 };
@@ -74,18 +74,6 @@ pub(crate) fn experiment_root(value: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn reserved(name: &str) -> bool {
-    [
-        "00_config",
-        "01_raw_videos",
-        "02_tecplot_videos",
-        "03_preprocessed_videos",
-        "05_archive",
-    ]
-    .iter()
-    .any(|folder| name.eq_ignore_ascii_case(folder))
-}
-
 fn digits(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -106,7 +94,7 @@ fn has_case_name(name: &str) -> bool {
 }
 
 fn is_case(path: &Path, name: &str) -> bool {
-    !reserved(name)
+    !is_shared_experiment_folder(name)
         && !name.starts_with('.')
         && (has_case_name(name)
             || STAGES.iter()

@@ -67,7 +67,7 @@ function CaptureFpsField({ row, disabled, save }: {
     event.preventDefault()
     if (!disabled && dirty && await save(row.name, value)) setDraft(null)
   }}>
-    <input aria-label={`${row.name} 的拍摄频率 (Hz)`} title="输入相机拍摄频率。清空后保存可删除设置。"
+    <input type="text" aria-label={`${row.name} 的拍摄频率 (Hz)`} title="输入相机拍摄频率。清空后保存可删除设置。"
       inputMode="decimal" autoComplete="off" placeholder="—" value={value} disabled={disabled}
       onChange={event => setDraft(event.target.value)}
       onKeyDown={event => { if (event.key === 'Escape') setDraft(null) }} />
@@ -261,7 +261,8 @@ export function Conditions({ model }: { model: ReturnType<typeof useConditions> 
               {sortColumns.map(column => {
                 const direction = sort.column === column ? sort.direction : undefined
                 const Icon = direction === 'ascending' ? ChevronUp : direction === 'descending' ? ChevronDown : ChevronsUpDown
-                return <th scope="col" key={column.key} aria-sort={direction}>
+                return <th scope="col" key={column.key} aria-sort={direction}
+                  className={column.key === 'capture' ? 'case-capture-column' : undefined}>
                   <button className="case-sort" type="button" onClick={() => changeSort(column)}>
                     {column.label}<Icon size={12} aria-hidden="true" />
                   </button>
