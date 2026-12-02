@@ -442,16 +442,18 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
         </select>
       </div>
       {mode !== 'tecplot' && <dl className="piv-run-engines" aria-label="处理引擎">
-        <div><dt>图像预处理</dt><dd>{engineName(readEngine.pythonPreprocessing)}</dd></div>
-        <div><dt>PIV 矢量计算</dt><dd>{engineName(readEngine.python)}</dd></div>
+        <div><dt>预处理</dt><dd>{engineName(readEngine.pythonPreprocessing)}</dd></div>
+        <div><dt>矢量计算</dt><dd>{engineName(readEngine.python)}</dd></div>
       </dl>}
       {mode !== 'tecplot' && <div className="piv-run-limits">
-        <label className="field piv-run-limit"><span>每工况图像数 <small>留空取可用最大偶数</small></span>
-          <input type="number" min={2} step={2} value={limit} placeholder="自动" aria-invalid={!validLimit}
+        <label className="field piv-run-limit" title="留空取每工况可用的最大偶数">
+          <span>图像数</span>
+          <input type="number" min={2} step={2} value={limit} placeholder="自动" aria-label="每工况图像数" aria-invalid={!validLimit}
             onChange={event => setLimit(event.target.value)} disabled={queueLocked} />
         </label>
-        {showWorkers && <label className="field piv-run-limit"><span>MATLAB 并行数 <small>0 自动 · 1 串行</small></span>
-          <input type="number" min={0} max={32} step={1} value={workers} aria-invalid={!validWorkers} disabled={model.busy}
+        {showWorkers && <label className="field piv-run-limit" title="MATLAB 并行数。0 自动，1 串行">
+          <span>并行数</span>
+          <input type="number" min={0} max={32} step={1} value={workers} aria-label="MATLAB 并行数" aria-invalid={!validWorkers} disabled={model.busy}
             onChange={event => {
               const value = event.target.value
               setWorkers(value)
@@ -460,12 +462,12 @@ export function PivBatch({ root, toolchain, preprocessing, model, conditions, py
               }
             }} />
         </label>}
-        {!engine.pythonPreprocessing && <label className="field piv-run-limit piv-run-prepared">
-          <span>MATLAB 预处理图片 <small>应用到新任务</small></span>
+        {!engine.pythonPreprocessing && <label className="field piv-run-limit piv-run-prepared" title="应用到新建的 MATLAB 预处理任务">
+          <span>预处理图</span>
           <select value={reusePreprocessed ? 'reuse' : 'regenerate'} disabled={queueLocked}
             onChange={event => setReusePreprocessed(event.target.value === 'reuse')}>
-            <option value="reuse">复用已保存图片</option>
-            <option value="regenerate">删除旧图并重新预处理</option>
+            <option value="reuse">复用旧图</option>
+            <option value="regenerate">删旧图重算</option>
           </select>
         </label>}
       </div>}
