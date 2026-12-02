@@ -1,6 +1,6 @@
 # Jasmine White · PIV 实验工作站
 
-Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.17.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
+Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况管理、矢量计算、Tecplot 出图及产物归档。当前版本为 `4.18.0`，采用 Tauri 2、React、TypeScript 和 Rust。关闭主窗口时会显示随 C、D、E 主题变化的退出确认。按 Esc、点击取消或弹窗的关闭按钮可返回工作站。
 
 ## 当前可用功能
 
@@ -22,7 +22,7 @@ Jasmine White 是一款 Windows 桌面应用，支持 PIV 实验准备、工况�
 
 ## 与 PIVPOD 联动
 
-「实验准备」按 `00_raw`、`01_pivlab`、`02_tecplot`、`03_result`、`04_pod` 生成工况一级目录。首次保存预处理图像时，在 PIVlab 阶段内创建 `preprocessed` 子目录。已有的 `01_preprocessed` 和 `04_POD` 仍可读取。
+「实验准备」按 `00_raw`、`01_pivlab`、`02_tecplot`、`03_result`、`04_pod`、`05_pod_reconstruction`、`06_spod` 生成工况一级目录。后三级分别供 PIVPOD 写入 POD、重构和 SPOD 结果。重新生成时只创建缺少的目录，沿用已有 POD 相关目录的实际拼写。首次保存预处理图像时，在 PIVlab 阶段内创建 `preprocessed` 子目录。已有的 `01_preprocessed` 仍可读取。
 
 选择「自定义工况」后，填写实验目录名，并在工况列表中每行填一个名称，例如「对照组」和「喷流 02」。支持中文、数字和空格，空行会跳过。预览会检查重名、Windows 目录名和公用目录冲突。选择「按参数生成」可继续使用日期、角度、功率和增益规则。
 

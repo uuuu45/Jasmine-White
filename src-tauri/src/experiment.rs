@@ -14,6 +14,8 @@ pub(crate) const TECPLOT_STAGE: (&str, &[&str]) = ("02_tecplot", &["002_TECPLOT"
 pub(crate) const RESULTS_STAGE: (&str, &[&str]) = ("03_result", &["003_result", "003_results"]);
 pub(crate) const POD_STAGE: &str = "04_pod";
 pub(crate) const LEGACY_POD_STAGE: &str = "04_POD";
+const RECONSTRUCTION_STAGE: &str = "05_pod_reconstruction";
+const SPOD_STAGE: &str = "06_spod";
 pub(crate) const PIVLAB_STAGE: (&str, &[&str]) = ("01_pivlab", &["01__pivlab"]);
 pub(crate) const LEGACY_PREPROCESSED_STAGE: &str = "01_preprocessed";
 pub(crate) const PREPROCESSED_FOLDER: &str = "preprocessed";
@@ -23,6 +25,8 @@ pub(crate) const STAGES: &[(&str, &[&str])] = &[
     TECPLOT_STAGE,
     RESULTS_STAGE,
     (POD_STAGE, &[]),
+    (RECONSTRUCTION_STAGE, &[]),
+    (SPOD_STAGE, &[]),
 ];
 
 #[derive(Default, Deserialize)]
@@ -187,8 +191,12 @@ pub(crate) fn stage_name(
 }
 
 pub(crate) fn pod_stage_name(case: &Path) -> Result<String, String> {
+    pod_output_stage_name(case, POD_STAGE)
+}
+
+fn pod_output_stage_name(case: &Path, stage: &str) -> Result<String, String> {
     if !directory_exists(case)? {
-        return Ok(POD_STAGE.to_owned());
+        return Ok(stage.to_owned());
     }
     // Windows resolves both spellings to the same entry. Read the actual name
     // so preview and output agree without treating it as a duplicate.
@@ -198,15 +206,15 @@ pub(crate) fn pod_stage_name(case: &Path) -> Result<String, String> {
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let filename = entry.file_name();
-        let Some(candidate) = filename.to_str().filter(|name| name.eq_ignore_ascii_case(POD_STAGE)) else {
+        let Some(candidate) = filename.to_str().filter(|name| name.eq_ignore_ascii_case(stage)) else {
             continue;
         };
         directory_exists(&entry.path())?;
         if existing.replace(candidate.to_owned()).is_some() {
-            return Err(format!("同时存在两个 POD 目录，请确认数据归属：{}", case.display()));
+            return Err(format!("工况有多个仅大小写不同的 {stage} 目录：{}", case.display()));
         }
     }
-    Ok(existing.unwrap_or_else(|| POD_STAGE.to_owned()))
+    Ok(existing.unwrap_or_else(|| stage.to_owned()))
 }
 
 fn parameterized_case_names(draft: &ExperimentDraft) -> Result<Vec<String>, String> {
@@ -366,8 +374,8 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
         paths.push(case.clone());
         let mut stages = Vec::new();
         for &(canonical, aliases) in STAGES {
-            let stage = if canonical == POD_STAGE {
-                pod_stage_name(&case)?
+            let stage = if matches!(canonical, POD_STAGE | RECONSTRUCTION_STAGE | SPOD_STAGE) {
+                pod_output_stage_name(&case, canonical)?
             } else {
                 stage_name(&case, canonical, aliases)?.to_owned()
             };
@@ -743,7 +751,10 @@ mod tests {
         assert!(build_plan(draft(&[(first,"0")])).is_err());
         assert!(build_plan(draft(&[(first,"inf")])).is_err());
         let preview = build_plan(draft(&[(first,"125.5")]))?.preview;
-        let stages = ["00_raw","01_pivlab","02_tecplot","03_result","04_pod"];
+        let stages = [
+            "00_raw", "01_pivlab", "02_tecplot", "03_result", "04_pod",
+            "05_pod_reconstruction", "06_spod",
+        ];
         assert_eq!(preview.cases[0].stages, stages);
         assert_eq!(preview.case_names.len(),16);
         assert_eq!(preview.case_names.last().map(String::as_str),Some(last));
@@ -792,8 +803,15 @@ mod tests {
         assert!(!fixture.0.join("261201/00_config").exists());
         let legacy = fixture.0.join("legacy");
         fs::create_dir(&legacy)?;
-        fs::create_dir(legacy.join(LEGACY_POD_STAGE))?;
+        let reconstruction = "05_POD_reconstruction";
+        let spod = "06_SPOD";
+        for stage in [LEGACY_POD_STAGE, reconstruction, spod] {
+            fs::create_dir(legacy.join(stage))?;
+            fs::write(legacy.join(stage).join("run_info.json"), b"prior result")?;
+        }
         assert_eq!(pod_stage_name(&legacy)?,LEGACY_POD_STAGE);
+        assert_eq!(pod_output_stage_name(&legacy, RECONSTRUCTION_STAGE)?, reconstruction);
+        assert_eq!(pod_output_stage_name(&legacy, SPOD_STAGE)?, spod);
         Ok(())
     }
 }

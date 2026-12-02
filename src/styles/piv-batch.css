@@ -6,6 +6,7 @@
 .piv-run {
   --run-track: color-mix(in srgb, var(--line) 70%, var(--well));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding-bottom: 12px;
 }
@@ -40,16 +41,17 @@
 }
 
 .panel.piv-run-settings {
-  display: flex;
-  flex-wrap: wrap;
+  flex-flow: row nowrap;
   align-items: center;
-  gap: 8px 16px;
+  gap: clamp(6px, 1vw, 16px);
   min-height: 61px;
-  padding: 7px 16px;
+  padding: 7px clamp(8px, 1.1vw, 16px);
+  overflow-x: auto;
+  white-space: nowrap;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
 }
 
-.piv-run-settings-heading { flex: none; min-inline-size: 120px; }
+.piv-run-settings-heading { flex: 0 0 clamp(122px, 11vw, 154px); }
 .piv-run-settings-heading h2, .piv-run-flow h2 { font-size: 15px; font-weight: 650; }
 
 .piv-run-settings-heading > span {
@@ -68,30 +70,27 @@
   padding-block: 1px;
 }
 
-.piv-run-engines > div { padding-inline: 14px 10px; border-left: 1px solid var(--line); }
+.piv-run-engines > div { padding-inline: clamp(8px, 1vw, 14px); border-left: 1px solid var(--line); }
 .piv-run-engines dt { color: var(--muted); font-size: 12px; }
 .piv-run-engines dd { font-weight: 650; }
 
 .piv-run-limits {
   display: flex;
-  flex: 1 1 max-content;
-  flex-wrap: wrap;
-  min-inline-size: 0;
-  gap: 8px 16px;
+  flex: none;
+  gap: clamp(6px, 1vw, 16px);
 }
 
 .field.piv-run-limit {
-  grid-template-columns: auto 67px;
+  grid-template-columns: max-content 58px;
   align-items: center;
-  gap: 9px;
-  padding-left: 14px;
+  gap: 6px;
+  padding-inline-start: clamp(8px, 1vw, 14px);
   border-left: 1px solid var(--line);
   font-size: 13px;
 }
 
-.piv-run-limit small { display: block; }
 .piv-run-limit :is(input[type='number'], select) { min-height: 34px; padding-inline: 8px; }
-.field.piv-run-prepared { grid-template-columns: auto auto; }
+.field.piv-run-prepared { grid-template-columns: max-content max-content; }
 
 .piv-run-flow h2 { padding: 8px 16px 0; }
 
