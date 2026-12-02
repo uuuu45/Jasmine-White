@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::{
     conditions::{blocking, experiment_root},
-    experiment::{is_link, publish_export, LEGACY_PREPROCESSED_STAGE, PIVLAB_STAGE, PREPROCESSED_FOLDER},
+    experiment::{is_link, publish_export, read_case_capture_rates, LEGACY_PREPROCESSED_STAGE, PIVLAB_STAGE, PREPROCESSED_FOLDER},
     piv_checkpoint::lock_job,
     pivlab::{job_id, JobDirectory},
     toolchain::{hidden_command, installed_exe},
@@ -82,6 +82,8 @@ pub struct Sequence {
     frames: usize,
     width: u32,
     height: u32,
+    #[serde(rename = "captureFps")]
+    capture_fps: Option<f64>,
 }
 
 fn format(path: &Path) -> Option<&'static str> {
@@ -207,6 +209,12 @@ fn publish_video(pending: &Path, output: &Path, filename: &str) -> Result<PathBu
 pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Sequence>, String> {
     blocking(move || {
         let root = experiment_root(&root)?;
+        // Capture frequency is optional. A missing or unreadable setting still allows video export.
+        let capture_rates = if source == Source::Raw {
+            read_case_capture_rates(&root).unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let mut sequences = Vec::new();
         let walk = WalkDir::new(&root).follow_links(false).sort_by_file_name().into_iter()
             .filter_entry(|entry| {
@@ -223,6 +231,8 @@ pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Se
             if entry.depth() < 2 { continue; }
             let relative = entry.path().strip_prefix(&root).map_err(|error| error.to_string())?;
             if !source.accepts(relative) { continue; }
+            let capture_fps = relative.iter().next().and_then(|case| case.to_str())
+                .and_then(|case| capture_rates.get(case).copied());
             let files = local_images(entry.path(), None)?;
             let mut groups: std::collections::BTreeMap<&str, Vec<PathBuf>> = Default::default();
             for file in files {
@@ -236,7 +246,7 @@ pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Se
                 let label = label(relative, source);
                 sequences.push(Sequence { folder: relative.to_string_lossy().into_owned(),
                     label: if several { format!("{label} · {format}") } else { label },
-                    format: format.into(), fingerprint: fingerprint(&frames)?, frames: frames.len(), width, height });
+                    format: format.into(), fingerprint: fingerprint(&frames)?, frames: frames.len(), width, height, capture_fps });
             }
         }
         Ok(sequences)
@@ -427,6 +437,27 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_sequences_read_their_own_capture_frequency() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        for folder in ["case_a/00_raw/subfolder", "case_b/raw", "case_c/00_raw"] {
+            let directory = fixture.0.join(folder);
+            fs::create_dir_all(&directory)?;
+            image::GrayImage::new(2, 3).save(directory.join("00000001.png"))?;
+        }
+        let scan = || tauri::async_runtime::block_on(scan_video_sequences(
+            fixture.0.to_string_lossy().into_owned(), Source::Raw,
+        ));
+        assert!(scan()?.iter().all(|sequence| sequence.capture_fps.is_none()));
+        crate::experiment::write_case_capture_rate(&fixture.0, "case_a", "125.5")?;
+        crate::experiment::write_case_capture_rate(&fixture.0, "case_b", "250")?;
+        let rates: Vec<_> = scan()?.iter().map(|sequence| sequence.capture_fps).collect();
+        assert_eq!(rates, [Some(125.5), Some(250.0), None]);
+        crate::experiment::write_case_capture_rate(&fixture.0, "case_b", "")?;
+        assert!(scan()?[1].capture_fps.is_none());
+        Ok(())
+    }
 
     #[test]
     fn scans_preprocessed_sequences_in_current_and_legacy_folders() -> Result<(), Box<dyn std::error::Error>> {

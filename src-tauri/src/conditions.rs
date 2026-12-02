@@ -11,8 +11,9 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 use crate::experiment::{
-    directory_exists, is_link, pod_stage_name, stage_name, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE,
-    RESULTS_STAGE, STAGES, TECPLOT_STAGE,
+    directory_exists, is_link, pod_stage_name, read_case_capture_rates, stage_name,
+    write_case_capture_rate, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE, RESULTS_STAGE, STAGES,
+    TECPLOT_STAGE,
 };
 
 const RAW: &str = "00_raw";
@@ -24,6 +25,7 @@ struct Condition {
     path: String,
     raw_path: String,
     frames: usize,
+    capture_fps: Option<f64>,
     dat: usize,
     png: usize,
     pod: Option<PodSummary>,
@@ -55,6 +57,8 @@ pub struct ConditionsSnapshot {
     root: String,
     name: String,
     cases: Vec<Condition>,
+    #[serde(rename = "captureFpsProblem")]
+    capture_fps_problem: Option<String>,
 }
 
 pub(crate) fn experiment_root(value: &str) -> Result<PathBuf, String> {
@@ -224,6 +228,7 @@ fn inspect_case(case: &Path, name: String) -> Condition {
         path: case.display().to_string(),
         raw_path: raw.display().to_string(),
         frames: 0,
+        capture_fps: None,
         dat: 0,
         png: 0,
         pod: inspect_pod(case),
@@ -332,7 +337,16 @@ pub(crate) fn case_directories(root: &Path) -> Result<Vec<(String, PathBuf)>, St
 
 fn scan(root: String) -> Result<ConditionsSnapshot, String> {
     let root = experiment_root(&root)?;
-    let cases = case_directories(&root)?.into_iter().map(|(name, path)| inspect_case(&path, name)).collect();
+    let (capture_rates, capture_fps_problem) = match read_case_capture_rates(&root) {
+        Ok(rates) => (rates, None),
+        Err(error) => (Default::default(), Some(error)),
+    };
+    let cases = case_directories(&root)?.into_iter().map(|(name, path)| {
+        let capture_fps = capture_rates.get(&name).copied();
+        let mut row = inspect_case(&path, name);
+        row.capture_fps = capture_fps;
+        row
+    }).collect();
     Ok(ConditionsSnapshot {
         name: root.file_name().map_or_else(
             || root.display().to_string(),
@@ -340,7 +354,17 @@ fn scan(root: String) -> Result<ConditionsSnapshot, String> {
         ),
         root: root.display().to_string(),
         cases,
+        capture_fps_problem,
     })
+}
+
+fn save_capture_fps(root: &str, name: &str, value: &str) -> Result<Option<f64>, String> {
+    let root = experiment_root(root)?;
+    let case = child(&root, name)?;
+    if !directory_exists(&case)? || !is_case(&case, name) {
+        return Err("工况目录已不存在或不是有效工况，请刷新。".into());
+    }
+    write_case_capture_rate(&root, name, value)
 }
 
 #[derive(Serialize)]
@@ -561,6 +585,11 @@ pub async fn scan_conditions(root: String, restoring: Option<bool>) -> Result<Op
 }
 
 #[tauri::command]
+pub async fn save_condition_capture_fps(root: String, name: String, value: String) -> Result<Option<f64>, String> {
+    blocking(move || save_capture_fps(&root, &name, &value)).await
+}
+
+#[tauri::command]
 pub async fn list_condition_images(root: String, name: String) -> Result<Vec<String>, String> {
     blocking(move || image_names(&root, &name)).await
 }
@@ -592,6 +621,43 @@ pub async fn remove_empty_cases(plan: CleanupPlan) -> Result<CleanupResult, Stri
 mod tests {
     use super::*;
     use crate::pivlab::{job_id, JobDirectory};
+
+    #[test]
+    fn capture_frequency_is_independent_per_existing_case() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-capture-{}", job_id()?))?;
+        let root = fixture.0.display().to_string();
+        let first = "d090_gain_v010_r01";
+        let second = "custom";
+        fs::create_dir(fixture.0.join(first))?;
+        fs::create_dir_all(fixture.0.join(second).join(RAW))?;
+        let config = fixture.0.join("00_config/pivpod.json");
+
+        assert!(scan(root.clone())?.cases.iter().all(|row| row.capture_fps.is_none()));
+        assert_eq!(save_capture_fps(&root, first, "")?, None);
+        for (name, value) in [(first, "0"), (first, "inf"), ("../custom", "120"), ("missing", "120")] {
+            assert!(save_capture_fps(&root, name, value).is_err());
+        }
+        assert!(!config.exists());
+        assert_eq!(save_capture_fps(&root, first, "125.5")?, Some(125.5));
+        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+        settings["caseSettings"][first]["velocitySampleRateHz"] = serde_json::json!(60);
+        settings["caseSettings"][first]["note"] = serde_json::json!("keep");
+        fs::write(&config, serde_json::to_vec(&settings)?)?;
+        assert_eq!(save_capture_fps(&root, second, "250")?, Some(250.0));
+        let snapshot = scan(root.clone())?;
+        assert_eq!(snapshot.cases[0].capture_fps, Some(250.0));
+        assert_eq!(snapshot.cases[1].capture_fps, Some(125.5));
+        assert_eq!(save_capture_fps(&root, first, " ")?, None);
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+        assert_eq!(settings["caseSettings"][first], serde_json::json!({"velocitySampleRateHz":60.0,"note":"keep"}));
+        assert_eq!(settings["caseSettings"][second]["captureFps"], 250.0);
+
+        fs::write(&config, b"invalid json")?;
+        assert!(scan(root.clone())?.capture_fps_problem.is_some());
+        assert!(save_capture_fps(&root, first, "125").is_err());
+        assert_eq!(fs::read(&config)?, b"invalid json");
+        Ok(())
+    }
 
     #[test]
     fn pod_status_requires_complete_manifest_and_modes_file() -> Result<(), Box<dyn std::error::Error>> {

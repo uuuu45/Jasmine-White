@@ -104,6 +104,7 @@ fn main() {
             experiment::preview_experiment,
             experiment::generate_experiment,
             conditions::scan_conditions,
+            conditions::save_condition_capture_fps,
             archive::scan_archive_inventory,
             archive::plan_archive_cleanup,
             archive::execute_archive_cleanup,
