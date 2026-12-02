@@ -16,6 +16,7 @@ export interface Condition {
   path: string
   rawPath: string
   frames: number
+  captureFps: number | null
   dat: number
   png: number
   pod: { frames: number; modes: number } | null
@@ -30,6 +31,7 @@ interface Snapshot {
   root: string
   name: string
   cases: Condition[]
+  captureFpsProblem: string | null
 }
 
 interface CleanupItem {
@@ -119,6 +121,24 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
     return run('正在读取工况…', () => scan(path, true))
   }
 
+  async function saveCaptureFps(name: string, value: string) {
+    if (!snapshot || path.trim() !== snapshot.root || snapshot.captureFpsProblem) return false
+    let saved = false
+    await run('正在保存拍摄频率…', async () => {
+      const root = snapshot.root
+      const captureFps = await invoke<number | null>('save_condition_capture_fps', { root, name, value })
+      setSnapshot(previous => previous?.root === root ? {
+        ...previous,
+        cases: previous.cases.map(row => row.name === name ? { ...row, captureFps } : row),
+      } : previous)
+      setMessage({ error: false, text: captureFps === null
+        ? `已清除 ${name} 的拍摄频率。`
+        : `已保存 ${name} 的拍摄频率为 ${captureFps} Hz。` })
+      saved = true
+    })
+    return saved
+  }
+
   async function refreshPublished(root: string) {
     if (!desktop || running.current || snapshot?.root !== root) return
     try {
@@ -175,6 +195,6 @@ export function useConditions(activeRoot: string, activate: (experiment: ActiveE
 
   return {
     path, setPath, snapshot, selected, activeName, setActiveName, busy, message, plan, setPlan,
-    desktop, refresh, refreshPublished, browse, changeSelection, requestCleanup, confirmCleanup,
+    desktop, refresh, refreshPublished, saveCaptureFps, browse, changeSelection, requestCleanup, confirmCleanup,
   }
 }

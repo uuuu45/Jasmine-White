@@ -94,8 +94,16 @@ struct PodSettings {
 struct CasePodSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     velocity_sample_rate_hz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_fps: Option<f64>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Copy)]
+enum CaseRate {
+    Velocity,
+    Capture,
 }
 
 struct Plan {
@@ -376,7 +384,7 @@ fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
     }
     let pod_settings_status = if config {
         let folder = parent.join(&preview.date).join("00_config");
-        let (status, settings) = save_pod_settings(&folder, case_rate_changes)?;
+        let (status, settings) = save_pod_settings(&folder, CaseRate::Velocity, case_rate_changes)?;
         preview.case_sample_rates = planned_rates(&settings, &preview.case_names);
         Some(status)
     } else {
@@ -391,14 +399,18 @@ fn generate(draft: ExperimentDraft) -> Result<GenerationResult, String> {
 }
 
 fn parse_case_rate(case: &str, value: &str) -> Result<Option<f64>, String> {
+    parse_optional_rate(value)
+        .ok_or_else(|| format!("{case} 的速度场采样率须为有限正数，或留空。"))
+}
+
+fn parse_optional_rate(value: &str) -> Option<Option<f64>> {
     let value = value.trim();
     if value.is_empty() {
-        return Ok(None);
+        return Some(None);
     }
     value.parse::<f64>().ok()
         .filter(|rate| rate.is_finite() && *rate > 0.0)
         .map(Some)
-        .ok_or_else(|| format!("{case} 的速度场采样率须为有限正数，或留空。"))
 }
 
 fn planned_rates(settings: &PodSettings, names: &[String]) -> BTreeMap<String, f64> {
@@ -431,8 +443,37 @@ fn read_pod_settings(path: &Path) -> Result<Option<PodSettings>, String> {
     Ok(Some(settings))
 }
 
+pub(crate) fn read_case_capture_rates(root: &Path) -> Result<BTreeMap<String, f64>, String> {
+    let folder = root.join("00_config");
+    if !directory_exists(&folder)? {
+        return Ok(BTreeMap::new());
+    }
+    Ok(read_pod_settings(&folder.join("pivpod.json"))?
+        .into_iter()
+        .flat_map(|settings| settings.case_settings)
+        .filter_map(|(name, case)| {
+            let rate = case.capture_fps?;
+            (rate.is_finite() && rate > 0.0).then_some((name, rate))
+        })
+        .collect())
+}
+
+pub(crate) fn write_case_capture_rate(root: &Path, name: &str, value: &str) -> Result<Option<f64>, String> {
+    let rate = parse_optional_rate(value)
+        .ok_or_else(|| format!("{name} 的拍摄频率须为有限正数，或留空。"))?;
+    let folder = root.join("00_config");
+    if rate.is_some() {
+        create_directory(&folder, root)?;
+    } else if !directory_exists(&folder)? || !pod_file_exists(&folder.join("pivpod.json"))? {
+        return Ok(None);
+    }
+    save_pod_settings(&folder, CaseRate::Capture, BTreeMap::from([(name.to_owned(), rate)]))?;
+    Ok(rate)
+}
+
 fn save_pod_settings(
     folder: &Path,
+    kind: CaseRate,
     changes: BTreeMap<String, Option<f64>>,
 ) -> Result<(PodSettingsStatus, PodSettings), String> {
     require_directory(folder)?;
@@ -451,14 +492,21 @@ fn save_pod_settings(
     });
     let mut changed = false;
     for (name, rate) in changes {
-        if let Some(rate) = rate {
-            let case = settings.case_settings.entry(name).or_default();
-            changed |= case.velocity_sample_rate_hz.replace(rate) != Some(rate);
+        let case = if rate.is_some() {
+            settings.case_settings.entry(name.clone()).or_default()
         } else if let Some(case) = settings.case_settings.get_mut(&name) {
-            changed |= case.velocity_sample_rate_hz.take().is_some();
-            if case.extra.is_empty() {
-                settings.case_settings.remove(&name);
-            }
+            case
+        } else {
+            continue;
+        };
+        let field = match kind {
+            CaseRate::Velocity => &mut case.velocity_sample_rate_hz,
+            CaseRate::Capture => &mut case.capture_fps,
+        };
+        changed |= *field != rate;
+        *field = rate;
+        if case.velocity_sample_rate_hz.is_none() && case.capture_fps.is_none() && case.extra.is_empty() {
+            settings.case_settings.remove(&name);
         }
     }
     if !created && !changed {
@@ -611,6 +659,7 @@ mod tests {
         assert_eq!(fs::read(&settings_path)?, original);
         settings["velocitySampleRateHz"] = serde_json::json!(80.0);
         settings["caseSettings"][first]["note"] = serde_json::json!("keep");
+        settings["caseSettings"][first]["captureFps"] = serde_json::json!(250.0);
         let mut legacy_settings = b"\xef\xbb\xbf".to_vec();
         legacy_settings.extend(serde_json::to_vec(&settings)?);
         fs::write(&settings_path,legacy_settings)?;
@@ -619,7 +668,7 @@ mod tests {
         assert_eq!(edited.preview.case_sample_rates, BTreeMap::from([(second.into(),100.0),(last.into(),240.0)]));
         let settings: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
         assert_eq!(settings["velocitySampleRateHz"],80.0);
-        assert_eq!(settings["caseSettings"][first],serde_json::json!({"note":"keep"}));
+        assert_eq!(settings["caseSettings"][first],serde_json::json!({"note":"keep","captureFps":250.0}));
         assert_eq!(settings["caseSettings"][second]["velocitySampleRateHz"],100.0);
 
         let mut without = draft(&[]);

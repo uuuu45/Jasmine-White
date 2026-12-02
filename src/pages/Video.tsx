@@ -5,7 +5,7 @@ import { Empty, Panel, Toggle } from '../components'
 import '../styles/video.css'
 
 type Source = 'raw' | 'preprocessed' | 'tecplot'
-type Sequence = { folder: string; label: string; format: string; fingerprint: string; frames: number; width: number; height: number }
+type Sequence = { folder: string; label: string; format: string; fingerprint: string; frames: number; width: number; height: number; captureFps: number | null }
 type Config = { captureFps: string; fps: string; start: string; limit: string; sample: boolean; duration: string; timing: 'fps' | 'length'; length: string }
 type Request = {
   root: string; source: Source; folder: string; format: string; fingerprint: string; frames: number
@@ -95,16 +95,18 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   const listingKey = JSON.stringify([input,source])
   const sequences = listing?.key === listingKey ? listing.sequences : []
   const selectedItems = sequences.filter(item => selected.has(sequenceKey(item)))
+  const captureOverride = source === 'raw' && config.captureFps.trim() ? Number(config.captureFps) : undefined
+  const captureValid = captureOverride === undefined || positive(captureOverride)
   const plans = selectedItems.flatMap(item => {
     const plan = estimate(item.frames, config)
-    return plan ? [{ item, ...plan }] : []
+    const captureFps = source === 'raw' ? captureOverride ?? item.captureFps ?? undefined : undefined
+    return plan ? [{ item, ...plan, captureFps }] : []
   })
   const count = plans.reduce((total, plan) => total + plan.total, 0)
   const seconds = plans.reduce((total, plan) => total + plan.seconds, 0)
-  const captureFps = source === 'raw' && config.captureFps.trim() ? Number(config.captureFps) : undefined
-  const captureValid = captureFps === undefined || positive(captureFps)
   const valid = captureValid && plans.length > 0 && plans.length === selectedItems.length
-  const sourceDuration = valid && captureFps !== undefined ? plans.reduce((total, plan) => total + plan.count, 0) / captureFps : undefined
+  const sourceDuration = valid ? plans.reduce<number | undefined>((total, plan) =>
+    total === undefined || plan.captureFps === undefined ? undefined : total + plan.count / plan.captureFps, 0) : undefined
   const rates = new Set(plans.map(plan => plan.fps))
   const fpsSummary = rates.size === 1 ? displayFps(plans[0].fps) + ' FPS' : '各序列单独计算 FPS'
   const current = jobs.find(item => item.status === 'running')
@@ -143,7 +145,7 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
   function add() {
     if (!valid || !output.trim() || !ffmpeg.trim()) return
     const stamp = Date.now().toString(36)+'-'+queueSerial.current++
-    const additions: Job[] = plans.map(({ item, total, fps, seconds }, index) => {
+    const additions: Job[] = plans.map(({ item, total, fps, seconds, captureFps }, index) => {
       return { id:stamp+'-'+index, name:item.label,total,completed:0,seconds,status:'waiting',
         request:{root:input,source,folder:item.folder,format:item.format,fingerprint:item.fingerprint,frames:item.frames,
           start:Number(config.start),limit:Number(config.limit),fps,captureFps,
@@ -239,13 +241,14 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
           <thead><tr><th><input type="checkbox" aria-label="全选图片序列"
             checked={sequences.length > 0 && selectedItems.length === sequences.length} disabled={!sequences.length}
             onChange={event => setSelected(event.target.checked ? new Set(sequences.map(sequenceKey)) : new Set())}/></th>
-            <th>序列名称</th><th>帧数</th><th>分辨率</th></tr></thead>
+            <th>序列名称</th><th>帧数</th><th>分辨率</th>{source === 'raw' && <th>工况采集 FPS</th>}</tr></thead>
           <tbody>{sequences.length ? sequences.map(item => <tr key={sequenceKey(item)} data-checked={selected.has(sequenceKey(item))}>
             <td><input type="checkbox" aria-label={'选择 '+item.label} checked={selected.has(sequenceKey(item))}
               onChange={event => choose(sequenceKey(item),event.target.checked)} /></td>
             <td className="video-truncate" title={item.label}>{item.label}</td>
             <td>{item.frames.toLocaleString()}</td><td>{item.width} × {item.height}</td>
-          </tr>) : <tr><td colSpan={4}><Empty icon={ListOrdered} label={scanning ? '正在扫描…' : '暂无图片序列'} /></td></tr>}</tbody>
+            {source === 'raw' && <td>{item.captureFps ?? '—'}</td>}
+          </tr>) : <tr><td colSpan={source === 'raw' ? 5 : 4}><Empty icon={ListOrdered} label={scanning ? '正在扫描…' : '暂无图片序列'} /></td></tr>}</tbody>
         </table></div>
       </Panel>
       <Panel title="导出参数设置" className="video-settings">
@@ -262,7 +265,8 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
             onChange={event => setNumber('start',event.target.value)} /></label>
           <label className="field"><span>使用帧数（0 为全部）</span><input type="number" min="0" step="1" value={config.limit}
             onChange={event => setNumber('limit',event.target.value)} /></label>
-          {source === 'raw' && <label className="field"><span>源图采集 FPS（可选）</span><input type="number" min="0.001" step="any" value={config.captureFps}
+          {source === 'raw' && <label className="field"><span>覆盖采集 FPS（可选）</span><input type="number" min="0" step="any" value={config.captureFps}
+            placeholder="默认使用各工况频率"
             onChange={event => setNumber('captureFps',event.target.value)} /></label>}
         </div>
         {config.timing === 'fps' && <div className="video-sampling">
@@ -273,7 +277,8 @@ export function Video({ root, onRunningChange }: { root: string; onRunningChange
         <PathInput label="输出目录" value={output} purpose="output" onChange={setOutputDir} onError={setError} />
         <dl className="info"><div><dt>输出格式</dt><dd>MP4 (H.264)</dd></div></dl>
         <div className="video-estimate"><Clapperboard size={15}/><strong>导出预览</strong>
-          <span title={sourceDuration === undefined ? undefined : '源图时长 '+sourceDuration.toFixed(2)+' 秒'}>{valid ? count.toLocaleString()+' 帧 · '+seconds.toFixed(2)+' 秒 · '+fpsSummary : '—'}</span>
+          <span>{valid ? count.toLocaleString()+' 帧 · '+seconds.toFixed(2)+' 秒 · '+fpsSummary : '—'}</span>
+          {sourceDuration !== undefined && positive(sourceDuration) && <span>源图时长 {sourceDuration.toFixed(2)} 秒</span>}
         </div>
       </Panel>
     </div>

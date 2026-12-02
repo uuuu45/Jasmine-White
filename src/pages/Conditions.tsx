@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, FolderOpen, Image, Layers3, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, FolderOpen, Image, Layers3, RefreshCw, Save, Trash2 } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
 import { conditionStates, type useConditions, type CaseImage, type Condition } from './useConditions'
 import '../styles/conditions.css'
@@ -22,6 +22,7 @@ const stageOrder: Record<Condition['status'], number> = {
 
 const sortColumns = [
   { key: 'name', label: '工况名称', value: (row: Condition) => row.name },
+  { key: 'capture', label: '拍摄频率 (Hz)', value: (row: Condition) => row.captureFps ?? null },
   { key: 'mode', label: '类型', value: (row: Condition) => properties(row.name).mode },
   { key: 'power', label: '功率', value: (row: Condition) => properties(row.name).power },
   { key: 'frames', label: '原始图片', value: (row: Condition) => row.frames },
@@ -51,6 +52,28 @@ function Status({ row }: { row: Condition }) {
     <span className="case-status" data-stage={row.status} title={row.problem ?? undefined}>{conditionStates[row.status]}</span>
     {row.pod && <span className="case-status" data-stage="rendered" title={podDetails || undefined}>POD 已完成</span>}
   </div>
+}
+
+function CaptureFpsField({ row, disabled, save }: {
+  row: Condition
+  disabled: boolean
+  save: (name: string, value: string) => Promise<boolean>
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const saved = row.captureFps == null ? '' : String(row.captureFps)
+  const value = draft ?? saved
+  const dirty = value.trim() !== saved
+  return <form className="case-capture-fps" onSubmit={async event => {
+    event.preventDefault()
+    if (!disabled && dirty && await save(row.name, value)) setDraft(null)
+  }}>
+    <input aria-label={`${row.name} 的拍摄频率 (Hz)`} title="输入相机拍摄频率。清空后保存可删除设置。"
+      inputMode="decimal" autoComplete="off" placeholder="—" value={value} disabled={disabled}
+      onChange={event => setDraft(event.target.value)}
+      onKeyDown={event => { if (event.key === 'Escape') setDraft(null) }} />
+    <button className="button" type="submit" aria-label={`保存 ${row.name} 的拍摄频率`}
+      title="保存拍摄频率" disabled={disabled || !dirty}><Save size={14} aria-hidden="true" /></button>
+  </form>
 }
 
 function CaseFrame({ root, name, sample }: { root: string; name: string; sample: string }) {
@@ -204,6 +227,9 @@ export function Conditions({ model }: { model: ReturnType<typeof useConditions> 
     </form>
     {busy && <div className="notice" role="status">{busy}</div>}
     {message && <div className={`experiment-notice ${message.error ? 'error' : ''}`} role={message.error ? 'alert' : 'status'}>{message.text}</div>}
+    {snapshot?.captureFpsProblem && <div className="experiment-notice error" role="alert">
+      无法读取拍摄频率：{snapshot.captureFpsProblem}
+    </div>}
     <div className="summary">
       {metrics.map(([label, value]) => <div className="metric" key={label}>
         <span>{label}</span><strong>{snapshot ? value.toLocaleString() : '—'}</strong>
@@ -245,18 +271,20 @@ export function Conditions({ model }: { model: ReturnType<typeof useConditions> 
             <tbody>
               {displayed.map(row => {
                 const { mode, power } = properties(row.name)
-                return <tr key={row.name} className={row.name === activeName ? 'active-case' : ''}>
+                return <tr key={`${snapshot?.root}/${row.name}`} className={row.name === activeName ? 'active-case' : ''}>
                   <td><input type="checkbox" aria-label={`选择 ${row.name}`} checked={selected.has(row.name)}
                     onChange={event => model.changeSelection([row.name], event.target.checked)} /></td>
                   <td><button className="case-name" type="button" aria-pressed={row.name === activeName}
                     onClick={() => model.setActiveName(row.name)} title={row.name}>{row.name}</button></td>
+                  <td><CaptureFpsField row={row} save={model.saveCaptureFps}
+                    disabled={!model.desktop || Boolean(busy || snapshot?.captureFpsProblem) || model.path.trim() !== snapshot?.root} /></td>
                   <td>{mode ?? '—'}</td><td>{power ?? '—'}</td>
                   <td>{row.frames.toLocaleString()}</td><td>{row.problem ? '—' : row.dat.toLocaleString()}</td>
                   <td>{row.problem ? '—' : row.png.toLocaleString()}</td><td><Status row={row} /></td>
                   <td>{row.modified === null ? '—' : timeFormat.format(row.modified * 1000)}</td>
                 </tr>
               })}
-              {!displayed.length && <tr><td colSpan={9}>
+              {!displayed.length && <tr><td colSpan={sortColumns.length + 1}>
                 <Empty icon={Layers3} label={snapshot ? '暂无匹配工况' : '尚未读取实验目录'}
                   detail={snapshot ? '可以修改搜索或状态筛选' : '输入实验目录，或先在实验准备页生成目录'} />
               </td></tr>}
