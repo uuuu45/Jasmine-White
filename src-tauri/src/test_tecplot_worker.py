@@ -13,6 +13,11 @@ import tecplot_worker as worker
 
 
 class InstantColorRangesTest(unittest.TestCase):
+    def test_interactive_color_sampling_can_be_bounded_without_changing_export(self):
+        self.assertEqual(len(worker.sample_positions(3999, 10)), 10)
+        self.assertEqual(len(worker.sample_positions(3999)), 200)
+        self.assertEqual(worker.sample_positions(20, 10), worker.sample_positions(20))
+
     def render(self, settings, frame_count, shared=None, names=None):
         observed = []
 

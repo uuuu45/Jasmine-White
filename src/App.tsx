@@ -149,6 +149,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       {item.id === 'experiment' && <Experiment model={experiment} />}
       {item.id === 'conditions' && <Conditions model={conditions} />}
       {item.id === 'parameters' && <Parameters root={root} toolchain={toolchain} model={preprocessing} conditions={conditions}
+        active={item.id === current.id}
         batchBusy={batch.busy} runningBatch={batch.jobs.find(job => job.status === 'running' && job.stage !== 'tecplot')}
         previewEnabled={previewEnabled} trialEnabled={trialEnabled} />}
       {item.id === 'run' && <PivBatch key={root} root={root} visible={current.id === item.id} toolchain={toolchain} preprocessing={preprocessing} model={batch} conditions={conditions} python={trialEnabled} pythonPreprocessing={previewEnabled} />}

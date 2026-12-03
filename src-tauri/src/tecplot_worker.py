@@ -313,8 +313,10 @@ def read_mean(sources, first, units, calibration, phase, postprocess=None):
     return postprocess(result, mean=True) if postprocess else result
 
 
-def sample_positions(total):
+def sample_positions(total, max_samples=None):
     count = max(1, math.ceil(total * .05))
+    if max_samples is not None:
+        count = min(count, max_samples)
     # A stable random sample makes repeated exports of the same ordered input reproducible.
     return sorted(random.Random(0).sample(range(total), count))
 
@@ -341,8 +343,8 @@ def range_upper(values, mode):
 
 
 def sample_instant_ranges(sources, prepared, products, units, calibration, mode, postprocess=None,
-                          reader=read_frame, prepared_index=0):
-    positions = sample_positions(len(sources))
+                          reader=read_frame, prepared_index=0, max_samples=None):
+    positions = sample_positions(len(sources), max_samples)
     total = len(positions)
     progress('sample', 0, total, f'抽样 {total}/{len(sources)} 帧计算瞬态色标。')
     peaks = {}
@@ -1400,7 +1402,8 @@ def execute_speed(request):
         ranges = get_ranges(settings, request.get('sharedRanges') if use_shared else None, ['speed'], units)
     elif mode in ('auto_robust', 'auto_full'):
         ranges = sample_instant_ranges(sources, first, ['speed'], units, calibration, mode,
-                                       reader=read_speed_frame, prepared_index=index)
+                                       reader=read_speed_frame, prepared_index=index,
+                                       max_samples=10 if preview is not None else None)
     else:
         raise ValueError('未知的 Tecplot 色标方式。')
     custom = (settings.get('instantTemplates') or {}).get('speed') or settings.get('template')

@@ -27,6 +27,10 @@ pub(crate) fn sample_positions(total: usize) -> Vec<usize> {
     stratified_positions(total, total.div_ceil(10).max(10))
 }
 
+pub(crate) fn preview_positions(total: usize) -> Vec<usize> {
+    stratified_positions(total, MAX_PAIRS)
+}
+
 fn stratified_positions(total: usize, count: usize) -> Vec<usize> {
     let count = total.min(count);
     // Reuse the same sample for an unchanged time sequence.
@@ -161,6 +165,16 @@ pub(crate) fn generate(
 #[cfg(test)]
 mod tests {
     use super::sample_positions;
+
+    #[test]
+    fn formal_preview_is_bounded_without_changing_the_export_sample() {
+        let preview = super::preview_positions(3999);
+        assert_eq!(preview.len(), 10);
+        assert_eq!(sample_positions(3999).len(), 400);
+        for (stratum, position) in preview.into_iter().enumerate() {
+            assert!((stratum * 3999 / 10..(stratum + 1) * 3999 / 10).contains(&position));
+        }
+    }
 
     #[test]
     fn preview_reads_pairs_from_the_whole_sequence_without_crossing_pair_boundaries() {

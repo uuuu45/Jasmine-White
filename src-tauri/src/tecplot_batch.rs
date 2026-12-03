@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, TryLockError},
     time::SystemTime,
 };
 use tauri::{ipc::Channel, AppHandle, Manager};
@@ -247,12 +247,12 @@ pub(crate) async fn prepare_tecplot_piv_preview(
 ) -> Result<PivPreviewReady, String> {
     blocking(move || {
         let _preview = piv_tecplot_preview::PREVIEW_JOB.try_lock().map_err(|_| "已有 MATLAB 预览正在生成。")?;
-        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待当前 PIVlab 任务完成后再生成预览。")?;
         let directory = experiment_root(&root)?;
         let folder = selected_case(&directory, &case)?;
         if let Ok(formal) = choose_dat(&dat_stage(&folder)?, None) {
             return Ok(PivPreviewReady { frames: formal.files.len(), matlab_preview: false });
         }
+        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待当前 PIVlab 任务完成后再生成预览。")?;
         let path = piv_tecplot_preview::generate(&root, &case, &preprocessing, |path| read_batch(path, true).is_ok(), |progress| {
             let _ = on_progress.send(progress);
         })?;
@@ -603,7 +603,6 @@ pub(crate) async fn preview_tecplot_case(app: AppHandle, root: String, case: Str
     blocking(move || {
         validate_seed_points(&points)?;
         let _job = TECPLOT_JOB.try_lock().map_err(|_| "已有 Tecplot 任务正在运行。")?;
-        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再预览。")?;
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
         let configuration = preview_configuration(&root, &folder, draft.as_ref())?;
@@ -652,7 +651,6 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
     draft: Option<PreviewDraft>, preprocessing: Option<Settings>, automatic: Option<bool>) -> Result<FieldPreviewResult, String> {
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     blocking(move || {
-        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待 PIV 批处理完成后再读取速度场。")?;
         let root = experiment_root(&root)?;
         let folder = selected_case(&root, &case)?;
         let config = preview_configuration(&root, &folder, draft.as_ref())?;
@@ -666,25 +664,29 @@ pub(crate) async fn preview_tecplot_field(app: AppHandle, root: String, case: St
         if !(1..=total).contains(&frame) {
             return Err(format!("预览帧必须在 1–{total} 之间。"));
         }
-        let mut cache_session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
-        let cached = cache_session.as_ref().filter(|session| session.case == folder && session.input == input);
-        if let Some(previous) = cached.filter(|session| session.result.preview.frame == frame && session.automatic == automatic) {
-            return Ok(previous.result.clone());
-        }
+        let range = {
+            let session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法读取速度场预览。")?;
+            let cached = session.as_ref().filter(|session| session.case == folder && session.input == input);
+            if let Some(previous) = cached.filter(|session| session.result.preview.frame == frame && session.automatic == automatic) {
+                return Ok(previous.result.clone());
+            }
+            cached.map(|session| session.result.preview.range)
+        };
         let preview_request = PreviewRequest { frame, points: Vec::new(), direction: StreamDirection::Both,
-            embedded: true, auto_seeds: automatic, range: cached.map(|session| session.result.preview.range) };
+            embedded: true, auto_seeds: automatic, range };
         fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let workspace = JobDirectory::create(&cache, &format!("tecplot-field-{}", job_id()?))?;
         let output = workspace.0.join("output");
         let request = RenderRequest { sources: &dat.files[..total], output: &output, exe: None,
             settings: &input.settings, shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true,
             preview: Some(&preview_request),
-            seed_sample_positions: automatic.then(|| piv_tecplot_preview::sample_positions(total)) };
+            seed_sample_positions: automatic.then(|| piv_tecplot_preview::preview_positions(total)) };
         let rendered: WorkerFieldPreview = invoke_worker(&crate::builtin_python::executable()?, &workspace.0, &request, None)?;
         rendered.field.validate()?;
         let result = FieldPreviewResult { preview: rendered.preview, picker_png: preview_image(&output.join("picker.png"), &output)?,
             field: rendered.field, matlab_preview };
-        *cache_session = Some(FieldPreviewSession { case: folder, input, result: result.clone(), automatic });
+        let mut session = TECPLOT_FIELD_PREVIEW.lock().map_err(|_| "无法保存速度场预览。")?;
+        *session = Some(FieldPreviewSession { case: folder, input, result: result.clone(), automatic });
         Ok(result)
     }).await
 }
@@ -788,9 +790,27 @@ pub(crate) async fn run_tecplot_case(
     root: String, case: String, dat_path: Option<String>, on_progress: Channel<RenderProgress>,
 ) -> Result<RenderResult, String> {
     blocking(move || {
-        let _job = TECPLOT_JOB.try_lock().map_err(|_| "已有 Tecplot 出图任务正在运行。")?;
+        let waiting = |message: &str| {
+            let _ = on_progress.send(RenderProgress { phase: "read".into(), completed: 0, total: 1,
+                message: Some(message.into()), details: None, ranges: None });
+        };
+        let _job = match TECPLOT_JOB.try_lock() {
+            Ok(job) => job,
+            Err(TryLockError::WouldBlock) => {
+                waiting("等待当前 Tecplot 任务结束后开始出图。");
+                TECPLOT_JOB.lock().map_err(|_| "无法取得 Tecplot 任务锁。")?
+            }
+            Err(TryLockError::Poisoned(_)) => return Err("无法取得 Tecplot 任务锁。".into()),
+        };
         // Keep the PIV reset and publish paths away from the files being rendered.
-        let _piv = PIV_JOB.try_lock().map_err(|_| "请等待正在运行的 PIV 批处理完成，再开始 Tecplot 出图。")?;
+        let _piv = match PIV_JOB.try_lock() {
+            Ok(job) => job,
+            Err(TryLockError::WouldBlock) if matches!(piv_tecplot_preview::PREVIEW_JOB.try_lock(), Err(TryLockError::WouldBlock)) => {
+                waiting("等待 MATLAB 预览 DAT 生成后开始出图。");
+                PIV_JOB.lock().map_err(|_| "无法取得 PIV 任务锁。")?
+            }
+            Err(_) => return Err("请等待正在运行的 PIV 批处理完成，再开始 Tecplot 出图。".into()),
+        };
         let directory = experiment_root(&root)?;
         let (_, folder) = case_directories(&directory)?.into_iter().find(|(name, _)| *name == case)
             .ok_or("工况目录已不存在或不属于当前实验。")?;
