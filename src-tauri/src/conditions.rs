@@ -196,6 +196,7 @@ fn published_pngs(root: &Path) -> Result<usize, String> {
             let parent = path.parent().unwrap_or(root);
             let parent_name = parent.file_name().unwrap_or_default().to_string_lossy();
             name.starts_with('.')
+                || crate::tecplot_batch::render_pending(path)
                 || (name == "data"
                     && parent.parent() == Some(root)
                     && (parent_name == "mean" || parent_name.starts_with("mean_first_")))

@@ -54,7 +54,7 @@ fn artifacts(
     let mut files = Artifacts::default();
     let mut error = None;
     let hidden = |path: &Path| path != root && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
-    scan_files(root, hidden, |entry| {
+    scan_files(root, |path| hidden(path) || crate::tecplot_batch::render_pending(path), |entry| {
         if hidden(entry.path()) || !accepts(&extension(entry.path())) {
             return;
         }

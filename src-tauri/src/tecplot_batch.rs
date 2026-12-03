@@ -3,17 +3,17 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, TryLockError},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use tauri::{ipc::Channel, AppHandle, Manager};
 
 use crate::{
     conditions::{blocking, case_directories, experiment_root, extension},
-    experiment::{directory_exists, is_link, publish_export, stage_name, RESULTS_STAGE},
+    experiment::{directory_exists, is_link, stage_name, RESULTS_STAGE},
     piv_batch::{configuration, dat_stage, Progress},
     piv_dat::{frame_number, nested_id, published_marker},
     piv_tecplot_preview,
@@ -26,6 +26,7 @@ use crate::{
 
 const WORKER: &str = "tecplot_worker.py";
 const VORTICITY_STYLE: &str = "tecplot_vorticity_pixel.sty";
+const PENDING_RENDER: &str = ".tecplot-pending";
 const REQUIRED_VARIABLES: [&str; 5] = ["x", "y", "u", "v", "isNaN"];
 pub(crate) static TECPLOT_JOB: Mutex<()> = Mutex::new(());
 static TECPLOT_PREVIEW: Mutex<Option<PreviewSession>> = Mutex::new(None);
@@ -842,35 +843,61 @@ pub(crate) async fn run_tecplot_case(
         }
         let id = job_id()?;
         let scratch = JobDirectory::create(&results, &format!(".tecplot-{id}"))?;
-        let output = scratch.0.join("output");
+        let output = reserve_render(&results)?;
         let request = RenderRequest { sources, output: &output, exe: Some(&tools.exe), settings,
             shared_ranges: settings.shared_ranges.as_ref(), speed_workflow: true, preview: None,
             seed_sample_positions: Some(piv_tecplot_preview::sample_positions(sources.len())) };
-        let rendered: RenderResult = invoke_worker(&tools.python, &scratch.0, &request, Some(&on_progress))?;
-        let template = rendered.template.strip_prefix(&output).map_err(|_| "Tecplot 返回了目录外的模板路径。")?;
-        if rendered.files == 0 || rendered.path != output || !directory_exists(&output)?
+        let retained = |error| format!("{error} 已生成的文件保留在 {}", output.display());
+        let rendered: RenderResult = invoke_worker(&tools.python, &scratch.0, &request, Some(&on_progress))
+            .map_err(retained)?;
+        if rendered.files == 0 || rendered.path != output || !rendered.template.starts_with(&output)
+            || !directory_exists(&output).map_err(retained)?
             || !fs::symlink_metadata(&rendered.template).is_ok_and(|meta| meta.is_file() && !is_link(&meta) && meta.len() > 0)
             || !dunce::canonicalize(&rendered.template).is_ok_and(|canonical| canonical == rendered.template)
         {
-            return Err("Tecplot 出图结果不完整，无法发布。".into());
+            return Err(retained("Tecplot 出图结果不完整，无法发布。".into()));
         }
-        let target = publish_render(&output, &results)?;
+        finish_render(&output).map_err(retained)?;
         let _ = on_progress.send(RenderProgress { phase: "publish".into(), completed: rendered.files,
             total: rendered.files, message: None, details: None, ranges: None });
-        Ok(RenderResult { template: target.join(template), path: target, files: rendered.files })
+        Ok(rendered)
     }).await
 }
 
-fn publish_render(output: &Path, results: &Path) -> Result<PathBuf, String> {
+fn reserve_render(results: &Path) -> Result<PathBuf, String> {
     for number in 1..=u32::MAX {
         let target = results.join(format!("Tecplot_{number:02}"));
-        match publish_export(output, &target) {
-            Ok(()) => return Ok(target),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("Tecplot 出图结果发布失败：{error}")),
+        match fs::create_dir(&target) {
+            Ok(()) => {
+                File::create_new(target.join(PENDING_RENDER)).map_err(|error| {
+                    format!("无法准备 Tecplot 输出目录 {}：{error}", target.display())
+                })?;
+                return Ok(target);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("无法创建 Tecplot 输出目录 {}：{error}", target.display())),
         }
     }
     Err("Tecplot 输出编号已用完。".into())
+}
+
+pub(crate) fn render_pending(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("Tecplot_"))
+        && !fs::symlink_metadata(path.join(PENDING_RENDER)).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn finish_render(output: &Path) -> Result<(), String> {
+    let marker = output.join(PENDING_RENDER);
+    for attempt in 0..=5 {
+        match fs::remove_file(&marker) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 5 && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(format!("Tecplot 无法标记出图完成：{error}。")),
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -886,14 +913,53 @@ mod tests {
     );
 
     #[test]
-    fn publish_render_keeps_existing_batch() -> Result<(), String> {
+    fn reservation_keeps_existing_batch() -> Result<(), String> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
         let existing = JobDirectory::create(&fixture.0, "Tecplot_01")?;
-        let pending = JobDirectory::create(&fixture.0, "pending")?;
-        let output = publish_render(&pending.0, &fixture.0)?;
+        let output = reserve_render(&fixture.0)?;
         assert_eq!(output, fixture.0.join("Tecplot_02"));
         assert!(existing.0.is_dir());
-        assert!(output.is_dir());
+        assert!(!render_pending(&existing.0));
+        assert!(render_pending(&output));
+        finish_render(&output)?;
+        assert!(!render_pending(&output));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_render_when_windows_is_using_an_output() -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let output = reserve_render(&fixture.0)?;
+        let image = output.join("frame.png");
+        fs::write(&image, b"rendered frame").map_err(|error| error.to_string())?;
+        let _in_use = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(&image).map_err(|error| error.to_string())?;
+        finish_render(&output)?;
+        assert!(image.is_file());
+        assert!(!render_pending(&output));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_completion_preserves_rendered_files() -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &job_id()?)?;
+        let output = reserve_render(&fixture.0)?;
+        let image = output.join("frame.png");
+        fs::write(&image, b"rendered frame").map_err(|error| error.to_string())?;
+        let marker = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(output.join(PENDING_RENDER)).map_err(|error| error.to_string())?;
+        assert!(finish_render(&output).is_err());
+        assert!(render_pending(&output));
+        assert_eq!(fs::read(image).map_err(|error| error.to_string())?, b"rendered frame");
+        drop(marker);
+        finish_render(&output)?;
+        assert!(!render_pending(&output));
         Ok(())
     }
 
