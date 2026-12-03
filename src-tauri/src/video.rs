@@ -221,6 +221,7 @@ pub async fn scan_video_sequences(root: String, source: Source) -> Result<Vec<Se
                 if entry.depth() == 0 { return true; }
                 let name = entry.file_name().to_string_lossy();
                 entry.file_type().is_dir() && !name.starts_with('.') &&
+                    (source != Source::Tecplot || !crate::tecplot_batch::render_pending(entry.path())) &&
                     (entry.depth() != 2 || source.stage(&name)) &&
                     (entry.depth() <= 2 || source != Source::Preprocessed ||
                         entry.path().strip_prefix(&root).is_ok_and(|path| Source::preprocessed_path(path, false))) &&
@@ -365,6 +366,11 @@ pub async fn export_video(request: Export, on_progress: Channel<Progress>) -> Re
         let resolved = dunce::canonicalize(&folder).map_err(|error| error.to_string())?;
         if resolved != folder || !request.source.accepts(relative) {
             return Err("图片序列路径发生变化，请重新扫描。".into());
+        }
+        if request.source == Source::Tecplot && folder.ancestors().take_while(|path| *path != root)
+            .any(crate::tecplot_batch::render_pending)
+        {
+            return Err("Tecplot 出图尚未完成。".into());
         }
         let _sequence = if request.source == Source::Preprocessed {
             let stage = folder.parent().and_then(Path::parent).ok_or("预处理目录无效。")?;
