@@ -205,14 +205,17 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
   const locked = disabled || pending || editingLocked
 
   useEffect(() => {
-    if (disabled || !canPreview || typeof frame !== 'number') return
+    if (disabled || !canPreview || typeof frame !== 'number') {
+      setPending(false)
+      return
+    }
     let superseded = false
+    setPending(true)
+    setMessage(undefined)
     const timer = window.setTimeout(() => {
       // The backend reads one preview at a time, including during a case change.
       previewQueue = previewQueue.then(async () => {
         if (superseded) return
-        setPending(true)
-        setMessage(undefined)
         setNative(undefined)
         try {
           const { root, case: name, draft, preprocessing } = JSON.parse(request)
@@ -229,7 +232,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
             setMessage({ text, error: !text.startsWith('此工况暂无正式 DAT') })
           }
         } finally {
-          setPending(false)
+          if (!superseded) setPending(false)
         }
       })
     }, 250)
@@ -303,6 +306,7 @@ export function TecplotStreamlineEditor({ request, units, global, coordinates, d
       优先使用自动网格选点
     </label>
     {automatic && <Toggle checked={showSeedMesh} onChange={onShowSeedMesh}>显示选点网格</Toggle>}
+    {preview && preview.total > 100 && <small>预览最多抽取 10 帧，正式出图按批次比例统计。</small>}
     <div className="tecplot-seed-toolbar">
       <label className="field"><span>预览帧{preview ? `（共 ${preview.total} 帧）` : ''}</span>
         <input type="number" min={1} max={preview?.total} step={1} value={frame} disabled={editingLocked}

@@ -128,8 +128,9 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const [globalTarget, setGlobalTarget] = useState<{ root: string; name: string }>()
   const [caseTarget, setCaseTarget] = useState<{ root: string; name: string }>()
   const target = global ? globalTarget : caseTarget
-  const current = (target?.root === root ? cases.find(item => item.name === target.name) : undefined)
-    ?? (global ? cases.find(item => item.dat > 0) : undefined) ?? cases[0]
+  const globalCase = (globalTarget?.root === root ? cases.find(item => item.name === globalTarget.name) : undefined)
+    ?? cases.find(item => item.dat > 0) ?? cases[0]
+  const current = (target?.root === root ? cases.find(item => item.name === target.name) : undefined) ?? globalCase
   const name = current?.name
   const local = global ? undefined : name
   const caseKey = JSON.stringify([root, name])
@@ -149,13 +150,13 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
   const [busy, setBusy] = useState(false)
   const [selection, setSelection] = useState<{ root: string; names: string[] }>()
-  const [generation, setGeneration] = useState<{ root: string; pending: boolean; text: string; errors: string[]; step?: PreviewStep }>()
+  const [generation, setGeneration] = useState<{ key: string; pending: boolean; text: string; errors: string[]; step?: PreviewStep }>()
   const generating = generation?.pending === true
   const batchPhase = runningBatch?.activePhase
   const batchStep = batchPhase && runningBatch?.steps[batchPhase]
-  const previewCases = cases.filter(item => item.frames >= 2 && !item.dat)
+  const previewCases = cases.filter(item => item.frames >= 2 && !item.dat && (global || item.name === name))
   const selected = selection?.root === root ? selection.names : name ? [name] : []
-  const requestedCases = previewCases.filter(item => selected.includes(item.name))
+  const requestedCases = global ? previewCases.filter(item => selected.includes(item.name)) : previewCases
   const experimentSettings = speedSettings(profiles[root]?.settings)
   const experimentSeeds = profiles[root]?.settings.streamlineSeeds
   const caseProfile = profiles[caseKey]
@@ -288,17 +289,17 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   }
 
   async function generatePreviews() {
-    if (generating || batchBusy || previewUnavailable || !requestedCases.length) return
+    if (!active || generating || batchBusy || previewUnavailable || !requestedCases.length) return
     const errors: string[] = []
     const results: string[] = []
     const completed: string[] = []
     for (const [index, item] of requestedCases.entries()) {
       const text = `MATLAB 预览 ${index + 1}/${requestedCases.length} · ${item.name}`
-      setGeneration({ root, pending: true, text, errors: [...errors] })
+      setGeneration({ key, pending: true, text, errors: [...errors] })
       const onProgress = new Channel<BatchEvent>()
       onProgress.onmessage = step => {
         if (!('completed' in step) || step.skipped || !step.total || !Object.hasOwn(phaseLabels, step.phase)) return
-        setGeneration(previous => previous?.root === root && previous.pending && previous.text === text
+        setGeneration(previous => previous?.key === key && previous.pending && previous.text === text
           ? { ...previous, step } : previous)
       }
       try {
@@ -311,7 +312,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
         errors.push(`${item.name} · ${String(error)}`)
       }
     }
-    setGeneration({ root, pending: false, text: results.join('；'), errors })
+    setGeneration({ key, pending: false, text: results.join('；'), errors })
     if (completed.length && !completed.includes(name ?? '')) {
       const changeTarget = global ? setGlobalTarget : setCaseTarget
       changeTarget({ root, name: completed[0] })
@@ -455,26 +456,27 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     </div>
     {root && <Panel title="MATLAB 预览 DAT" className="tecplot-panel">
       <div className="tecplot-preview-cases" role="group" aria-label="预览 DAT 工况">
-        {previewCases.map(item => <Toggle key={item.name} checked={selected.includes(item.name)} disabled={generating}
+        {global && previewCases.map(item => <Toggle key={item.name} checked={selected.includes(item.name)} disabled={generating}
           onChange={checked => setSelection(previous => {
             const names = previous?.root === root ? previous.names : selected
             return { root, names: checked ? [...names, item.name] : names.filter(name => name !== item.name) }
           })}>{item.name}</Toggle>)}
-        {!previewCases.length && <small>暂无需要预跑的工况。</small>}
+        {!previewCases.length && <small>{!global && current?.dat ? '已使用当前工况的正式 DAT。' : '暂无需要预跑的工况。'}</small>}
+        {!global && previewCases.length > 0 && <small>{name}</small>}
       </div>
-      <button type="button" className="button" disabled={!desktop || busy || generating || batchBusy || Boolean(previewUnavailable)
+      <button type="button" className="button" disabled={!desktop || !active || busy || generating || batchBusy || Boolean(previewUnavailable)
         || !requestedCases.length} onClick={() => void generatePreviews()}>
         {generating ? '正在生成…' : automatic ? '预跑并生成流线预览' : '生成分层抽样 DAT'}
       </button>
       {previewUnavailable && <small>{previewUnavailable}</small>}
-      {generation?.root === root && generating
+      {generation?.key === key && generating
         ? <PreviewProgress status={generation.text} starting="正在准备预览 DAT" step={generation.step} />
         : batchBusy && previewCases.length > 0 && <PreviewProgress
           status={runningBatch ? `等待 PIVlab 任务完成 · ${runningBatch.name}` : '等待当前批处理完成'}
           starting="预览 DAT 暂未开始"
           step={batchPhase && batchStep && !batchStep.skipped && batchStep.total > 0 ? { ...batchStep, phase: batchPhase } : undefined} />}
-      {generation?.root === root && !generating && generation.text && <small role="status">{generation.text}</small>}
-      {generation?.root === root && generation.errors.length > 0 && <ul role="alert">
+      {generation?.key === key && !generating && generation.text && <small role="status">{generation.text}</small>}
+      {generation?.key === key && generation.errors.length > 0 && <ul role="alert">
         {generation.errors.map(error => <li key={error}>{error}</li>)}
       </ul>}
     </Panel>}
