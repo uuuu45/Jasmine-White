@@ -1,6 +1,6 @@
 [package]
 name = "jasmine-white"
-version = "4.19.2"
+version = "5.0.0"
 description = "Jasmine White"
 edition = "2021"
 

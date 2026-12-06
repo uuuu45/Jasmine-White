@@ -1,18 +1,106 @@
-import { useState } from 'react'
-import { ChevronLeft, ChevronRight, Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus } from 'lucide-react'
+import { useId, useRef, useState } from 'react'
+import { ChevronDown, ChevronLeft, ChevronRight, Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus, X } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
-import type { ExperimentPreparation } from './useExperimentPreparation'
+import type { CustomCaseDraft, ExperimentPreparation } from './useExperimentPreparation'
 import '../styles/experiment.css'
 
-const numericFields = [
-  ['angle', '角度 (°)', 0, 360],
-  ['start', '起始功率编号', 0, 999999],
-  ['maximum', '最大功率编号', 0, 999999],
-  ['step', '功率步长', 1, undefined],
-  ['repeats', '每工况组数', 1, 999],
+const rangeFields = [
+  ['start', '起始编号', 0, 999999],
+  ['maximum', '最大编号', 0, 999999],
+  ['step', '编号步长', 1, undefined],
 ] as const
 
 const ratesPerPage = 8
+
+function PrefixField({ label, value, history, onChange, onRemember, onForget }: {
+  label: string; value: string; history: string[]; onChange: (prefix: string) => void
+  onRemember: (prefix: string) => void; onForget: (prefix: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const id = useId()
+  const toggle = useRef<HTMLButtonElement>(null)
+
+  return <div className="experiment-prefix field" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+  }} onKeyDown={event => {
+    if (event.key === 'Escape' && open && !event.nativeEvent.isComposing) {
+      setOpen(false)
+      toggle.current?.focus()
+    }
+  }}>
+    <label htmlFor={id}>{label}</label>
+    <div className="experiment-prefix-input">
+      <input id={id} aria-label={label} autoComplete="off" spellCheck={false} value={value} placeholder="输入前缀"
+        onChange={event => onChange(event.target.value)} onBlur={() => onRemember(value)} onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            onRemember(value)
+            setOpen(false)
+          } else if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setOpen(true)
+            toggle.current?.focus()
+          }
+        }} />
+      <button className="button" ref={toggle} type="button" aria-label={`${label} 的输入记录`}
+        aria-expanded={open} aria-controls={`${id}-history`} onClick={() => setOpen(previous => !previous)}>
+        <ChevronDown size={16} aria-hidden="true" />
+      </button>
+    </div>
+    <div id={`${id}-history`} className="experiment-prefix-history" hidden={!open}>
+      {history.length ? <ul aria-label={`${label} 的输入记录`}>
+        {history.map(prefix => <li key={prefix}>
+          <button type="button" className="experiment-prefix-option" data-prefix-option onClick={() => {
+            onChange(prefix)
+            onRemember(prefix)
+            setOpen(false)
+            toggle.current?.focus()
+          }}>{prefix}</button>
+          <button type="button" className="experiment-prefix-remove" title={`删除 ${prefix} 的记录`}
+            aria-label={`删除前缀 ${prefix} 的记录`} onClick={() => {
+              toggle.current?.focus()
+              onForget(prefix)
+            }}><X size={15} aria-hidden="true" /></button>
+        </li>)}
+      </ul> : <small>暂无输入记录</small>}
+    </div>
+  </div>
+}
+
+function CustomCases({ model }: { model: ExperimentPreparation }) {
+  const { draft, addCustomCase, changeCustomCase, removeCustomCase, pasteCustomCases } = model
+  return <fieldset className="wide experiment-naming-group experiment-custom-cases">
+    <legend>工况设置</legend>
+    <div className="table-wrap">
+      <table className="experiment-custom-table" aria-label="自定义工况">
+        <thead><tr><th scope="col">工况名称</th><th scope="col">组数</th><th scope="col">增益前缀</th><th scope="col" aria-label="操作" /></tr></thead>
+        <tbody>{draft.customCases.map((row, index) => <tr key={row.id}>
+          <td><input type="text" aria-label={`第 ${index + 1} 行工况名称`} value={row.name} spellCheck={false}
+            onChange={event => changeCustomCase(row.id, { name: event.target.value })} onPaste={event => {
+              const names = event.clipboardData.getData('text/plain').split(/\r\n?|\n/).map(name => name.trim()).filter(Boolean)
+              if (names.length < 2) return
+              event.preventDefault()
+              pasteCustomCases(row.id, names)
+            }} /></td>
+          <td><input type="number" aria-label={`第 ${index + 1} 行组数`} min={1} max={999} step={1} value={row.repeats}
+            onChange={event => changeCustomCase(row.id, { repeats: event.target.value })} /></td>
+          <td><select aria-label={`第 ${index + 1} 行增益前缀`} value={row.gain}
+            onChange={event => changeCustomCase(row.id, { gain: event.target.value as CustomCaseDraft['gain'] })}>
+            <option value="original">无前缀</option><option value="gain">gain</option>
+            <option value="nogain">nogain</option><option value="both">两种都生成</option>
+          </select></td>
+          <td><button type="button" className="button experiment-custom-remove" aria-label={`删除第 ${index + 1} 行工况`}
+            onClick={() => removeCustomCase(row.id)}><X size={16} aria-hidden="true" /></button></td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    <div className="row experiment-custom-actions">
+      <button type="button" className="button" onClick={addCustomCase}><Plus size={16} aria-hidden="true" />添加工况</button>
+      <small>名称栏支持一次粘贴多行。</small>
+    </div>
+  </fieldset>
+}
 
 function CaseSampleRates({ preview, edits, disabled, onChange }: {
   preview: NonNullable<ExperimentPreparation['preview']>
@@ -52,8 +140,14 @@ function CaseSampleRates({ preview, edits, disabled, onChange }: {
 export function Experiment({ model }: { model: ExperimentPreparation }) {
   const {
     draft, preview, activeExperiment, busy, notice, desktop, update, updateCaseSampleRate,
-    browse, previewDirectories, generateDirectories,
+    prefixHistory, rememberPrefix, forgetPrefix, browse, previewDirectories, generateDirectories,
   } = model
+
+  function prefix(field: 'prefixA' | 'prefixB', label: string) {
+    return <PrefixField label={label} value={draft[field]} history={prefixHistory[field]}
+      onChange={value => update(field, value)} onRemember={value => rememberPrefix(field, value)}
+      onForget={value => forgetPrefix(field, value)} />
+  }
 
   return <>
     <div className="context experiment-context">
@@ -83,8 +177,17 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
           {draft.mode === 'parameters' ? <>
             <Field label="日期 (YYMMDD)" type="text" inputMode="numeric" maxLength={6} value={draft.date}
               onChange={event => update('date', event.target.value)} />
-            {numericFields.map(([key, label, min, max]) => <Field key={key} label={label} type="number"
-              min={min} max={max} step={1} value={draft[key]} onChange={event => update(key, event.target.value)} />)}
+            <Field label="每工况组数" type="number" min={1} max={999} step={1} value={draft.repeats}
+              onChange={event => update('repeats', event.target.value)} />
+            <fieldset className="wide form-grid experiment-naming-group">
+              <legend>工况命名</legend>
+              {prefix('prefixA', '前缀 A')}
+              <Field label="第一段编号" type="number" min={0} max={999999} step={1} value={draft.angle}
+                onChange={event => update('angle', event.target.value)} />
+              {prefix('prefixB', '前缀 B')}
+              {rangeFields.map(([key, label, min, max]) => <Field key={key} label={label} type="number"
+                min={min} max={max} step={1} value={draft[key]} onChange={event => update(key, event.target.value)} />)}
+            </fieldset>
             <fieldset className="wide check-row experiment-gain">
               <legend>增益状态</legend>
               {(['gain', 'nogain'] as const).map(mode => <label key={mode}>
@@ -94,11 +197,7 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
           </> : <>
             <Field wide label="实验目录名" value={draft.customName}
               onChange={event => update('customName', event.target.value)} />
-            <label className="field wide">
-              工况名称（每行一个）
-              <textarea className="experiment-custom-cases" rows={5} spellCheck={false} value={draft.customCases}
-                placeholder={'对照组\n喷流 02'} onChange={event => update('customCases', event.target.value)} />
-            </label>
+            <CustomCases model={model} />
           </>}
           <label className="toggle wide">
             <input type="checkbox" checked={draft.config} onChange={event => update('config', event.target.checked)} />

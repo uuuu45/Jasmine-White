@@ -12,6 +12,7 @@ import type { Toolchain } from './useToolchain'
 
 const tools = ['PIVlab', 'Tecplot'] as const
 const views = ['图像与预处理', 'ROI 与 Mask', '计算与校验'] as const
+const tecplotViews = ['出图设置', '工况校准'] as const
 type View = typeof views[number]
 
 export function Parameters({ root, toolchain, model, conditions, active, batchBusy, runningBatch, previewEnabled, trialEnabled }: {
@@ -29,6 +30,7 @@ export function Parameters({ root, toolchain, model, conditions, active, batchBu
   const tecMissing = toolchain.unavailable('tecplot')
   const [tool, setTool] = useState<typeof tools[number]>('PIVlab')
   const [tecplotOpened, setTecplotOpened] = useState(false)
+  const [tecplotView, setTecplotView] = useState<typeof tecplotViews[number]>(tecplotViews[0])
   const [view, setView] = useState<View>(views[0])
   const [roiOpened, setRoiOpened] = useState(false)
   const [calculationOpened, setCalculationOpened] = useState(false)
@@ -46,6 +48,9 @@ export function Parameters({ root, toolchain, model, conditions, active, batchBu
     <div className="parameter-nav">
       <div className="parameter-subnav" hidden={tool !== 'PIVlab'}>
         <Tabs items={views} value={view} onChange={selectView} label="PIVlab 配置页面" />
+      </div>
+      <div className="parameter-subnav" hidden={tool !== 'Tecplot'}>
+        <Tabs items={tecplotViews} value={tecplotView} onChange={setTecplotView} label="Tecplot 配置页面" />
       </div>
       <Tabs items={tools} value={tool} onChange={next => {
         if (next === 'Tecplot') setTecplotOpened(true)
@@ -70,6 +75,7 @@ export function Parameters({ root, toolchain, model, conditions, active, batchBu
     </div>
     {tecplotOpened && <div className="tab-content" hidden={tool !== 'Tecplot'}>
       <TecplotParameters root={root} cases={cases} unavailable={tecMissing} active={active && tool === 'Tecplot'}
+        showCalibration={tecplotView === '工况校准'}
         preprocessing={model.configuration?.settings ?? defaults} batchBusy={batchBusy} runningBatch={runningBatch}
         previewUnavailable={matlabUnavailable || model.configurationError
           || (model.configuration === undefined || model.saving ? '正在读取预处理参数。' : '')} />

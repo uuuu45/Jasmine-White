@@ -75,6 +75,8 @@ fn main() {
             video::export_video,
             tecplot_config::choose_tecplot_path,
             tecplot_config::inspect_tecplot_paths,
+            tecplot_config::save_case_calibration,
+            tecplot_config::load_case_calibration,
             tecplot_config::load_tecplot_configuration,
             tecplot_batch::save_tecplot_configuration,
             tecplot_batch::inspect_workbench_cases,

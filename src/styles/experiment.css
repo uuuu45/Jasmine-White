@@ -16,16 +16,45 @@
 }
 .experiment-gain { padding-top: 8px; }
 .experiment-gain legend { font-weight: 600; }
-.experiment-custom-cases {
-  width: 100%;
-  padding: 8px 10px;
+.experiment-naming-group {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  row-gap: 10px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-  background: var(--well);
-  font: inherit;
-  resize: vertical;
+  border-radius: var(--radius);
 }
+.experiment-naming-group legend { padding: 0 5px; font-weight: 600; }
+.experiment-prefix { position: relative; }
+.experiment-prefix-input { display: grid; grid-template-columns: minmax(0, 1fr) 38px; gap: 5px; }
+.experiment-prefix-input .button { padding-inline: 0; }
+.experiment-prefix-history {
+  position: absolute;
+  inset: calc(100% + 4px) 0 auto;
+  z-index: 3;
+  max-height: 180px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.experiment-prefix-history ul { list-style: none; margin: 0; padding: 0; }
+.experiment-prefix-history li { display: grid; grid-template-columns: minmax(0, 1fr) 32px; gap: 4px; }
+.experiment-prefix-history button { min-height: 30px; border: 0; border-radius: 4px; background: transparent; color: var(--text); }
+.experiment-prefix-history button:hover, .experiment-prefix-history button:focus-visible { background: var(--accent-wash); }
+.experiment-prefix-option { padding: 3px 7px; text-align: start; overflow-wrap: anywhere; }
+.experiment-prefix-remove { display: grid; place-items: center; padding: 0; }
+.experiment-prefix-history small { display: block; padding: 4px 7px; color: var(--muted); }
+.experiment-custom-table { table-layout: fixed; min-width: 330px; }
+.experiment-custom-table th, .experiment-custom-table td { padding: 4px; }
+.experiment-custom-table th:nth-child(2) { width: 58px; }
+.experiment-custom-table th:nth-child(3) { width: 119px; }
+.experiment-custom-table th:nth-child(4) { width: 38px; }
+.experiment-custom-table input, .experiment-custom-table select { min-width: 0; padding-inline: 6px; }
+.experiment-custom-table .experiment-custom-remove { padding-inline: 6px; }
+.experiment-custom-actions { margin-top: 6px; flex-wrap: wrap; }
+.experiment-custom-actions small { color: var(--muted); }
 .experiment-notice {
   padding: 8px 12px;
   border-inline-start: 2px solid var(--good);

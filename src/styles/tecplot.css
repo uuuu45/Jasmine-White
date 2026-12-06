@@ -71,6 +71,37 @@
 .tecplot-location dd { color: var(--text); }
 .tecplot-calibration .info { gap: 4px; }
 .tecplot-calibration .info div { padding-bottom: 3px; }
+.case-calibration-layout {
+  grid-template-columns: minmax(0, 3fr) minmax(220px, 1fr);
+  grid-template-areas: 'preview case' 'preview settings';
+  grid-template-rows: auto 1fr;
+  align-items: start;
+}
+.case-calibration-case { grid-area: case; }
+.case-calibration-preview { grid-area: preview; }
+.case-calibration-settings { grid-area: settings; }
+.case-calibration-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.case-calibration-frame { display: grid; grid-template-columns: auto minmax(0, 5rem) auto; align-items: center; gap: 6px; }
+.case-calibration-frame input { min-width: 0; }
+.case-calibration-numeric { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.case-calibration-numeric input { min-width: 0; }
+.case-calibration-filename { flex: 1 1 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.case-calibration-image { position: relative; overflow: hidden; width: 100%; margin-inline: auto; background: var(--well); }
+.case-calibration-image img, .case-calibration-image svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.case-calibration-image img { cursor: crosshair; }
+.case-calibration-image svg { pointer-events: none; fill: var(--accent); }
+.case-calibration-image line { stroke: var(--accent); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.case-calibration-circle, .case-calibration-center { fill: none; stroke: var(--accent); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.case-calibration-circle[data-provisional='true'] { stroke-dasharray: 6 5; }
+.case-calibration-summary { margin: 0; gap: 3px; }
+.case-calibration-summary div { padding-bottom: 3px; }
+@media (max-width: 760px) {
+  .case-calibration-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'case' 'preview' 'settings';
+    grid-template-rows: auto;
+  }
+}
 .tecplot-panel .info dt { flex-shrink: 0; }
 .tecplot-panel .info dd { text-align: right; overflow-wrap: anywhere; }
 .tecplot-validation {
