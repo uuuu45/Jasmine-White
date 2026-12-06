@@ -55,6 +55,5 @@ npm.cmd run tauri build -- --bundles nsis -- --locked
 
 ## 第三方素材与代码
 
-- `piv_mask` 几何模块来自 PIV Mask Pro，保留原始 [MIT 许可声明](src-tauri/src/mask_editor/piv_mask/LICENSE)。
 - 归档页蛇形图标来自 Microsoft 的 [VS Code Codicons](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg)，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用，调整了尺寸和颜色。
-- Windows 应用图标根据用户提供的《环世界》角色参考图重绘，加入白茉莉胸针和流线。
+- 应用图标根据《环世界》角色参考图重绘。
