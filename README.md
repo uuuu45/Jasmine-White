@@ -21,9 +21,13 @@
 
 在 PIVPOD 中选择同一个实验根目录，即可查看哪些工况可做 POD 分析，以及哪些工况已有时均流场。POD、重构和 SPOD 的结果分别保存在实验根目录下的 `04_pod/`、`05_pod_reconstruction/` 和 `06_spod/`。
 
+## 许可证
+
+项目原创源码采用 MIT 许可证。第三方素材和代码按各自的许可使用。[查看许可证](LICENSE)
+
 ## 素材来源
 
 - 归档页蛇形图标来自 Microsoft 的 VS Code Codicons，调整了尺寸和颜色。[图标来源](https://github.com/microsoft/vscode-codicons/blob/main/src/icons/snake.svg) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
-- 应用图标根据《环世界》角色参考图重绘。
+- 应用图标根据《环世界》鼠族与萌塬mod图片AI重绘。（~~可爱捏~~）
 
 [源码构建说明](docs/development.md)
