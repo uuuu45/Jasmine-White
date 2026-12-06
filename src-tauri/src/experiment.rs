@@ -154,6 +154,29 @@ fn number(value: &str, label: &str) -> Result<u64, String> {
         .map_err(|_| format!("{label}必须填写非负整数。"))
 }
 
+const HUNDREDTHS: u64 = 100;
+
+fn hundredths(value: &str, label: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let invalid = || format!("{label}必须填写非负数，最多保留两位小数。");
+    if value.is_empty() || value == "." || fraction.len() > 2
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let whole = if whole.is_empty() { 0 } else { whole.parse::<u64>().map_err(|_| invalid())? };
+    let fraction = match fraction.as_bytes() {
+        [a] => u64::from(a - b'0') * 10,
+        [a, b] => u64::from(a - b'0') * 10 + u64::from(b - b'0'),
+        _ => 0,
+    };
+    whole.checked_mul(HUNDREDTHS).and_then(|value| value.checked_add(fraction)).ok_or_else(invalid)
+}
+
+fn format_hundredths(value: u64) -> String {
+    format!("{:03}.{:02}", value / HUNDREDTHS, value % HUNDREDTHS)
+}
+
 fn validate_date(date: &str) -> Result<(), String> {
     if date.len() != 6 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("日期请使用六位数字（YYMMDD）。".into());
@@ -240,23 +263,28 @@ pub(crate) fn pod_output_stage_name(case: &Path, stage: &str) -> Result<String, 
     Ok(existing.unwrap_or_else(|| stage.to_owned()))
 }
 
-fn parameterized_case_names(draft: &ExperimentDraft) -> Result<Vec<String>, String> {
+struct PlannedCaseName {
+    current: String,
+    legacy: Option<String>,
+}
+
+fn parameterized_case_names(draft: &ExperimentDraft) -> Result<Vec<PlannedCaseName>, String> {
     let prefix_a = draft.prefix_a.as_deref().unwrap_or("d").trim();
     let prefix_b = draft.prefix_b.as_deref().unwrap_or("v").trim();
     if prefix_a.is_empty() || prefix_b.is_empty() {
         return Err("请填写前缀 A 和前缀 B。".into());
     }
-    let first = number(&draft.angle, "第一段编号")?;
-    let start = number(&draft.start, "起始编号")?;
-    let maximum = number(&draft.maximum, "最大编号")?;
-    let step = number(&draft.step, "编号步长")?;
+    let first = hundredths(&draft.angle, "第一段编号")?;
+    let start = hundredths(&draft.start, "起始编号")?;
+    let maximum = hundredths(&draft.maximum, "最大编号")?;
+    let step = hundredths(&draft.step, "编号步长")?;
     let repeats = number(&draft.repeats, "每工况组数")?;
 
     let first_limit = if draft.prefix_a.is_none() { 360 } else { 999_999 };
-    if first > first_limit {
+    if first > first_limit * HUNDREDTHS {
         return Err(format!("第一段编号需要在 0～{first_limit} 之间。"));
     }
-    if start > maximum || maximum > 999_999 {
+    if start > maximum || maximum > 999_999 * HUNDREDTHS {
         return Err("第二段编号需满足 0 ≤ 起始编号 ≤ 最大编号 ≤ 999999。".into());
     }
     if step == 0 || !(1..=999).contains(&repeats) {
@@ -278,15 +306,25 @@ fn parameterized_case_names(draft: &ExperimentDraft) -> Result<Vec<String>, Stri
         return Err("一次最多生成 20000 组，请缩小范围。".into());
     }
     let mut names = Vec::with_capacity(case_count as usize);
+    let legacy_request = draft.prefix_a.is_none() && draft.prefix_b.is_none()
+        && [first, start, maximum, step].iter().all(|value| value % HUNDREDTHS == 0);
+    let first_decimal = format_hundredths(first);
+    let first_integer = first / HUNDREDTHS;
     for mode in modes {
         for step_index in 0..=steps {
             let second = start + step_index * step;
+            let second_decimal = format_hundredths(second);
+            let second_integer = second / HUNDREDTHS;
             for run in 1..=repeats {
-                let name = format!("{prefix_a}{first:03}_{mode}_{prefix_b}{second:03}_r{run:02}");
+                let integer_name = || format!("{prefix_a}{first_integer:03}_{mode}_{prefix_b}{second_integer:03}_r{run:02}");
+                let name = if legacy_request { integer_name() }
+                    else { format!("{prefix_a}{first_decimal}_{mode}_{prefix_b}{second_decimal}_r{run:02}") };
                 if !valid_custom_name(&name) {
                     return Err("前缀无法组成有效的 Windows 目录名，请检查字符或长度。".into());
                 }
-                names.push(name);
+                let legacy = (!legacy_request && first % HUNDREDTHS == 0 && second % HUNDREDTHS == 0)
+                    .then(integer_name).filter(|name| valid_custom_name(name));
+                names.push(PlannedCaseName { current: name, legacy });
             }
         }
     }
@@ -358,12 +396,14 @@ fn custom_case_names(layout: &CustomLayout) -> Result<Vec<String>, String> {
 }
 
 fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
-    let (experiment_name, mut case_names) = if let Some(custom) = &draft.custom {
+    let (experiment_name, planned_names) = if let Some(custom) = &draft.custom {
         let name = custom.name.trim();
         if !valid_custom_name(name) {
             return Err("请填写有效的 Windows 实验目录名，不能包含路径分隔符或系统保留名称。".into());
         }
-        (name, custom_case_names(custom)?)
+        let names = custom_case_names(custom)?.into_iter()
+            .map(|current| PlannedCaseName { current, legacy: None }).collect();
+        (name, names)
     } else {
         let date = draft.date.trim();
         validate_date(date)?;
@@ -401,20 +441,30 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
     }
 
     let mut cases = Vec::new();
+    let mut case_names = Vec::with_capacity(planned_names.len());
     let mut case_rate_changes = BTreeMap::new();
     let mut resolved_custom_names = BTreeSet::new();
-    for name in &mut case_names {
-        let mut case = root.join(&*name);
-        if directory_exists(&case)? && (draft.custom.is_some() || draft.prefix_a.is_some() || draft.prefix_b.is_some()) {
+    for PlannedCaseName { current: mut name, legacy } in planned_names {
+        let mut case = root.join(&name);
+        let mut exists = directory_exists(&case)?;
+        if let Some(previous) = legacy.filter(|_| !exists) {
+            let previous_path = root.join(&previous);
+            if directory_exists(&previous_path)? {
+                name = previous;
+                case = previous_path;
+                exists = true;
+            }
+        }
+        if exists && (draft.custom.is_some() || draft.prefix_a.is_some() || draft.prefix_b.is_some()) {
             let existing = dunce::canonicalize(&case)
                 .map_err(|error| format!("无法读取工况目录 {}：{error}", case.display()))?;
             if let Some(existing_name) = existing.file_name().and_then(|value| value.to_str()) {
-                *name = existing_name.to_owned();
-                case = root.join(&*name);
+                name = existing_name.to_owned();
+                case = root.join(&name);
             }
         }
         if draft.custom.is_some() {
-            if !valid_custom_name(name) || is_shared_experiment_folder(name) {
+            if !valid_custom_name(&name) || is_shared_experiment_folder(&name) {
                 return Err(format!("工况目录为系统保留或无效名称：{name}"));
             }
             if !resolved_custom_names.insert(name.to_uppercase()) {
@@ -422,8 +472,8 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
             }
         }
         if draft.config {
-            if let Some(input) = draft.case_sample_rates.get(name) {
-                case_rate_changes.insert(name.clone(), parse_case_rate(name, input)?);
+            if let Some(input) = draft.case_sample_rates.get(&name) {
+                case_rate_changes.insert(name.clone(), parse_case_rate(&name, input)?);
             }
         }
         paths.push(case.clone());
@@ -438,6 +488,7 @@ fn build_plan(draft: ExperimentDraft) -> Result<Plan, String> {
         if cases.len() < PREVIEW_LIMIT {
             cases.push(CasePreview { name: name.clone(), stages });
         }
+        case_names.push(name);
     }
 
     let case_sample_rates = if draft.config {
@@ -820,7 +871,7 @@ mod tests {
     #[test]
     fn uses_typed_prefixes_for_directory_names_and_case_settings() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-prefix-{}", job_id()?))?;
-        let name = "H801_gain_流量020_r01";
+        let name = "H801.00_gain_流量020.00_r01";
         let draft = |prefix: &str| serde_json::from_value::<ExperimentDraft>(serde_json::json!({
             "parent": fixture.0, "date": "261206", "prefixA": prefix, "prefixB": "流量",
             "angle": "801", "start": "20", "maximum": "20", "step": "1", "repeats": "1",
@@ -836,6 +887,33 @@ mod tests {
         let root = fixture.0.join("261206");
         assert!(root.join(name).join("00_raw").is_dir());
         assert_eq!(crate::conditions::case_directories(&root)?[0].0, name);
+        Ok(())
+    }
+
+    #[test]
+    fn uses_exact_hundredths_and_reuses_existing_integer_case_names() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-decimal-{}", job_id()?))?;
+        let draft = |first: &str, start: &str, maximum: &str, step: &str| serde_json::from_value::<ExperimentDraft>(serde_json::json!({
+            "parent": fixture.0, "date": "261206", "prefixA": "H", "prefixB": "Q", "angle": first,
+            "start": start, "maximum": maximum, "step": step, "repeats": "1", "gain": true,
+            "config": true, "caseSampleRates": { "H008_gain_Q001_r01": "125" }
+        }));
+        let preview = build_plan(draft("8.25", ".1", ".30", ".1")?)?.preview;
+        assert_eq!(preview.case_names, ["H008.25_gain_Q000.10_r01", "H008.25_gain_Q000.20_r01", "H008.25_gain_Q000.30_r01"]);
+        for invalid in ["0.001", "-0.01", "0", "1e-1", "0.11"] {
+            assert!(build_plan(draft("8.25", ".1", ".30", invalid)?).is_err(), "{invalid}");
+        }
+
+        let root = fixture.0.join("261206");
+        let legacy = root.join("H008_gain_Q001_r01");
+        fs::create_dir_all(legacy.join("00_raw"))?;
+        fs::write(legacy.join("00_raw/sample.tiff"), b"existing frame")?;
+        let generated = generate(draft("8.00", "1.00", "1.25", ".25")?)?;
+        assert_eq!(generated.preview.case_names, ["H008_gain_Q001_r01", "H008.00_gain_Q001.25_r01"]);
+        assert_eq!(generated.preview.case_sample_rates["H008_gain_Q001_r01"], 125.0);
+        assert_eq!(fs::read(legacy.join("00_raw/sample.tiff"))?, b"existing frame");
+        assert!(!root.join("H008.00_gain_Q001.00_r01").exists());
+        assert_eq!(generate(draft("8.00", "1.00", "1.25", ".25")?)?.created, 0);
         Ok(())
     }
 

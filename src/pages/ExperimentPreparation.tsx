@@ -7,10 +7,16 @@ import '../styles/experiment.css'
 const rangeFields = [
   ['start', '起始编号', 0, 999999],
   ['maximum', '最大编号', 0, 999999],
-  ['step', '编号步长', 1, undefined],
+  ['step', '编号步长', 0.01, undefined],
 ] as const
 
 const ratesPerPage = 8
+
+function twoDecimalPlaces(value: string): string {
+  const match = /^(\d*)(?:\.(\d{0,2}))?$/.exec(value)
+  if (!match || (!match[1] && !match[2])) return value
+  return `${match[1] || '0'}.${(match[2] ?? '').padEnd(2, '0')}`
+}
 
 function PrefixField({ label, value, history, onChange, onRemember, onForget }: {
   label: string; value: string; history: string[]; onChange: (prefix: string) => void
@@ -182,11 +188,12 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
             <fieldset className="wide form-grid experiment-naming-group">
               <legend>工况命名</legend>
               {prefix('prefixA', '前缀 A')}
-              <Field label="第一段编号" type="number" min={0} max={999999} step={1} value={draft.angle}
-                onChange={event => update('angle', event.target.value)} />
+              <Field label="第一段编号" type="number" min={0} max={999999} step={0.01} value={draft.angle}
+                onChange={event => update('angle', event.target.value)} onBlur={event => update('angle', twoDecimalPlaces(event.target.value))} />
               {prefix('prefixB', '前缀 B')}
               {rangeFields.map(([key, label, min, max]) => <Field key={key} label={label} type="number"
-                min={min} max={max} step={1} value={draft[key]} onChange={event => update(key, event.target.value)} />)}
+                min={min} max={max} step={0.01} value={draft[key]} onChange={event => update(key, event.target.value)}
+                onBlur={event => update(key, twoDecimalPlaces(event.target.value))} />)}
             </fieldset>
             <fieldset className="wide check-row experiment-gain">
               <legend>增益状态</legend>

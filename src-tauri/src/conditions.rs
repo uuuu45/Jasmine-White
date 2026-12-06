@@ -78,15 +78,22 @@ fn digits(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn digits_or_hundredths(value: &str) -> bool {
+    match value.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && fraction.len() <= 2 && digits(fraction),
+        None => digits(value),
+    }
+}
+
 fn has_case_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let parts: Vec<_> = name.split('_').collect();
     match parts.as_slice() {
-        [mode, power] => matches!(*mode, "gain" | "nogain") && digits(power),
+        [mode, power] => matches!(*mode, "gain" | "nogain") && digits_or_hundredths(power),
         [angle, mode, power, group] => {
             matches!(*mode, "gain" | "nogain")
-                && angle.strip_prefix('d').is_some_and(digits)
-                && power.strip_prefix('v').is_some_and(digits)
+                && angle.strip_prefix('d').is_some_and(digits_or_hundredths)
+                && power.strip_prefix('v').is_some_and(digits_or_hundredths)
                 && group.strip_prefix('r').is_some_and(digits)
         }
         _ => false,
