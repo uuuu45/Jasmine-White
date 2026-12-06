@@ -12,7 +12,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::experiment::{
     directory_exists, is_link, is_shared_experiment_folder, pod_stage_name, read_case_capture_rates, stage_name,
-    write_case_capture_rate, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE, RESULTS_STAGE, STAGES,
+    write_case_capture_rate, ANALYSIS_STAGES, LEGACY_POD_STAGE, LEGACY_PREPROCESSED_STAGE, RESULTS_STAGE, STAGES,
     TECPLOT_STAGE,
 };
 
@@ -100,6 +100,7 @@ fn is_case(path: &Path, name: &str) -> bool {
             || STAGES.iter()
                 .flat_map(|(stage, aliases)| std::iter::once(*stage).chain(aliases.iter().copied()))
                 .chain([LEGACY_PREPROCESSED_STAGE, LEGACY_POD_STAGE])
+                .chain(ANALYSIS_STAGES.iter().copied())
                 .any(|stage| fs::symlink_metadata(path.join(stage)).is_ok()))
 }
 
@@ -280,9 +281,20 @@ fn inspect_case(case: &Path, name: String) -> Condition {
 }
 
 fn inspect_pod(case: &Path) -> Option<PodSummary> {
-    let pod = case.join(pod_stage_name(case).ok()?);
+    let primary = || {
+        let root = case.parent()?;
+        let stage = root.join(pod_stage_name(root).ok()?);
+        if !directory_exists(&stage).ok()? {
+            return None;
+        }
+        read_pod_summary(&stage.join(case.file_name()?))
+    };
+    primary().or_else(|| read_pod_summary(&case.join(pod_stage_name(case).ok()?)))
+}
+
+fn read_pod_summary(pod: &Path) -> Option<PodSummary> {
     let data = pod.join("00_data");
-    if !directory_exists(&pod).ok()? || !directory_exists(&data).ok()? {
+    if !directory_exists(pod).ok()? || !directory_exists(&data).ok()? {
         return None;
     }
     let manifest_path = pod.join("run_info.json");
@@ -472,6 +484,13 @@ fn empty_case(root: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
     if !directory_exists(&path)? || !is_case(&path, name) {
         return Err("工况不存在或不属于可清理范围。".into());
     }
+    for stage in ANALYSIS_STAGES {
+        let archive = root.join(crate::experiment::pod_output_stage_name(root, stage)?);
+        if directory_exists(&archive)? && directory_exists(&archive.join(name))?
+            && fs::read_dir(archive.join(name)).map_err(|error| error.to_string())?.next().is_some() {
+            return Err("有已归档的分析结果，已保留工况。".into());
+        }
+    }
     let mut directories = Vec::new();
     for entry in WalkDir::new(&path).follow_links(false).sort_by_file_name() {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -653,6 +672,25 @@ mod tests {
         for stage in ["04_pod", "04_POD"] {
             verify_pod_status(stage)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pod_status_finds_root_archive_by_exact_case() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-root-pod-{}", job_id()?))?;
+        let root = &fixture.0;
+        let name = "d090_gain_v010_r01";
+        let other = "d090_gain_v010_r02";
+        fs::create_dir(root.join(name))?;
+        fs::create_dir(root.join(other))?;
+        let pod = root.join("04_pod").join(name);
+        fs::create_dir_all(pod.join("00_data"))?;
+        fs::write(pod.join("00_data/POD_modes.mat"), b"modes")?;
+        fs::write(pod.join("run_info.json"), br#"{"schema_version":1,"algorithm":"piv_velocity_vector_snapshot_pod","status":"completed","frame_count":5,"modes_kept":2}"#)?;
+        assert!(inspect_pod(&root.join(name)).is_some());
+        assert!(inspect_pod(&root.join(other)).is_none());
+        assert!(empty_case(root, name).is_err());
+        assert!(empty_case(root, other).is_ok());
         Ok(())
     }
 

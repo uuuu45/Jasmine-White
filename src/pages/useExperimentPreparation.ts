@@ -1,12 +1,21 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+
+export interface CustomCaseDraft {
+  id: number
+  name: string
+  repeats: string
+  gain: 'original' | 'gain' | 'nogain' | 'both'
+}
 
 interface Draft {
   parent: string
   mode: 'parameters' | 'custom'
   date: string
   customName: string
-  customCases: string
+  customCases: CustomCaseDraft[]
+  prefixA: string
+  prefixB: string
   angle: string
   start: string
   maximum: string
@@ -16,6 +25,22 @@ interface Draft {
   nogain: boolean
   config: boolean
   caseSampleRates: Record<string, string>
+}
+
+type PrefixField = 'prefixA' | 'prefixB'
+type PrefixHistory = Record<PrefixField, string[]>
+const prefixHistoryKey = 'jasmine-white.experiment.prefix-history'
+
+function loadPrefixHistory(): PrefixHistory {
+  try {
+    const saved = JSON.parse(localStorage.getItem(prefixHistoryKey) ?? '{}')
+    const prefixes = (values: unknown): string[] => Array.isArray(values)
+      ? values.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+      : []
+    return { prefixA: prefixes(saved?.prefixA), prefixB: prefixes(saved?.prefixB) }
+  } catch {
+    return { prefixA: [], prefixB: [] }
+  }
 }
 
 export interface ActiveExperiment {
@@ -45,7 +70,9 @@ const podSettingsMessage = {
   kept: '已沿用当天已有的 PIVPOD 设置。',
 }
 
-function makeDraft(): Draft {
+const blankCustomCase = (id: number): CustomCaseDraft => ({ id, name: '', repeats: '1', gain: 'original' })
+
+function makeDraft(history: PrefixHistory): Draft {
   const now = new Date()
   const twoDigits = (value: number) => String(value).padStart(2, '0')
   const date = twoDigits(now.getFullYear() % 100) + twoDigits(now.getMonth() + 1) + twoDigits(now.getDate())
@@ -54,7 +81,9 @@ function makeDraft(): Draft {
     mode: 'parameters',
     date,
     customName: date,
-    customCases: '',
+    customCases: [blankCustomCase(0)],
+    prefixA: history.prefixA[0] ?? '',
+    prefixB: history.prefixB[0] ?? '',
     angle: '90',
     start: '10',
     maximum: '40',
@@ -71,17 +100,25 @@ function directoryRequest({ mode, customName, customCases, ...fields }: Draft, c
   return {
     ...fields,
     caseSampleRates,
-    custom: mode === 'custom' ? { name: customName, caseNames: customCases } : null,
+    custom: mode === 'custom' ? { name: customName,
+      caseNames: customCases.map(({ name, repeats, gain }) => ({ name, repeats, gain })) } : null,
   }
 }
 
 export function useExperimentPreparation() {
-  const [draft, setDraft] = useState(makeDraft)
+  const [prefixHistory, setPrefixHistory] = useState(loadPrefixHistory)
+  const [draft, setDraft] = useState(() => makeDraft(prefixHistory))
+  const nextCustomId = useRef(1)
   const [preview, setPreview] = useState<DirectoryPreview | null>(null)
   const [activeExperiment, setActiveExperiment] = useState<ActiveExperiment | null>(null)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const desktop = isTauri()
+
+  useEffect(() => {
+    try { localStorage.setItem(prefixHistoryKey, JSON.stringify(prefixHistory)) }
+    catch { /* The history remains available in this session. */ }
+  }, [prefixHistory])
 
   function update<K extends Exclude<keyof Draft, 'caseSampleRates'>>(key: K, value: Draft[K]) {
     if (draft[key] === value) return
@@ -98,6 +135,38 @@ export function useExperimentPreparation() {
   function updateCaseSampleRate(name: string, value: string) {
     setDraft(previous => ({ ...previous, caseSampleRates: { ...previous.caseSampleRates, [name]: value } }))
     setNotice(null)
+  }
+
+  function addCustomCase() {
+    update('customCases', [...draft.customCases, blankCustomCase(nextCustomId.current++)])
+  }
+
+  function changeCustomCase(id: number, patch: Partial<Omit<CustomCaseDraft, 'id'>>) {
+    update('customCases', draft.customCases.map(row => row.id === id ? { ...row, ...patch } : row))
+  }
+
+  function removeCustomCase(id: number) {
+    const cases = draft.customCases.filter(row => row.id !== id)
+    update('customCases', cases.length ? cases : [blankCustomCase(nextCustomId.current++)])
+  }
+
+  function pasteCustomCases(id: number, names: string[]) {
+    update('customCases', draft.customCases.flatMap(row => row.id === id
+      ? names.map((name, index) => ({ ...row, name, id: index === 0 ? id : nextCustomId.current++ })) : row))
+  }
+
+  function rememberPrefix(field: PrefixField, value: string) {
+    const prefix = value.trim()
+    if (!prefix || /[\\/:*?"<>|]/.test(prefix) || (field === 'prefixA' && prefix.startsWith('.'))) return
+    setPrefixHistory(previous => {
+      if (previous[field][0] === prefix) return previous
+      return { ...previous, [field]: [prefix, ...previous[field].filter(item => item.toUpperCase() !== prefix.toUpperCase())] }
+    })
+  }
+
+  function forgetPrefix(field: PrefixField, prefix: string) {
+    setPrefixHistory(previous => ({ ...previous, [field]: previous[field].filter(item => item !== prefix) }))
+    if (draft[field].trim().toUpperCase() === prefix.toUpperCase()) update(field, '')
   }
 
   async function run(label: string, operation: () => Promise<void>) {
@@ -131,6 +200,10 @@ export function useExperimentPreparation() {
       const caseSampleRates = draft.config ? draft.caseSampleRates : {}
       const result = await invoke<GenerationResult>('generate_experiment', { draft: directoryRequest(draft, caseSampleRates) })
       setPreview(result.preview)
+      if (draft.mode === 'parameters') {
+        rememberPrefix('prefixA', draft.prefixA)
+        rememberPrefix('prefixB', draft.prefixB)
+      }
       if (draft.config) setDraft(previous => ({ ...previous, caseSampleRates: {} }))
       setActiveExperiment({ root: result.preview.root, date: result.preview.date })
       setNotice({
@@ -141,7 +214,9 @@ export function useExperimentPreparation() {
     })
   }
 
-  return { draft, preview, activeExperiment, setActiveExperiment, busy, notice, desktop, update, updateCaseSampleRate, browse, previewDirectories, generateDirectories }
+  return { draft, preview, activeExperiment, setActiveExperiment, busy, notice, desktop, update, updateCaseSampleRate,
+    addCustomCase, changeCustomCase, removeCustomCase, pasteCustomCases,
+    prefixHistory, rememberPrefix, forgetPrefix, browse, previewDirectories, generateDirectories }
 }
 
 export type ExperimentPreparation = ReturnType<typeof useExperimentPreparation>

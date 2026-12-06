@@ -1,18 +1,19 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
-import { CircleAlert, CircleCheck, FolderOpen, RotateCcw, Save } from 'lucide-react'
-import { Actions, Panel, Tabs, Toggle } from '../components'
+import { CircleAlert, CircleCheck, FolderOpen, Image, RotateCcw, Save } from 'lucide-react'
+import { Actions, Empty, Panel, Tabs, Toggle } from '../components'
 import type { AnalysisPhase, AnalysisProgress, BatchEvent } from '../plugins/python-piv-preview'
 import { phaseLabels, stepPercent, type BatchJob } from './usePivBatch'
 import type { Condition } from './useConditions'
 import type { Preprocessing } from './usePivlab'
+import { CaseCalibration } from './CaseCalibration'
 import { TecplotStreamlineEditor } from './TecplotStreamlineEditor'
 import { saveSpeedSettings, speedSettings, type TecplotNumeric, type TecplotProfile, type TecplotSettings } from './tecplotSpeedSettings'
 import { pointText, readStreamlinePoints } from './tecplotStreamlinePoints'
 import type { TecplotDirection, TecplotRangeMode, TecplotSeedSelection, TecplotUnits } from './workbenchTecplot'
 import '../styles/tecplot.css'
 
-const tabs = ['模板与校准', '图像与色标', '批次设置'] as const
+const tabs = ['模板与单位', '图像与色标', '批次设置'] as const
 type PathKind = 'template' | 'calibration'
 type Numeric = TecplotNumeric
 type SeedDraft = { coordinates: string; direction: TecplotDirection }
@@ -119,8 +120,8 @@ function validate(settings: TecplotSettings, range: [Numeric, Numeric]) {
   return ''
 }
 
-export function TecplotParameters({ root, cases, unavailable, active, preprocessing, batchBusy, runningBatch, previewUnavailable }: {
-  root: string; cases: Condition[]; unavailable: string; active: boolean
+export function TecplotParameters({ root, cases, unavailable, active, showCalibration, preprocessing, batchBusy, runningBatch, previewUnavailable }: {
+  root: string; cases: Condition[]; unavailable: string; active: boolean; showCalibration: boolean
   preprocessing: Preprocessing; batchBusy: boolean; runningBatch?: BatchJob; previewUnavailable: string
 }) {
   const [caseModeRoot, setCaseModeRoot] = useState<string>()
@@ -145,6 +146,8 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     catch { return false }
   })
   const [profiles, setProfiles] = useState<Record<string, TecplotProfile | null>>({})
+  const [measuredPaths, setMeasuredPaths] = useState<Record<string, string>>({})
+  const [calibrationRevision, setCalibrationRevision] = useState(0)
   const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [report, setReport] = useState<{ key: string; inspection: Inspection }>()
   const [feedback, setFeedback] = useState<{ key: string; text: string; error?: boolean }>()
@@ -152,6 +155,8 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const [selection, setSelection] = useState<{ root: string; names: string[] }>()
   const [generation, setGeneration] = useState<{ key: string; pending: boolean; text: string; errors: string[]; step?: PreviewStep }>()
   const generating = generation?.pending === true
+  const plotting = active && !showCalibration
+  const calibrating = active && showCalibration
   const batchPhase = runningBatch?.activePhase
   const batchStep = batchPhase && runningBatch?.steps[batchPhase]
   const previewCases = cases.filter(item => item.frames >= 2 && !item.dat && (global || item.name === name))
@@ -161,7 +166,11 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   const experimentSeeds = profiles[root]?.settings.streamlineSeeds
   const caseProfile = profiles[caseKey]
   const profile = global ? profiles[root] : caseProfile
-  const stored = global ? experimentSettings : speedSettings(caseProfile?.settings, experimentSettings)
+  const caseFallback = measuredPaths[caseKey]
+    ? { ...experimentSettings, calibration: measuredPaths[caseKey] } : experimentSettings
+  const caseStored = speedSettings(caseProfile?.settings, caseFallback)
+  if (!caseStored.calibration.trim() && measuredPaths[caseKey]) caseStored.calibration = measuredPaths[caseKey]
+  const stored = global ? experimentSettings : caseStored
   const draft = { ...stored, ...drafts[key] }
   const readError = readErrors[root] || (local ? readErrors[caseKey] : '')
   const desktop = isTauri()
@@ -224,6 +233,16 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   }, [root, local, caseKey, desktop])
 
   useEffect(() => {
+    if (!root || !name || !desktop || (!local && !calibrating)) return
+    let live = true
+    invoke<string | null>('load_case_calibration', { root, name }).then(
+      path => { if (live) setMeasuredPaths(previous => ({ ...previous, [caseKey]: path ?? '' })) },
+      () => { if (live) setMeasuredPaths(previous => ({ ...previous, [caseKey]: '' })) },
+    )
+    return () => { live = false }
+  }, [root, name, local, caseKey, desktop, calibrating])
+
+  useEffect(() => {
     if (!desktop) return
     let live = true
     const timer = window.setTimeout(() => {
@@ -233,7 +252,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
       )
     }, 240)
     return () => { live = false; window.clearTimeout(timer) }
-  }, [desktop, pathRequest])
+  }, [desktop, pathRequest, calibrationRevision])
 
   function update(patch: Partial<TecplotSettings>) {
     if (busy) return
@@ -245,6 +264,23 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   function invalidatePreview() {
     setPreviewGrid(undefined)
     setPreviewRevision(previous => previous + 1)
+  }
+
+  function selectCase(name: string) {
+    invalidatePreview()
+    const changeTarget = global ? setGlobalTarget : setCaseTarget
+    changeTarget({ root, name })
+  }
+
+  function measurementSaved(name: string, calibration: string) {
+    invalidatePreview()
+    setMeasuredPaths(previous => ({ ...previous, [caseKey]: calibration }))
+    setCalibrationRevision(previous => previous + 1)
+    setReport(undefined)
+    setCaseTarget({ root, name })
+    setCaseModeRoot(root)
+    setDrafts(previous => ({ ...previous, [caseKey]: { ...previous[caseKey], calibration, units: 'physical' } }))
+    setFeedback({ key: caseKey, text: '工况校准已保存，可保存当前物理单位出图配置。' })
   }
 
   function editSeeds(next: SeedDraft | null) {
@@ -289,7 +325,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
   }
 
   async function generatePreviews() {
-    if (!active || generating || batchBusy || previewUnavailable || !requestedCases.length) return
+    if (!plotting || generating || batchBusy || previewUnavailable || !requestedCases.length) return
     const errors: string[] = []
     const results: string[] = []
     const completed: string[] = []
@@ -343,7 +379,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
     }
   }
 
-  return <>
+  const plotSettings = <>
     <div className="layout tecplot-layout">
       <Panel title="出图任务" className="tecplot-panel">
         <RadioOptions<'global' | 'case'> label="配置范围" value={global ? 'global' : 'case'}
@@ -353,11 +389,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
             setCaseModeRoot(scope === 'case' ? root : undefined)
           }} />
         <label className="field"><span>{global ? '预览工况' : '工况'}</span><select aria-label={global ? '预览工况' : '工况'} value={name ?? ''} disabled={busy || generating || !cases.length}
-          onChange={event => {
-            invalidatePreview()
-            const changeTarget = global ? setGlobalTarget : setCaseTarget
-            changeTarget({ root, name: event.target.value })
-          }}>
+          onChange={event => selectCase(event.target.value)}>
           {!cases.length && <option value="">暂无工况</option>}
           {cases.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
         </select></label>
@@ -370,7 +402,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
 
       <Panel title="Tecplot 设置" className="tecplot-panel tecplot-center">
         <Tabs items={tabs} value={tab} onChange={setTab} label="Tecplot 设置" />
-        {tab === '模板与校准' && <>
+        {tab === '模板与单位' && <>
           <details className="tecplot-details">
             <summary>覆盖出图模板（可选）</summary>
             <div className="tecplot-group">
@@ -464,7 +496,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
         {!previewCases.length && <small>{!global && current?.dat ? '已使用当前工况的正式 DAT。' : '暂无需要预跑的工况。'}</small>}
         {!global && previewCases.length > 0 && <small>{name}</small>}
       </div>
-      <button type="button" className="button" disabled={!desktop || !active || busy || generating || batchBusy || Boolean(previewUnavailable)
+      <button type="button" className="button" disabled={!desktop || !plotting || busy || generating || batchBusy || Boolean(previewUnavailable)
         || !requestedCases.length} onClick={() => void generatePreviews()}>
         {generating ? '正在生成…' : automatic ? '预跑并生成流线预览' : '生成分层抽样 DAT'}
       </button>
@@ -490,7 +522,7 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
       }}
       canResetSeeds={Boolean(ownSeeds || seedDraft)} savedSeeds={savedSeeds} edited={seedDraft !== undefined}
       gridChanged={gridChanged && !rebindSeeds}
-      disabled={!desktop || !valid || !active || batchBusy || generating} busySaving={busy} nativeUnavailable={unavailable}
+      disabled={!desktop || !valid || !plotting || batchBusy || generating} busySaving={busy} nativeUnavailable={unavailable}
       onEdit={editSeeds} onPreview={setPreviewGrid} />}
     <Actions className="tecplot-actions" hint={<span title={profile?.path} role={message?.error ? 'alert' : 'status'}>
       {message?.text || (needsGrid && !grid ? '加载预览后可保存起点。' : unavailable && `Tecplot 批量出图 · ${unavailable}`)}
@@ -505,5 +537,26 @@ export function TecplotParameters({ root, cases, unavailable, active, preprocess
         <Save size={16} />{global ? '保存全局配置' : '保存单工况配置'}
       </button>
     </Actions>
+  </>
+
+  return <>
+    <div className="tab-content" hidden={showCalibration}>{plotSettings}</div>
+    <div className="tab-content" hidden={!showCalibration}>
+      <div className="layout case-calibration-layout">
+        <Panel title="工况" className="case-calibration-case tecplot-panel">
+          <label className="field"><span>选择工况</span><select value={name ?? ''} disabled={!cases.length || busy || generating}
+            onChange={event => selectCase(event.target.value)}>
+            {!cases.length && <option value="">暂无工况</option>}
+            {cases.map(item => <option key={item.name} value={item.name}>{item.name} | {item.frames.toLocaleString()} 张图片</option>)}
+          </select></label>
+          {measuredPaths[caseKey] && <small title={measuredPaths[caseKey]}>已保存工况校准</small>}
+        </Panel>
+        {current && current.frames > 0 ? <CaseCalibration key={caseKey} root={root} condition={current} active={calibrating}
+          disabled={!desktop || busy || generating || batchBusy} onSaved={path => measurementSaved(current.name, path)} />
+          : <Panel title="标定原图" className="case-calibration-preview tecplot-panel">
+            <Empty icon={Image} label={current ? '此工况没有原图' : root ? '暂无可选工况' : '请先在工况管理中打开实验'} />
+          </Panel>}
+      </div>
+    </div>
   </>
 }

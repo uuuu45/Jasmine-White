@@ -11,13 +11,14 @@ use tauri::WebviewWindow;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::{
-    conditions::blocking,
+    conditions::{blocking, condition_image_path},
     experiment::{directory_exists, is_link},
     pivlab::{job_id, JobDirectory},
     pivlab_config::{config_dir, roi_dir},
 };
 
 const PROFILE: &str = "tecplot.json";
+const CASE_CALIBRATION: &str = "piv_calibration.json";
 const MAX_JSON_SIZE: u64 = 64 * 1024;
 const TEMPLATE_EXTENSIONS: &[&str] = &["lpk", "lay", "tpl", "sty"];
 static PROFILE_WRITE: Mutex<()> = Mutex::new(());
@@ -140,6 +141,147 @@ fn read_calibration(path: &Path) -> Result<Calibration, String> {
         return Err("物理速度出图需要大于零的校准时间间隔 interval_ms。".into());
     }
     Ok(calibration)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationMeasurement {
+    sample: String,
+    points: Vec<[f64; 2]>,
+    length_mm: f64,
+    interval_ms: f64,
+}
+
+#[derive(Serialize)]
+struct CalibrationCircle {
+    center_px: [f64; 2],
+    radius_px: f64,
+}
+
+fn circle_through(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Result<CalibrationCircle, String> {
+    let [abx, aby] = [b[0] - a[0], b[1] - a[1]];
+    let [acx, acy] = [c[0] - a[0], c[1] - a[1]];
+    let span = abx.hypot(aby).max(acx.hypot(acy)).max((acx - abx).hypot(acy - aby));
+    if span == 0.0 {
+        return Err("请在同一圆边上选择三个分开的点。".into());
+    }
+    // Normalize by the longest chord so the collinearity check is independent of image size.
+    let [bx, by, cx, cy] = [abx / span, aby / span, acx / span, acy / span];
+    let cross = bx * cy - by * cx;
+    if cross.abs() < 0.01 {
+        return Err("三个点重合或近共线，请将第三点选在离前两点连线更远的圆边上。".into());
+    }
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let x = (cy * b2 - by * c2) * span / (2.0 * cross);
+    let y = (bx * c2 - cx * b2) * span / (2.0 * cross);
+    Ok(CalibrationCircle { center_px: [a[0] + x, a[1] + y], radius_px: x.hypot(y) })
+}
+
+fn measured_calibration(measurement: &CalibrationMeasurement, width: u32, height: u32)
+    -> Result<(Calibration, Option<CalibrationCircle>), String>
+{
+    if measurement.points.iter().any(|[x, y]| {
+        !(0.0..f64::from(width)).contains(x) || !(0.0..f64::from(height)).contains(y)
+    }) {
+        return Err("校准点必须位于原图内。".into());
+    }
+    let (pixels, circle) = match measurement.points.as_slice() {
+        [a, b] => ((a[0] - b[0]).hypot(a[1] - b[1]), None),
+        [a, b, c] => {
+            let circle = circle_through(*a, *b, *c)?;
+            (2.0 * circle.radius_px, Some(circle))
+        }
+        _ => return Err("校准需要两个参考端点或三个圆边点。".into()),
+    };
+    let scale = measurement.length_mm / pixels;
+    if !scale.is_finite() || scale <= 0.0 || !measurement.interval_ms.is_finite() || measurement.interval_ms <= 0.0 {
+        return Err("请核对测点，并填写有效的实际尺寸和时间间隔。".into());
+    }
+    Ok((Calibration {
+        mm_per_px: scale,
+        calibration_length_mm: Some(measurement.length_mm),
+        reference_length_px: Some(pixels),
+        interval_ms: Some(measurement.interval_ms),
+        warnings: Vec::new(),
+    }, circle))
+}
+
+#[cfg(test)]
+#[test]
+fn calibration_uses_original_pixel_distance() -> Result<(), String> {
+    let mut measurement = CalibrationMeasurement {
+        sample: "sample.tiff".into(), points: vec![[10.0, 20.0], [13.0, 24.0]], length_mm: 2.5, interval_ms: 2.0,
+    };
+    let (result, circle) = measured_calibration(&measurement, 100, 100)?;
+    assert!(circle.is_none());
+    assert_eq!(result.reference_length_px, Some(5.0));
+    assert_eq!(result.mm_per_px, 0.5);
+    assert_eq!(result.interval_ms, Some(2.0));
+    measurement.points[1] = measurement.points[0];
+    assert!(measured_calibration(&measurement, 100, 100).is_err());
+    measurement.points[1] = [100.0, 100.0];
+    assert!(measured_calibration(&measurement, 100, 100).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn calibration_uses_the_fitted_diameter_and_rejects_unstable_circles() -> Result<(), String> {
+    let mut measurement = CalibrationMeasurement {
+        sample: "sample.tiff".into(), points: vec![[850.0, 550.0], [600.0, 800.0], [350.0, 550.0]],
+        length_mm: 25.0, interval_ms: 2.0,
+    };
+    let (result, circle) = measured_calibration(&measurement, 1200, 1000)?;
+    let circle = circle.expect("three points yield a circle");
+    assert!((circle.center_px[0] - 600.0).abs() < 1e-9);
+    assert!((circle.center_px[1] - 550.0).abs() < 1e-9);
+    assert!((circle.radius_px - 250.0).abs() < 1e-9);
+    assert!((result.reference_length_px.unwrap_or_default() - 500.0).abs() < 1e-9);
+    assert!((result.mm_per_px - 0.05).abs() < 1e-9);
+    measurement.points = vec![[20.0, 350.0], [500.0, 350.0], [980.0, 351.0]];
+    assert!(measured_calibration(&measurement, 1200, 1000).is_err());
+    measurement.points = vec![[20.0, 350.0], [500.0, 343.0], [980.0, 350.0]];
+    assert!(measured_calibration(&measurement, 1200, 1000).is_err());
+    measurement.points[2] = measurement.points[1];
+    assert!(measured_calibration(&measurement, 1200, 1000).is_err());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_case_calibration(root: String, name: String, measurement: CalibrationMeasurement) -> Result<PathBuf, String> {
+    blocking(move || {
+        let case = roi_dir(&root, &name)?;
+        let sample = condition_image_path(&root, &name, &measurement.sample)?;
+        let (width, height) = image::image_dimensions(&sample)
+            .map_err(|error| format!("无法读取标定原图尺寸：{error}"))?;
+        let (calibration, circle) = measured_calibration(&measurement, width, height)?;
+        let mut data = serde_json::to_value(calibration).map_err(|error| error.to_string())?;
+        data["case_name"] = Value::String(name);
+        data["source_image"] = Value::String(measurement.sample);
+        data["points_px"] = serde_json::json!(measurement.points);
+        if let Some(circle) = circle {
+            data["spatial_method"] = Value::String("three_point_circle".into());
+            data["circle"] = serde_json::to_value(circle).map_err(|error| error.to_string())?;
+        }
+        let path = case.join(CASE_CALIBRATION);
+        let temp = JobDirectory::create(&case, &format!(".calibration-{}", job_id()?))?;
+        let pending = temp.0.join(CASE_CALIBRATION);
+        fs::write(&pending, serde_json::to_vec_pretty(&data).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        fs::rename(&pending, &path).map_err(|error| format!("无法保存 {}：{error}", path.display()))?;
+        Ok(path)
+    }).await
+}
+
+#[tauri::command]
+pub async fn load_case_calibration(root: String, name: String) -> Result<Option<PathBuf>, String> {
+    blocking(move || {
+        let path = roi_dir(&root, &name)?.join(CASE_CALIBRATION);
+        if !path.exists() { return Ok(None); }
+        read_calibration(&path)?;
+        Ok(Some(path))
+    }).await
 }
 
 #[derive(Serialize)]
@@ -404,6 +546,12 @@ fn resolve_settings(case: &Path, experiment: Option<&Value>, case_profile: Optio
     }
     let merged = Value::Object(merged);
     let mut settings = runtime_profile(Some(&merged))?;
+    let local_calibration = case.join(CASE_CALIBRATION);
+    let explicit_case_calibration = case_profile.and_then(|profile| profile.get("calibration"))
+        .and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty());
+    if settings.physical() && !explicit_case_calibration && local_calibration.is_file() {
+        settings.calibration = local_calibration.display().to_string();
+    }
     settings.uses_experiment_streamline_seeds = uses_experiment_streamline_seeds;
     let same_experiment_units = experiment.is_some_and(|profile| {
         profile.get("mode").and_then(Value::as_str).unwrap_or("instant_four") == settings.mode

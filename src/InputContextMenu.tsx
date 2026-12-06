@@ -74,7 +74,10 @@ export function InputContextMenu() {
     try {
       const text = await invoke<string | null>('read_input_clipboard')
       if (text && document.activeElement === field && !field.readOnly && !field.matches(':disabled')) {
-        document.execCommand('insertText', false, text)
+        const clipboardData = new DataTransfer()
+        clipboardData.setData('text/plain', text)
+        const canInsert = field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+        if (canInsert) document.execCommand('insertText', false, text)
       }
     } catch {
       if (document.activeElement === field) setMenu({ ...currentMenu, error: '无法读取剪贴板，请重试。' })
