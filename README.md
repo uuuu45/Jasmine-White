@@ -17,6 +17,22 @@
 
 使用 MATLAB 方案时需安装 MATLAB、Image Processing Toolbox 和 PIVlab。Tecplot 出图需要 Tecplot 360。MP4 导出需要支持 `libx264` 的 FFmpeg。可在「设置 → 工具链」检查 MATLAB、PIVlab 和 Tecplot 360。
 
+## 界面预览
+
+以下为首次启动的默认界面，尚未打开实验目录。
+
+### 实验准备
+
+![实验准备界面，显示工况命名参数和目录结构预览区](docs/screenshots/experiment-setup.png)
+
+### Tecplot 出图设置
+
+![Tecplot 出图设置界面，显示工况选择、出图单位和 PNG 输出选项](docs/screenshots/tecplot-setup.png)
+
+### 主题与背景设置
+
+![主题与背景设置界面，显示蓝白碗、小克橙、嘉豪灰三个主题及内置背景图库](docs/screenshots/settings.png)
+
 ## 与 PIVPOD 联动
 
 在 PIVPOD 中选择同一个实验根目录，即可查看哪些工况可做 POD 分析，以及哪些工况已有时均流场。POD、重构和 SPOD 的结果分别保存在实验根目录下的 `04_pod/`、`05_pod_reconstruction/` 和 `06_spod/`。
