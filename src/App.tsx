@@ -125,7 +125,7 @@ export default function App({ restorePlugins }: { restorePlugins: boolean }) {
       <label className="theme-picker">
         <Palette size={16} aria-hidden="true" />
         <select aria-label="界面主题" value={theme} onChange={event => applyTheme(event.target.value as Theme)}>
-          {themes.map(option => <option key={option.id} value={option.id}>{option.id} · {option.label}</option>)}
+          {themes.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
         </select>
       </label>
     </header>

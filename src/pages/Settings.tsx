@@ -84,7 +84,7 @@ export function Settings({ theme, applyTheme, background, portraits, selectedPor
           {themes.map(option => <button key={option.id} type="button" aria-pressed={theme === option.id}
             onClick={() => applyTheme(option.id)}>
             <span className={`swatch swatch-${option.id}`} aria-hidden="true"><i /><i /><i /></span>
-            <strong>{option.id} · {option.label}</strong>
+            <strong>{option.label}</strong>
           </button>)}
         </div>
       </Panel>

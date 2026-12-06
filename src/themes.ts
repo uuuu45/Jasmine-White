@@ -1,7 +1,7 @@
 export const themes = [
-  { id: 'C', label: '海军蓝 + 科技蓝' },
-  { id: 'D', label: '暖灰 + 赤陶铜' },
-  { id: 'E', label: '全深色 + 柔和琥珀' },
+  { id: 'C', label: '蓝白碗' },
+  { id: 'D', label: '小克橙' },
+  { id: 'E', label: '嘉豪灰' },
 ] as const
 
 export type Theme = typeof themes[number]['id']
