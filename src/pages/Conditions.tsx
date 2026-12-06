@@ -12,7 +12,7 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', {
 })
 
 function properties(name: string) {
-  const match = /^(?:d\d+_)?(gain|nogain)_v?(\d+)(?:_r\d+)?$/i.exec(name)
+  const match = /^(?:d\d+(?:\.\d{1,2})?_)?(gain|nogain)_v?(\d+(?:\.\d{1,2})?)(?:_r\d+)?$/i.exec(name)
   return { mode: match?.[1].toLowerCase() ?? null, power: match?.[2] ? Number(match[2]) : null }
 }
 
