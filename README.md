@@ -6,16 +6,25 @@
 
 **[下载 Windows 64 位安装包（v5.1.1）](https://github.com/uuuu45/Jasmine-White/releases/download/v5.1.1/Jasmine-White_5.1.1_x64-setup.exe)**
 
-下载 `.exe` 后双击安装。安装包自带 Python 运行环境，可在「设置 → 插件管理」启用 Python 图像预处理和 PIV 矢量计算。[更新说明与历史版本](https://github.com/uuuu45/Jasmine-White/releases)
+下载 `.exe` 后双击安装。安装包自带 Python 运行环境，可在「设置 → 插件管理」启用 Python 图像预处理和 PIV 矢量计算。
+
+[更新说明与历史版本](https://github.com/uuuu45/Jasmine-White/releases)
 
 ## 开始使用
 
 1. 在「实验准备」创建实验，或在「工况管理」打开已有实验的根目录。各工况的原图放在自己的 `00_raw/` 文件夹中。
+
 2. 在「参数配置 → PIVlab」设置图像预处理、ROI / Mask 和矢量计算参数。
+
 3. 需要按实际尺寸和速度出图时，在「参数配置 → Tecplot → 工况校准」选择两点测距或三点取圆，填写实际长度或直径及 A/B 图像间隔。已记录该工况的相机拍摄频率时，可以用它自动填入间隔。
+
 4. 在「运行工作站」勾选工况，运行 PIV 分析、Tecplot 出图或两者串联。需要 MP4 时，可在「图像转视频」选择原图、预处理图或 Tecplot 图像序列导出。
 
-使用 MATLAB 方案时需安装 MATLAB、Image Processing Toolbox 和 PIVlab。Tecplot 出图需要 Tecplot 360。MP4 导出需要支持 `libx264` 的 FFmpeg。可在「设置 → 工具链」检查 MATLAB、PIVlab 和 Tecplot 360。
+- 使用 MATLAB 方案时需安装 MATLAB、Image Processing Toolbox 和 PIVlab。
+- Tecplot 出图需要 Tecplot 360。
+- MP4 导出需要支持 `libx264` 的 FFmpeg。
+
+可在「设置 → 工具链」检查 MATLAB、PIVlab 和 Tecplot 360。
 
 ## 界面预览
 
@@ -39,7 +48,9 @@
 
 ## 许可证
 
-项目原创源码采用 MIT 许可证。第三方素材和代码按各自的许可使用。[查看许可证](LICENSE)
+项目原创源码采用 MIT 许可证。第三方素材和代码按各自的许可使用。
+
+[查看许可证](LICENSE)
 
 ## 素材来源
 
