@@ -17,6 +17,18 @@ use crate::experiment::{
 };
 
 const RAW: &str = "00_raw";
+pub(crate) const RAW_SOURCE_FILE: &str = "00_raw_source.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawSourcePointer {
+    pub(crate) version: u32,
+    pub(crate) path: String,
+    #[serde(default = "default_read_only")]
+    pub(crate) read_only: bool,
+}
+
+fn default_read_only() -> bool { true }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +36,7 @@ struct Condition {
     name: String,
     path: String,
     raw_path: String,
+    external_raw: bool,
     frames: usize,
     capture_fps: Option<f64>,
     dat: usize,
@@ -104,6 +117,7 @@ fn is_case(path: &Path, name: &str) -> bool {
     !is_shared_experiment_folder(name)
         && !name.starts_with('.')
         && (has_case_name(name)
+            || fs::symlink_metadata(path.join(RAW_SOURCE_FILE)).is_ok()
             || STAGES.iter()
                 .flat_map(|(stage, aliases)| std::iter::once(*stage).chain(aliases.iter().copied()))
                 .chain([LEGACY_PREPROCESSED_STAGE, LEGACY_POD_STAGE])
@@ -218,12 +232,51 @@ fn published_pngs(root: &Path) -> Result<usize, String> {
     Ok(total)
 }
 
+pub(crate) fn external_raw_path(case: &Path) -> Result<Option<PathBuf>, String> {
+    let pointer_path = case.join(RAW_SOURCE_FILE);
+    let meta = match fs::symlink_metadata(&pointer_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取原图挂载配置：{error}")),
+    };
+    if !meta.is_file() || is_link(&meta) || meta.len() > 16 * 1024 {
+        return Err(format!("原图挂载配置无效：{}", pointer_path.display()));
+    }
+    let pointer: RawSourcePointer = serde_json::from_slice(
+        &fs::read(&pointer_path).map_err(|error| format!("无法读取原图挂载配置：{error}"))?,
+    )
+    .map_err(|error| format!("原图挂载配置格式错误：{error}"))?;
+    let target = PathBuf::from(pointer.path.trim());
+    if !target.is_absolute() {
+        return Err("外部原图挂载路径必须是绝对路径。".into());
+    }
+    let resolved = dunce::canonicalize(&target)
+        .map_err(|error| format!("找不到外部原图目录 {}：{error}", target.display()))?;
+    if !directory_exists(&resolved)? {
+        return Err(format!("外部原图目录不存在或不是普通目录：{}", resolved.display()));
+    }
+    Ok(Some(resolved))
+}
+
+pub(crate) fn resolve_raw_directory(case: &Path) -> Result<(PathBuf, bool), String> {
+    if let Some(external) = external_raw_path(case)? {
+        Ok((external, true))
+    } else {
+        Ok((case.join(RAW), false))
+    }
+}
+
 fn inspect_case(case: &Path, name: String) -> Condition {
-    let raw = case.join(RAW);
+    let resolved_raw = resolve_raw_directory(case);
+    let (raw_display, external_raw) = match &resolved_raw {
+        Ok((path, external)) => (path.display().to_string(), *external),
+        Err(_) => (case.join(RAW).display().to_string(), case.join(RAW_SOURCE_FILE).is_file()),
+    };
     let mut row = Condition {
         name,
         path: case.display().to_string(),
-        raw_path: raw.display().to_string(),
+        raw_path: raw_display,
+        external_raw,
         frames: 0,
         capture_fps: None,
         dat: 0,
@@ -240,6 +293,7 @@ fn inspect_case(case: &Path, name: String) -> Condition {
         problem: None,
     };
     let counts = (|| {
+        let (raw, _) = resolved_raw?;
         scan_files(
             &raw,
             |_| false,
@@ -382,13 +436,18 @@ pub struct CaseImage {
     height: u32,
 }
 
-pub(crate) fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn case_directory(root: &str, name: &str) -> Result<PathBuf, String> {
     let root = experiment_root(root)?;
     let case = child(&root, name)?;
     if !directory_exists(&case)? {
         return Err("工况目录已不存在，请刷新。".into());
     }
-    Ok(case.join(RAW))
+    Ok(case)
+}
+
+pub(crate) fn raw_directory(root: &str, name: &str) -> Result<PathBuf, String> {
+    let case = case_directory(root, name)?;
+    resolve_raw_directory(&case).map(|(path, _)| path)
 }
 
 pub(crate) fn image_names(root: &str, name: &str) -> Result<Vec<String>, String> {

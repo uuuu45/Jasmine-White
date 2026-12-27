@@ -8,7 +8,7 @@ use std::{
 use tauri::Manager;
 
 use crate::{
-    conditions::{blocking, image_names, raw_directory},
+    conditions::{blocking, case_directory, image_names, raw_directory},
     experiment::{directory_exists, stage_name, STAGES},
     mask_editor::native_geometry,
     matlab_desktop,
@@ -103,8 +103,8 @@ impl Job {
             .collect();
         let id = job_id()?;
         fs::create_dir_all(cache).map_err(|error| error.to_string())?;
-        let case = raw.parent().ok_or("工况目录无效。")?;
-        let stage = case.join(stage_name(case, STAGES[1].0, STAGES[1].1)?);
+        let case = case_directory(root, case)?;
+        let stage = case.join(stage_name(&case, STAGES[1].0, STAGES[1].1)?);
         if !directory_exists(&stage)? {
             fs::create_dir(&stage).map_err(|error| format!("无法创建 PIVlab 目录：{error}"))?;
         }

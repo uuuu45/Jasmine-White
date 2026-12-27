@@ -10,7 +10,7 @@ use std::{
 use tauri::ipc::Channel;
 
 use crate::{
-    conditions::{blocking, case_directories, experiment_root, image_names, raw_directory},
+    conditions::{blocking, case_directories, case_directory, experiment_root, image_names, raw_directory},
     experiment::{directory_exists, is_link, stage_name, STAGES, TECPLOT_STAGE},
     mask_editor::native_geometry,
     pivlab::{copy_geometry, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
@@ -613,8 +613,8 @@ fn reset_case_progress(case: &Path) -> Result<(), String> {
 pub(crate) async fn reset_piv_case(root: String, case: String) -> Result<(), String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 PIV 任务正在运行，不能重置。")?;
-        let raw = raw_directory(&root, &case)?;
-        reset_case_progress(raw.parent().ok_or("无法读取工况目录。")?)
+        let folder = case_directory(&root, &case)?;
+        reset_case_progress(&folder)
     }).await
 }
 
@@ -687,13 +687,13 @@ pub(crate) async fn analyze_pivlab_batch(
         let sources = if preprocessing.background == "off" { names } else { &available[..] };
         Progress::step(&on_progress, "read", images, images);
         let files: Vec<_> = sources.iter().map(|name| raw.join(name)).collect();
-        let folder = raw.parent().ok_or("无法读取工况目录。")?;
-        let stage = folder.join(stage_name(folder, STAGES[1].0, STAGES[1].1)?);
+        let folder = case_directory(&root, &case)?;
+        let stage = folder.join(stage_name(&folder, STAGES[1].0, STAGES[1].1)?);
         if !directory_exists(&stage)? {
             fs::create_dir(&stage).map_err(|error| format!("无法创建 PIVlab 目录：{error}"))?;
         }
         let id = piv_checkpoint::batch_id(run_id)?;
-        let output = dat_stage(folder)?;
+        let output = dat_stage(&folder)?;
         let (checkpoint, temporary) = if python_preprocessing == Some(true) {
             (None, Some(JobDirectory::create(&stage, &format!(".matlab-piv-{id}"))?))
         } else {
@@ -784,7 +784,7 @@ pub(crate) async fn analyze_pivlab_batch(
             .map_err(remember_failure);
         let prepared_directory = directory.join("prepared-matlab");
         let cache = cache_choice.filter(|_| !summary_path.is_file() || prepared_directory.is_dir())
-            .map(|reuse| PreparedImages::open(&raw, &available, &preprocessing, geometry.as_deref(), legacy.as_deref(),
+            .map(|reuse| PreparedImages::open(&folder, &raw, &available, &preprocessing, geometry.as_deref(), legacy.as_deref(),
                 prepared_directory, &id, images, reuse)).transpose().map_err(remember_failure)?;
         let publish_preprocessed = || -> Result<(), String> {
             if let Some(cache) = &cache {

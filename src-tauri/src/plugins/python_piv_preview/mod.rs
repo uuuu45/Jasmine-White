@@ -4,7 +4,7 @@ use tauri::{ipc::Channel, Manager, Runtime};
 
 use super::python_preprocessing::{run_python, run_python_script};
 use crate::{
-    conditions::{blocking, image_names, raw_directory},
+    conditions::{blocking, case_directory, image_names, raw_directory},
     experiment::{directory_exists, stage_name, STAGES},
     mask_editor::native_geometry,
     piv_batch::{batch_image_prefix, configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
@@ -80,8 +80,8 @@ async fn analyze(
         let mut export = ExportOptions::parse(dat_format.as_deref(), performance_mode.as_deref())?;
         Progress::step(&on_progress, "read", images, images);
         let raw = raw_directory(&root, &case)?;
-        let case_folder = raw.parent().ok_or("无法读取工况目录。")?;
-        let stage = case_folder.join(stage_name(case_folder, STAGES[1].0, STAGES[1].1)?);
+        let case_folder = case_directory(&root, &case)?;
+        let stage = case_folder.join(stage_name(&case_folder, STAGES[1].0, STAGES[1].1)?);
         if !directory_exists(&stage)? {
             match fs::create_dir(&stage) {
                 Ok(()) => (),
@@ -99,7 +99,7 @@ async fn analyze(
         };
         let job = checkpoint::Checkpoint::open(&stage, &id, "python")?;
         let directory = &job.directory;
-        let output = dat_stage(case_folder)?;
+        let output = dat_stage(&case_folder)?;
         let mut request = json!({
             "files": files, "sourceDirectory": raw, "backgroundFiles": backgrounds, "settings": preprocessing,
             "roi": legacy, "calculation": &options.settings,
@@ -135,7 +135,7 @@ async fn analyze(
         if let Some(prepared) = prepared {
             let cache = if let Some(reuse) = reuse_preprocessed {
                 let legacy = if geometry.is_none() { batch_roi(&root, &case)? } else { None };
-                Some(PreparedImages::open(&raw, &available, &preprocessing, geometry.as_deref(),
+                Some(PreparedImages::open(&case_folder, &raw, &available, &preprocessing, geometry.as_deref(),
                     legacy.as_deref(), prepared.clone(), &id, images, reuse)?)
             } else { None };
             if !directory_exists(&prepared)? {

@@ -115,4 +115,35 @@
 .experiment-tree-root { background: var(--accent-wash); border-radius: 5px; font-weight: 650; }
 .tree-more { color: var(--muted); margin: 8px 6px 2px; font-size: 12px; }
 .tree-hint { display: flex; align-items: center; gap: 7px; }
+.experiment-import-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--good) 40%, var(--line));
+  border-radius: var(--radius-sm, 7px);
+  background: color-mix(in srgb, var(--good) 10%, var(--well));
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.experiment-import-note svg { color: var(--good); margin-top: 2px; }
+.experiment-mask-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.experiment-mask-chips .button { min-height: 26px; padding: 2px 8px; font-size: 11.5px; }
+.experiment-import-list {
+  flex: 1;
+  margin-bottom: 12px;
+  max-height: clamp(220px, 46vh, 510px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--well);
+}
+.experiment-import-list th, .experiment-import-list td { padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.experiment-import-list tr:last-child td { border-bottom: 0; }
+.experiment-import-list tr[data-empty='true'] { opacity: .62; }
+.experiment-import-case { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.experiment-import-case input { margin-top: 3px; }
+.experiment-import-case strong { display: block; font-size: 13px; }
+.experiment-import-case small { display: block; color: var(--muted); font-size: 11px; word-break: break-all; }
 @media (max-width: 640px) { .experiment-connected { display: none; } }

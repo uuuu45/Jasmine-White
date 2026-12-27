@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, io::Read, path::{Path, PathBuf}};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    conditions::{blocking, experiment_root, raw_directory},
+    conditions::{blocking, case_directory, experiment_root},
     experiment::{directory_exists, is_link},
     pivlab::{JobDirectory, Settings},
 };
@@ -16,7 +16,7 @@ pub(crate) fn config_dir(root: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn roi_dir(root: &str, case: &str) -> Result<PathBuf, String> {
-    raw_directory(root, case)?.parent().map(Path::to_path_buf).ok_or("工况目录无效。".into())
+    case_directory(root, case)
 }
 
 pub(crate) fn read_mat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {

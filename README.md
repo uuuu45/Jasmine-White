@@ -4,7 +4,7 @@
 
 ## 下载与安装
 
-**[下载 Windows 64 位安装包（v5.2.3）](https://github.com/uuuu45/Jasmine-White/releases/download/v5.2.3/Jasmine-White_5.2.3_x64-setup.exe)**
+**[下载 Windows 64 位安装包（v5.3.0）](https://github.com/uuuu45/Jasmine-White/releases/download/v5.3.0/Jasmine-White_5.3.0_x64-setup.exe)**
 
 下载 `.exe` 后双击安装。安装包自带 Python 运行环境，可在「设置 → 插件管理」启用 Python 图像预处理和 PIV 矢量计算。
 

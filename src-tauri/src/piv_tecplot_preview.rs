@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    conditions::{image_names, raw_directory},
+    conditions::{case_directory, image_names, raw_directory},
     experiment::{directory_exists, is_link, stage_name, STAGES},
     mask_editor::native_geometry,
     piv_batch::{run_matlab_reporting, stage_matlab_batch, validate_matlab_summary, Progress},
@@ -70,8 +70,8 @@ impl Preview {
     fn read(root: &str, case: &str, settings: &Settings) -> Result<Self, String> {
         settings.validate()?;
         let raw = raw_directory(root, case)?;
-        let folder = raw.parent().ok_or("无法读取工况目录。")?;
-        let cache = analysis_stage(folder)?.join(CACHE_DIR);
+        let folder = case_directory(root, case)?;
+        let cache = analysis_stage(&folder)?.join(CACHE_DIR);
         let available = image_names(root, case)?;
         let stride = if settings.pairing == "pairwise" { 2 } else { 1 };
         if available.len() < 2 { return Err("至少需要一对原图才能生成预览 DAT。".into()); }

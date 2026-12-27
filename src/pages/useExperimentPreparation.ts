@@ -8,9 +8,38 @@ export interface CustomCaseDraft {
   gain: 'original' | 'gain' | 'nogain' | 'both'
 }
 
+export interface ScannedExternalCase {
+  name: string
+  rawPath: string
+  frames: number
+  width: number | null
+  height: number | null
+  captureFps: number | null
+  formats: string[]
+}
+
+export interface ExternalDatasetPreview {
+  sourceRoot: string
+  suggestedName: string
+  cases: ScannedExternalCase[]
+  detectedMasks: string[]
+}
+
+interface ImportExternalResult {
+  root: string
+  date: string
+  importedCases: number
+  maskConvertedPath: string | null
+  maskObjects: number | null
+  captureRatesSaved: number
+}
+
 interface Draft {
   parent: string
-  mode: 'parameters' | 'custom'
+  mode: 'parameters' | 'custom' | 'import'
+  sourceRoot: string
+  importName: string
+  maskSource: string
   date: string
   customName: string
   customCases: CustomCaseDraft[]
@@ -79,6 +108,9 @@ function makeDraft(history: PrefixHistory): Draft {
   return {
     parent: '',
     mode: 'parameters',
+    sourceRoot: '',
+    importName: '',
+    maskSource: '',
     date,
     customName: date,
     customCases: [blankCustomCase(0)],
@@ -96,7 +128,8 @@ function makeDraft(history: PrefixHistory): Draft {
   }
 }
 
-function directoryRequest({ mode, customName, customCases, ...fields }: Draft, caseSampleRates: Record<string, string>) {
+function directoryRequest({ mode, customName, customCases, sourceRoot: _sr, importName: _in, maskSource: _ms, ...fields }: Draft, caseSampleRates: Record<string, string>) {
+  void _sr; void _in; void _ms
   return {
     ...fields,
     caseSampleRates,
@@ -110,6 +143,8 @@ export function useExperimentPreparation() {
   const [draft, setDraft] = useState(() => makeDraft(prefixHistory))
   const nextCustomId = useRef(1)
   const [preview, setPreview] = useState<DirectoryPreview | null>(null)
+  const [externalPreview, setExternalPreview] = useState<ExternalDatasetPreview | null>(null)
+  const [selectedImportCases, setSelectedImportCases] = useState<Set<string>>(() => new Set())
   const [activeExperiment, setActiveExperiment] = useState<ActiveExperiment | null>(null)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
@@ -129,7 +164,87 @@ export function useExperimentPreparation() {
         ? {} : previous.caseSampleRates,
     }))
     setPreview(null)
+    if (key === 'sourceRoot') {
+      setExternalPreview(null)
+      setSelectedImportCases(new Set())
+    }
     setNotice(null)
+  }
+
+  function toggleImportCase(name: string, checked: boolean) {
+    setSelectedImportCases(previous => {
+      const next = new Set(previous)
+      if (checked) next.add(name)
+      else next.delete(name)
+      return next
+    })
+  }
+
+  function browseSourceRoot() {
+    return run('正在选择源数据目录…', async () => {
+      const selected = await invoke<string | null>('choose_experiment_directory', { parent: draft.sourceRoot, pickingParent: false })
+      if (selected) {
+        setDraft(previous => ({ ...previous, sourceRoot: selected }))
+        const scanned = await invoke<ExternalDatasetPreview>('scan_external_dataset', { sourceRoot: selected })
+        setExternalPreview(scanned)
+        setSelectedImportCases(new Set(scanned.cases.filter(item => item.frames >= 2).map(item => item.name)))
+        setDraft(previous => ({
+          ...previous,
+          sourceRoot: scanned.sourceRoot,
+          importName: previous.importName.trim() ? previous.importName : scanned.suggestedName,
+          maskSource: previous.maskSource.trim() ? previous.maskSource : (scanned.detectedMasks[0] ?? ''),
+        }))
+      }
+    })
+  }
+
+  function browseMaskFile() {
+    return run('正在选择 Mask 文件…', async () => {
+      const selected = await invoke<string | null>('choose_mask_file', { initial: draft.maskSource || draft.sourceRoot })
+      if (selected) setDraft(previous => ({ ...previous, maskSource: selected }))
+    })
+  }
+
+  function scanExternalDataset() {
+    return run('正在扫描源数据目录…', async () => {
+      const scanned = await invoke<ExternalDatasetPreview>('scan_external_dataset', { sourceRoot: draft.sourceRoot })
+      setExternalPreview(scanned)
+      setSelectedImportCases(new Set(scanned.cases.filter(item => item.frames >= 2).map(item => item.name)))
+      setDraft(previous => ({
+        ...previous,
+        sourceRoot: scanned.sourceRoot,
+        importName: previous.importName.trim() ? previous.importName : scanned.suggestedName,
+        maskSource: previous.maskSource.trim() ? previous.maskSource : (scanned.detectedMasks[0] ?? ''),
+      }))
+    })
+  }
+
+  function importExternalDataset() {
+    return run('正在生成零拷贝工作区…', async () => {
+      const scanned = externalPreview ?? await invoke<ExternalDatasetPreview>('scan_external_dataset', { sourceRoot: draft.sourceRoot })
+      if (!externalPreview) {
+        setExternalPreview(scanned)
+        setSelectedImportCases(new Set(scanned.cases.filter(item => item.frames >= 2).map(item => item.name)))
+      }
+      const chosen = scanned.cases.filter(item => externalPreview ? selectedImportCases.has(item.name) : item.frames >= 2)
+      if (!chosen.length) throw new Error('请至少勾选一个包含原图的工况。')
+      const result = await invoke<ImportExternalResult>('import_external_dataset', {
+        request: {
+          targetParent: draft.parent,
+          workspaceName: draft.importName.trim() || scanned.suggestedName,
+          cases: chosen.map(item => ({ name: item.name, rawPath: item.rawPath, captureFps: item.captureFps })),
+          maskSource: draft.maskSource.trim() || null,
+        },
+      })
+      setActiveExperiment({ root: result.root, date: result.date })
+      const maskNote = result.maskConvertedPath
+        ? `；已无损转化 Mask（${result.maskObjects ?? 0} 个有效区域）至共享配置` : ''
+      const fpsNote = result.captureRatesSaved > 0 ? `；已自动录入 ${result.captureRatesSaved} 个工况拍摄频率` : ''
+      setNotice({
+        tone: 'success',
+        text: `已零拷贝挂载 ${result.importedCases} 个工况到 ${result.root}（源目录 100% 只读未改动）${maskNote}${fpsNote}。`,
+      })
+    })
   }
 
   function updateCaseSampleRate(name: string, value: string) {
@@ -214,9 +329,10 @@ export function useExperimentPreparation() {
     })
   }
 
-  return { draft, preview, activeExperiment, setActiveExperiment, busy, notice, desktop, update, updateCaseSampleRate,
+  return { draft, preview, externalPreview, selectedImportCases, toggleImportCase, activeExperiment, setActiveExperiment, busy, notice, desktop, update, updateCaseSampleRate,
     addCustomCase, changeCustomCase, removeCustomCase, pasteCustomCases,
-    prefixHistory, rememberPrefix, forgetPrefix, browse, previewDirectories, generateDirectories }
+    prefixHistory, rememberPrefix, forgetPrefix, browse, browseSourceRoot, browseMaskFile,
+    previewDirectories, generateDirectories, scanExternalDataset, importExternalDataset }
 }
 
 export type ExperimentPreparation = ReturnType<typeof useExperimentPreparation>

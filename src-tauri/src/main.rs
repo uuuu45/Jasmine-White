@@ -4,6 +4,7 @@ mod archive;
 mod builtin_python;
 mod conditions;
 mod experiment;
+mod import_dataset;
 mod input_clipboard;
 mod mask_editor;
 mod matlab_desktop;
@@ -106,6 +107,9 @@ fn main() {
             experiment::choose_experiment_directory,
             experiment::preview_experiment,
             experiment::generate_experiment,
+            import_dataset::choose_mask_file,
+            import_dataset::scan_external_dataset,
+            import_dataset::import_external_dataset,
             conditions::scan_conditions,
             conditions::save_condition_capture_fps,
             archive::scan_archive_inventory,

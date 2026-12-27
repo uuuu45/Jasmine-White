@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react'
-import { ChevronDown, ChevronLeft, ChevronRight, Database, FileText, Folder, FolderOpen, FolderTree, Info, Plus, X } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, Database, FileText, Folder, FolderOpen, FolderTree, Info, Link2, Plus, ScanSearch, ShieldCheck, X } from 'lucide-react'
 import { Actions, Empty, Field, Panel } from '../components'
 import type { CustomCaseDraft, ExperimentPreparation } from './useExperimentPreparation'
 import '../styles/experiment.css'
@@ -145,9 +145,11 @@ function CaseSampleRates({ preview, edits, disabled, onChange }: {
 
 export function Experiment({ model }: { model: ExperimentPreparation }) {
   const {
-    draft, preview, activeExperiment, busy, notice, desktop, update, updateCaseSampleRate,
-    prefixHistory, rememberPrefix, forgetPrefix, browse, previewDirectories, generateDirectories,
+    draft, preview, externalPreview, selectedImportCases, toggleImportCase, activeExperiment, busy, notice, desktop, update, updateCaseSampleRate,
+    prefixHistory, rememberPrefix, forgetPrefix, browse, browseSourceRoot, browseMaskFile,
+    previewDirectories, generateDirectories, scanExternalDataset, importExternalDataset,
   } = model
+  const isImport = draft.mode === 'import'
 
   function prefix(field: 'prefixA' | 'prefixB', label: string) {
     return <PrefixField label={label} value={draft[field]} history={prefixHistory[field]}
@@ -167,7 +169,7 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
       <Panel title="实验生成设置" icon={Database}>
         <fieldset className="form-grid experiment-form" disabled={Boolean(busy)} aria-label="实验生成参数">
           <div className="field wide">
-            <label>实验父目录<input value={draft.parent} placeholder="输入绝对路径或浏览"
+            <label>{isImport ? '输出工作区父目录（建议选 D 盘等大空间卷）' : '实验父目录'}<input value={draft.parent} placeholder="输入绝对路径或浏览，例如 D:\"
               onChange={event => update('parent', event.target.value)} /></label>
             <button className="button path-button" type="button" disabled={!desktop} onClick={browse} aria-label="浏览实验父目录">
               <FolderOpen size={17} aria-hidden="true" />
@@ -179,8 +181,39 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
               onChange={() => update('mode', 'parameters')} />按参数生成</label>
             <label><input type="radio" name="experiment-mode" checked={draft.mode === 'custom'}
               onChange={() => update('mode', 'custom')} />自定义工况</label>
+            <label><input type="radio" name="experiment-mode" checked={isImport}
+              onChange={() => update('mode', 'import')} />导入已有目录（零拷贝挂载）</label>
           </fieldset>
-          {draft.mode === 'parameters' ? <>
+          {isImport ? <>
+            <div className="field wide">
+              <label>源图片目录（只读扫描，绝不修改原文件）<input value={draft.sourceRoot} placeholder="例如 E:\AAAAAAAtrible_tube\M2"
+                onChange={event => update('sourceRoot', event.target.value)} /></label>
+              <button className="button path-button" type="button" disabled={!desktop} onClick={browseSourceRoot} aria-label="浏览源图片目录">
+                <FolderOpen size={17} aria-hidden="true" />
+              </button>
+            </div>
+            <Field wide label="工作区目录名" value={draft.importName} placeholder="自动使用源目录名 + _work"
+              onChange={event => update('importName', event.target.value)} />
+            <div className="field wide">
+              <label>已有 PIVlab Mask 文件（可选，自动转化为共享 roi_mask.mat）
+                <input value={draft.maskSource} placeholder="扫描自动识别 PIVlab_mask.mat，或手动选择 .mat"
+                  onChange={event => update('maskSource', event.target.value)} /></label>
+              <button className="button path-button" type="button" disabled={!desktop} onClick={browseMaskFile} aria-label="选择 Mask 文件">
+                <FolderOpen size={17} aria-hidden="true" />
+              </button>
+            </div>
+            {externalPreview && externalPreview.detectedMasks.length > 1 && <div className="wide experiment-mask-chips">
+              <small>发现多个 Mask 候选：</small>
+              {externalPreview.detectedMasks.map(mask => (
+                <button key={mask} type="button" className="button"
+                  onClick={() => update('maskSource', mask)}>{mask.split(/[\\/]/).slice(-2).join('/')}</button>
+              ))}
+            </div>}
+            <p className="wide experiment-import-note">
+              <ShieldCheck size={15} aria-hidden="true" />
+              仅在输出工作区写入只读路径指针（0 字节原图拷贝），全部缓存、分段 Session 与 5 列 DAT 均落盘到输出工作区，原图目录 100% 只读不受影响。
+            </p>
+          </> : draft.mode === 'parameters' ? <>
             <Field label="日期 (YYMMDD)" type="text" inputMode="numeric" maxLength={6} value={draft.date}
               onChange={event => update('date', event.target.value)} />
             <Field label="每工况组数" type="number" min={1} max={999} step={1} value={draft.repeats}
@@ -206,17 +239,50 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
               onChange={event => update('customName', event.target.value)} />
             <CustomCases model={model} />
           </>}
-          <label className="toggle wide">
+          {!isImport && <label className="toggle wide">
             <input type="checkbox" checked={draft.config} onChange={event => update('config', event.target.checked)} />
             创建实验公用设置目录及 PIVPOD 设置
-          </label>
+          </label>}
         </fieldset>
-        {draft.config && (preview ? <CaseSampleRates key={preview.root} preview={preview} edits={draft.caseSampleRates}
+        {!isImport && draft.config && (preview ? <CaseSampleRates key={preview.root} preview={preview} edits={draft.caseSampleRates}
           disabled={Boolean(busy)} onChange={updateCaseSampleRate} />
           : <p className="experiment-rate-hint experiment-rate-intro">预览后可逐工况填写 DAT 速度场采样率。</p>)}
       </Panel>
 
-      <Panel title="目录结构预览" icon={FolderTree} className="tree-panel">
+      <Panel title={isImport ? '扫描到的源工况（零拷贝只读）' : '目录结构预览'} icon={isImport ? Link2 : FolderTree} className="tree-panel">
+        {isImport ? (externalPreview ? <>
+          <p className="tree-count">
+            发现 {externalPreview.cases.length} 个目录 · 已勾选 {selectedImportCases.size} 个挂载工况
+            {draft.maskSource.trim() ? ' · 含 Mask 自动转化' : ''}
+          </p>
+          <div className="experiment-import-list">
+            <table aria-label="扫描到的外部工况">
+              <thead><tr>
+                <th scope="col">挂载工况</th><th scope="col">原图</th><th scope="col">尺寸 / 频率</th>
+              </tr></thead>
+              <tbody>{externalPreview.cases.map(item => {
+                const checked = selectedImportCases.has(item.name)
+                return <tr key={item.name} data-empty={item.frames < 2 || undefined}>
+                  <td><label className="experiment-import-case">
+                    <input type="checkbox" checked={checked} disabled={Boolean(busy)}
+                      onChange={event => toggleImportCase(item.name, event.target.checked)} />
+                    <div>
+                      <strong>{item.name}</strong>
+                      <small title={item.rawPath}>{item.rawPath}</small>
+                    </div>
+                  </label></td>
+                  <td>{item.frames.toLocaleString()} 张</td>
+                  <td>{item.width && item.height ? `${item.width}×${item.height}` : '—'}
+                    {item.captureFps ? ` · ${item.captureFps} Hz` : ''}</td>
+                </tr>
+              })}</tbody>
+            </table>
+          </div>
+          <div className="panel-foot tree-hint"><ShieldCheck size={15} aria-hidden="true" />源目录仅用于只读访问，不会复制或改动任何原图。</div>
+        </> : <>
+          <Empty icon={ScanSearch} label="尚未扫描源图片目录" detail="选择 E:\...\M2 等已有实验根目录后，自动识别各工况 pic/PIC 子目录、拍摄频率与 PIVlab_mask.mat" />
+          <div className="panel-foot tree-hint"><Info size={15} aria-hidden="true" />扫描完全只读，不会修改源目录。</div>
+        </>) : <>
         {preview ? <>
           <p className="tree-count">{preview.caseCount} 组工况 · {preview.directoryCount} 个目录</p>
           <div className="experiment-tree">
@@ -237,15 +303,27 @@ export function Experiment({ model }: { model: ExperimentPreparation }) {
           </div>
         </> : <Empty icon={FolderTree} label="暂无目录结构" detail="选择实验父目录后可预览计划生成的目录" />}
         <div className="panel-foot tree-hint"><Info size={15} aria-hidden="true" />预览不会创建目录。</div>
+        </>}
       </Panel>
     </div>
-    <Actions hint={busy || (desktop ? '已有目录和数据将被保留' : '请在 Jasmine White 桌面版中生成实验目录')}>
-      <button className="button" type="button" disabled={!desktop || Boolean(busy)} onClick={previewDirectories}>
-        <FolderTree size={16} aria-hidden="true" />预览目录结构
-      </button>
-      <button className="button primary" type="button" disabled={!desktop || Boolean(busy)} onClick={generateDirectories}>
-        <Plus size={16} aria-hidden="true" />生成目录并设为当前实验
-      </button>
+    <Actions hint={busy || (isImport
+      ? '在输出工作区生成 00_raw_source.json 只读挂载，源目录 0 字节写入'
+      : (desktop ? '已有目录和数据将被保留' : '请在 Jasmine White 桌面版中生成实验目录'))}>
+      {isImport ? <>
+        <button className="button" type="button" disabled={!desktop || Boolean(busy) || !draft.sourceRoot.trim()} onClick={scanExternalDataset}>
+          <ScanSearch size={16} aria-hidden="true" />扫描源图片目录
+        </button>
+        <button className="button primary" type="button" disabled={!desktop || Boolean(busy) || !draft.parent.trim() || !draft.sourceRoot.trim()} onClick={importExternalDataset}>
+          <Link2 size={16} aria-hidden="true" />生成挂载工作区并设为当前实验
+        </button>
+      </> : <>
+        <button className="button" type="button" disabled={!desktop || Boolean(busy)} onClick={previewDirectories}>
+          <FolderTree size={16} aria-hidden="true" />预览目录结构
+        </button>
+        <button className="button primary" type="button" disabled={!desktop || Boolean(busy)} onClick={generateDirectories}>
+          <Plus size={16} aria-hidden="true" />生成目录并设为当前实验
+        </button>
+      </>}
     </Actions>
   </>
 }

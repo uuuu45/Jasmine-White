@@ -4,7 +4,7 @@ use std::{collections::HashSet, fs::{self, File, OpenOptions}, io, path::{Path, 
 use tauri::Manager;
 
 use crate::{
-    conditions::{blocking, condition_image_path, image_names, raw_directory},
+    conditions::{blocking, case_directory, condition_image_path, image_names},
     experiment::{directory_exists, is_link},
     pivlab::{job_id, JobDirectory},
     pivlab_config::{config_dir, load_roi},
@@ -29,10 +29,6 @@ const SOURCES: &[(&str, &[u8])] = &[
     ("piv_mask/geometry.py", include_bytes!("mask_editor/piv_mask/geometry.py")),
     ("piv_mask/project.py", include_bytes!("mask_editor/piv_mask/project.py")),
 ];
-
-fn case_directory(raw: &Path) -> Result<&Path, String> {
-    raw.parent().ok_or("工况目录无效。".into())
-}
 
 fn regular_file(path: PathBuf) -> Result<Option<PathBuf>, String> {
     match fs::symlink_metadata(&path) {
@@ -140,8 +136,7 @@ fn prepare_assignments(root: &str, targets: Vec<CaseTarget>, size: (u32, u32)) -
             return Err(format!("工况 {} 为 {} × {}，与当前配置的 {} × {} 不同。",
                 target.name, actual.0, actual.1, size.0, size.1));
         }
-        let raw = raw_directory(root, &target.name)?;
-        let directory = case_directory(&raw)?.join(ASSIGNED);
+        let directory = case_directory(root, &target.name)?.join(ASSIGNED);
         let exists = directory_exists(&directory)?;
         if exists {
             regular_file(directory.join(PROJECT))?;
@@ -160,9 +155,8 @@ fn prepare_assignments(root: &str, targets: Vec<CaseTarget>, size: (u32, u32)) -
 }
 
 pub(crate) fn native_geometry(root: &str, case: &str) -> Result<Option<PathBuf>, String> {
-    let raw = raw_directory(root, case)?;
-    let folder = case_directory(&raw)?;
-    if let Some(native) = assigned_native(folder)? {
+    let folder = case_directory(root, case)?;
+    if let Some(native) = assigned_native(&folder)? {
         if let Some(sample) = image_names(root, case)?.first() {
             let actual = image_size(&condition_image_path(root, case, sample)?)?;
             let expected = native_size(&native)?;
@@ -229,10 +223,9 @@ pub async fn edit_mask_geometry(
         } else {
             Vec::new()
         };
-        let raw = raw_directory(&root, &case)?;
-        let original_folder = case_directory(&raw)?;
-        let assigned = assigned_native(original_folder)?.is_some();
-        let folder = if assigned { original_folder.join(ASSIGNED) } else { original_folder.to_path_buf() };
+        let original_folder = case_directory(&root, &case)?;
+        let assigned = assigned_native(&original_folder)?.is_some();
+        let folder = if assigned { original_folder.join(ASSIGNED) } else { original_folder.clone() };
         let python = crate::builtin_python::executable()?;
         let shared = shared_directory(&root, action == "apply")?;
         let shared_native = regular_file(shared.join(NATIVE))?;

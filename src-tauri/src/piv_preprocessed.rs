@@ -38,10 +38,9 @@ pub(crate) struct PreparedImages {
 
 impl PreparedImages {
     pub(crate) fn open(
-        raw: &Path, names: &[String], settings: &Settings, geometry: Option<&Path>, legacy: Option<&[u8]>,
+        case: &Path, raw: &Path, names: &[String], settings: &Settings, geometry: Option<&Path>, legacy: Option<&[u8]>,
         directory: PathBuf, run: &str, frames: usize, reuse: bool,
     ) -> Result<Self, String> {
-        let case = raw.parent().ok_or("无法读取工况目录。")?;
         let legacy_stage = case.join(LEGACY_PREPROCESSED_STAGE);
         let stage = if directory_exists(&legacy_stage)? {
             legacy_stage
@@ -233,7 +232,7 @@ mod tests {
             "clahe": false, "claheSize": 64, "highpass": false, "highpassSize": 15,
             "wiener": false, "wienerSize": 3,
         })).map_err(|error| error.to_string())?;
-        let cache = PreparedImages::open(&raw, &names, &settings, None, None, case.0.join("first"), "first", 2, true)?;
+        let cache = PreparedImages::open(&case.0, &raw, &names, &settings, None, None, case.0.join("first"), "first", 2, true)?;
         let published = case.0.join(published_stage).join("matlab");
         assert!(!cache.publish()?);
         assert!(!published.exists());
@@ -249,21 +248,21 @@ mod tests {
             assert!(!case.0.join("01_preprocessed").exists());
         }
         assert!(!cache.publish()?);
-        let reuse = PreparedImages::open(&raw, &names, &settings, None, None, case.0.join("second"), "second", 2, true)?;
+        let reuse = PreparedImages::open(&case.0, &raw, &names, &settings, None, None, case.0.join("second"), "second", 2, true)?;
         assert!(reuse.ready() && reuse.reused);
         assert!(reuse.directory.join("background-1.pixels").is_file());
         assert!(reuse.directory.join("00000002.pixels").is_file());
         settings.clahe = true;
         let next = case.0.join("third");
-        assert!(PreparedImages::open(&raw, &names, &settings, None, None, next.clone(), "third", 2, true).is_err());
+        assert!(PreparedImages::open(&case.0, &raw, &names, &settings, None, None, next.clone(), "third", 2, true).is_err());
         assert!(published.join("frames/00000002.png").is_file());
         fs::write(published.join(MANIFEST), b"damaged").map_err(|error| error.to_string())?;
         let manual = published.join("notes.txt");
         fs::write(&manual, b"keep").map_err(|error| error.to_string())?;
-        assert!(PreparedImages::open(&raw, &names, &settings, None, None, next.clone(), "third", 2, false).is_err());
+        assert!(PreparedImages::open(&case.0, &raw, &names, &settings, None, None, next.clone(), "third", 2, false).is_err());
         assert!(manual.is_file());
         fs::remove_file(manual).map_err(|error| error.to_string())?;
-        let regenerate = PreparedImages::open(&raw, &names, &settings, None, None, next, "third", 2, false)?;
+        let regenerate = PreparedImages::open(&case.0, &raw, &names, &settings, None, None, next, "third", 2, false)?;
         assert!(!regenerate.ready());
         assert!(!published.exists());
         assert!(reuse.directory.join("00000002.pixels").is_file());
