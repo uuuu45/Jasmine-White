@@ -290,7 +290,7 @@ def save_result(index, field):
     uncertainty = np.zeros_like(field.u, dtype='<f4')
     atomic_write(f'dat-{index+1:08}.bin',
                  lambda handle: write_dat_arrays(handle, field.u, field.v, field.correlation, uncertainty))
-    if field.derivative is not None:
+    if WORK.get('datFormat') != 'compact5' and field.derivative is not None:
         atomic_write(f'derivative-{index+1:08}.bin',
                      lambda handle: write_dat_arrays(handle, *field.derivative))
     if index == 0:

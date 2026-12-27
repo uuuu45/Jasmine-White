@@ -89,6 +89,7 @@ fn main() {
             pivlab_config::save_piv_configuration,
             mask_editor::edit_mask_geometry,
             pivlab::batch_pivlab,
+            plugins::resource_monitor::inspect_system_resources,
             piv_batch::analyze_pivlab_batch,
             restart_workstation,
             take_exit_request,

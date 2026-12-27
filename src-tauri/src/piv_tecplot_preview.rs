@@ -144,7 +144,7 @@ pub(crate) fn generate(
         "sourceDirectory": preview.root, "destination": job.0,
         "hasRoi": preview.legacy.is_some(), "nativeGeometry": preview.geometry.is_some(),
         "analysis": preview.calculation, "analysisImages": preview.names.len(), "preprocessing": settings,
-        "tecplotPreview": true, "validationWorkers": 1,
+        "tecplotPreview": true, "datFormat": "extended14", "streamPreprocess": true, "validationWorkers": 1,
     });
     run_matlab_reporting(&job.0, &request, &mut report)?;
     validate_matlab_summary(&job.0, preview.names.len(), 2)?;
@@ -153,7 +153,8 @@ pub(crate) fn generate(
     }
     let engines = RunEngines { preprocessing: Engine::Matlab, vectors: Engine::Matlab };
     let staged = piv_dat::export(&job.0, &job.0.join("dat"), &batch_id(None)?, &preview.names, 2,
-        None, engines, |done, total| report(Progress::new("export", done, total)))?.ok_or("未生成预览 DAT。")?;
+        None, engines, piv_dat::ExportOptions { format: piv_dat::DatFormat::Extended14, ..Default::default() },
+        |done, total| report(Progress::new("export", done, total)))?.ok_or("未生成预览 DAT。")?;
     if directory_exists(&preview.destination)? {
         fs::rename(&preview.destination, preview.cache.join(format!("invalid-{}", job_id()?)))
             .map_err(|error| error.to_string())?;

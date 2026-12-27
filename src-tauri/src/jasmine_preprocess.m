@@ -63,19 +63,24 @@ elseif (batch || prepareOnly) && ~prepared
     emit('background', 0, count, true);
 end
 if batch || trial
-    for index = 1:size(maskPositions,1)
-        maskPositions{index,2} = double(maskPositions{index,2});
+    for maskIndex = size(maskPositions,1):-1:1
+        bounds = double(maskPositions{maskIndex,2});
+        if strcmp(maskPositions{maskIndex,1},'ROI_object_rectangle') && numel(bounds) >= 4 && any(bounds(3:4) <= 0)
+            maskPositions(maskIndex,:) = [];
+        else
+            maskPositions{maskIndex,2} = bounds;
+        end
     end
 end
 if preview
     frameCount = min(request.previewImages,numel(files));
     emit('frames',0,frameCount);
-    for position = 1:frameCount
-        [processed,raw] = prepareFrame(position);
-        writePreview(raw,'raw',position);
-        writePreview(processed,'processed',position);
-        if toc(started) - progressAt >= 0.3 || position == frameCount
-            emit('frames',position,frameCount);
+    for previewIndex = 1:frameCount
+        [processed,raw] = prepareFrame(previewIndex);
+        writePreview(raw,'raw',previewIndex);
+        writePreview(processed,'processed',previewIndex);
+        if toc(started) - progressAt >= 0.3 || previewIndex == frameCount
+            emit('frames',previewIndex,frameCount);
             progressAt = toc(started);
         end
     end
@@ -83,11 +88,16 @@ elseif prepareOnly
     if prepareSelected(request.destination,request.firstFrame,request.prepareImages), return; end
 elseif batch
     assert(request.analysisImages <= count, 'JasmineWhite:Frames', 'The selected image count exceeds the available paired frames.');
+    assert(analysisPairing ~= 1 || mod(request.analysisImages,2) == 0, ...
+        'JasmineWhite:Frames','Pairwise analysis requires an even number of images.');
     if prepared
         preparedDirectory = request.prepared;
     elseif reusePrepared
         preparedDirectory = request.reusePrepared;
         emit('preprocess',request.analysisImages,request.analysisImages,true);
+    elseif isfield(request,'streamPreprocess') && request.streamPreprocess
+        preparedDirectory = '';
+        emit('preprocess',0,request.analysisImages,true);
     else
         preparedDirectory = fullfile(request.destination,'prepared-matlab');
         if ~isfolder(preparedDirectory)
@@ -97,7 +107,7 @@ elseif batch
         if prepareSelected(preparedDirectory,1,request.analysisImages), return; end
     end
     jasmine_batch_vectors(request, analysisPairing, request.analysisImages, roirect, ...
-        maskPositions, preparedDirectory, image_size, @emit, started, @pauseRequested, @publishPause, background);
+        maskPositions, preparedDirectory, image_size, @emit, started, @pauseRequested, @publishPause, background, settings);
 elseif trial
     [A, rawA] = prepareFrame(request.firstFrame);
     [B, rawB] = prepareFrame(request.firstFrame + 1);
@@ -106,11 +116,11 @@ elseif trial
     jasmine_trial_vectors(request.destination,A,converted,roirect,x,y,u,v,rawU,rawV,status,autoApplied);
 else
     fprintf('PIVlab preprocessing: %d frames.\n', count);
-    for index = 1:count
-        processed = prepareFrame(index);
-        writeTiff(processed, fullfile(request.destination, sprintf('%08d.tif',index)));
-        if mod(index, 50) == 0 || index == count
-            fprintf('Preprocessed %d/%d frames.\n', index, count);
+    for exportIndex = 1:count
+        processed = prepareFrame(exportIndex);
+        writeTiff(processed, fullfile(request.destination, sprintf('%08d.tif',exportIndex)));
+        if mod(exportIndex, 50) == 0 || exportIndex == count
+            fprintf('Preprocessed %d/%d frames.\n', exportIndex, count);
             drawnow limitrate
         end
     end
@@ -285,6 +295,10 @@ function publishPause(phase, completed, total)
         marker.totalPairs = floor((request.analysisImages - 2)/stride) + 1;
         if ismember(phase,{'fftSession','session'})
             marker.completedPairs = marker.totalPairs;
+            if isfield(request,'chunks') && strcmp(phase,'session')
+                marker.completedPairs = 0;
+                if completed > 0, marker.completedPairs = request.chunks(completed).pairEnd; end
+            end
         elseif ismember(phase,{'analysis','velocityValidation','imageValidation'})
             marker.completedPairs = completed;
         else
@@ -304,35 +318,14 @@ function publishFile(temp,path)
 end
 
 function [processed,rawFrame] = prepareFrame(index)
-    raw = import.imread_wrapper(files{index}, 1, []);
-    if size(raw,3) > 3, raw = raw(:,:,1:3); end
-    frame = luminance(raw);
-    rawFrame = frame;
-    if ~isempty(image_size)
-        assert(isequal(size(frame, [1 2]), image_size), ...
-            'JasmineWhite:ROI', 'ROI image size differs from source frame %d.',index);
-    end
     if prepared
+        rawFrame = readFrame(files{index});
         processed = readPrepared(index);
-        assert(isequal(size(frame),size(processed)), ...
+        assert(isequal(size(rawFrame),size(processed)) && (isempty(image_size) || isequal(size(rawFrame),image_size)), ...
             'JasmineWhite:ImageSize', 'Prepared image size differs from source frame %d.',index);
         return
     end
-    bg = background{1 + mod(index - 1, 2)};
-    if ~isempty(bg)
-        assert(isequal(size(frame),size(bg)), ...
-            'JasmineWhite:ImageSize', 'Background size differs from source frame %d.',index);
-        frame = max(frame - bg, 0);
-    end
-    limits = [0; 1];
-    if settings.Autolimit
-        % PIVlab Analyze All uses the default 1% / 99% stretch for each input.
-        limits = stretchlim(frame);
-    end
-    processed = preproc.PIVlab_preproc(in=frame, roirect=roirect, clahe=settings.clahe_enable, ...
-        clahesize=settings.clahe_size, highp=settings.enable_highpass, highpsize=settings.highp_size, ...
-        intenscap=0, wienerwurst=settings.wienerwurst, ...
-        wienerwurstsize=settings.wienerwurstsize, minintens=limits(1), maxintens=limits(2));
+    [processed,rawFrame] = jasmine_prepare_frame(files,index,image_size,background,settings,roirect);
 end
 
 function writePrepared(frame,directory,index)
@@ -395,13 +388,21 @@ function writePreview(frame,kind,index)
     fprintf(file,'%s',jsonencode(struct('width',width,'height',height,'histogram',histogram)));
 end
 
-function emit(phase, completed, total, skipped, message)
+function emit(phase, completed, total, skipped, message, chunk)
     file = fopen(progressFile, 'a', 'n', 'UTF-8');
     assert(file >= 0, 'JasmineWhite:Output', 'Unable to write progress.');
     closeFile = onCleanup(@() fclose(file));
     event = struct('phase',phase,'completed',completed,'total',total,'elapsedSeconds',toc(started));
     if nargin >= 4 && skipped, event.skipped = true; end
-    if nargin == 5, event.message = message; end
+    if nargin >= 5 && ~isempty(message), event.message = message; end
+    if nargin >= 6
+        event.chunkIndex = chunk.chunkIndex;
+        event.chunkCount = numel(request.chunks);
+        event.pairStart = chunk.pairStart;
+        event.pairEnd = chunk.pairEnd;
+        event.frameStart = chunk.frameStart;
+        event.frameEnd = chunk.frameEnd;
+    end
     fprintf(file, '%s\n', jsonencode(event));
     drawnow limitrate
 end

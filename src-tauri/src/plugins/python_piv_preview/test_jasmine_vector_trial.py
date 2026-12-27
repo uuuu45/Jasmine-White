@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from jasmine_vector_trial import correlation_field, validate_field
+from jasmine_vector_trial import correlation_field, inside_bounds, validate_field, velocity_bounds
 
 
 class VorticityInputsTests(unittest.TestCase):
@@ -37,6 +37,33 @@ class VorticityInputsTests(unittest.TestCase):
         self.assertTrue(np.isnan(visible_u[2, 2]))
         self.assertTrue(np.isnan(visible_v[2, 2]))
         np.testing.assert_array_equal(filled, [u, v])
+
+    def test_velocity_auto_scale_expands_monotonically_on_concave_cloud(self):
+        rng = np.random.default_rng(7)
+        # Concave C-shaped velocity distribution plus sparse high-speed tail points.
+        angles = rng.uniform(-0.8 * np.pi, 0.8 * np.pi, 2000)
+        radii = rng.uniform(3.0, 5.0, 2000)
+        u = np.concatenate([radii * np.cos(angles), np.array([7.0, -6.5, 0.0])])
+        v = np.concatenate([radii * np.sin(angles), np.array([0.0, 0.0, 7.0])])
+        valid = np.ones_like(u, dtype=bool)
+
+        b10 = velocity_bounds(u, v, valid, scale=1.0)
+        b12 = velocity_bounds(u, v, valid, scale=1.2)
+        b15 = velocity_bounds(u, v, valid, scale=1.5)
+        self.assertIsNotNone(b10)
+        self.assertIsNotNone(b12)
+        self.assertIsNotNone(b15)
+
+        m10 = inside_bounds(u, v, b10)
+        m12 = inside_bounds(u, v, b12)
+        m15 = inside_bounds(u, v, b15)
+        # Strict monotonicity: P_1.0 <= P_1.2 <= P_1.5
+        self.assertTrue(np.all(m12[m10]))
+        self.assertTrue(np.all(m15[m12]))
+        self.assertGreaterEqual(int(m15.sum()), int(m10.sum()))
+        # Expanded span strictly widens on both axes.
+        self.assertGreater(b12[2][0], b10[2][0])
+        self.assertGreater(b12[2][1], b10[2][1])
 
 
 if __name__ == "__main__":

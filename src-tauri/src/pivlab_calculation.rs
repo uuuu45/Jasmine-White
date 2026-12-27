@@ -16,6 +16,8 @@ use crate::{
 
 const CALCULATION: &str = "pivlab_calculation.mat";
 
+fn default_velocity_auto_scale() -> f64 { 1.0 }
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Calculation {
@@ -24,6 +26,8 @@ pub struct Calculation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_overlap_percent: Option<f64>,
     velocity_auto: bool,
+    #[serde(default = "default_velocity_auto_scale")]
+    velocity_auto_scale: f64,
     interpolate: bool,
     local_median: bool,
     median_threshold: f64,
@@ -34,7 +38,7 @@ pub struct Calculation {
 impl Default for Calculation {
     fn default() -> Self {
         Self { windows: vec![64, 32, 16], first_step: 32, first_overlap_percent: Some(50.0),
-            velocity_auto: true, interpolate: true, local_median: false, median_threshold: 3.0,
+            velocity_auto: true, velocity_auto_scale: 1.2, interpolate: true, local_median: false, median_threshold: 3.0,
             correlation: true, correlation_threshold: 0.5 }
     }
 }
@@ -77,6 +81,9 @@ impl Calculation {
                 return Err("首轮重叠率与换算后的像素步长不一致。".into());
             }
         }
+        if !self.velocity_auto_scale.is_finite() || !(1.0..=2.0).contains(&self.velocity_auto_scale) {
+            return Err("速度 Auto 外扩倍率需在 1.0–2.0 范围内。".into());
+        }
         if !(0.5..=10.0).contains(&self.median_threshold)
             || !(0.0..=1.0).contains(&self.correlation_threshold)
         {
@@ -104,6 +111,11 @@ impl Calculation {
             first_overlap_percent: mat.contains_key("first_overlap_percent")
                 .then(|| number("first_overlap_percent")).transpose()?,
             velocity_auto: scalar(&mat, "velocity_auto", 0, 1)? == 1,
+            velocity_auto_scale: if mat.contains_key("velocity_auto_scale") {
+                number("velocity_auto_scale")?
+            } else {
+                1.0
+            },
             interpolate: scalar(&mat, "interpolate", 0, 1)? == 1,
             local_median: scalar(&mat, "local_median", 0, 1)? == 1,
             median_threshold: number("median_threshold")?,
@@ -152,6 +164,7 @@ pub async fn save_piv_calculation(root: String, case: Option<String>, settings: 
             ("first_step", &[settings.first_step.into()]),
             ("first_overlap_percent", &[overlap]),
             ("velocity_auto", &[flag(settings.velocity_auto)]),
+            ("velocity_auto_scale", &[settings.velocity_auto_scale]),
             ("interpolate", &[flag(settings.interpolate)]),
             ("local_median", &[flag(settings.local_median)]),
             ("median_threshold", &[settings.median_threshold]),
@@ -247,4 +260,47 @@ pub(crate) fn write_vector_scripts(directory: &Path) -> Result<(), String> {
         fs::write(directory.join(name), script).map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn velocity_auto_scale_defaults_legacy_mat_to_one_and_validates_bounds() -> Result<(), String> {
+        let dir = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-calc-{}", job_id()?))?;
+        let legacy = write_mat_file(&dir.0, "legacy.mat", &[
+            ("interrogation_windows", &[128.0, 64.0, 32.0]),
+            ("first_step", &[64.0]),
+            ("velocity_auto", &[1.0]),
+            ("interpolate", &[1.0]),
+            ("local_median", &[0.0]),
+            ("median_threshold", &[3.0]),
+            ("correlation", &[1.0]),
+            ("correlation_threshold", &[0.5]),
+        ])?;
+        let decoded = Calculation::decode(&fs::read(legacy).map_err(|e| e.to_string())?)?;
+        assert!((decoded.velocity_auto_scale - 1.0).abs() < 1e-12);
+
+        let modern = write_mat_file(&dir.0, "modern.mat", &[
+            ("interrogation_windows", &[128.0, 64.0, 32.0]),
+            ("first_step", &[64.0]),
+            ("velocity_auto", &[1.0]),
+            ("velocity_auto_scale", &[1.35]),
+            ("interpolate", &[1.0]),
+            ("local_median", &[1.0]),
+            ("median_threshold", &[3.0]),
+            ("correlation", &[1.0]),
+            ("correlation_threshold", &[0.5]),
+        ])?;
+        let decoded = Calculation::decode(&fs::read(modern).map_err(|e| e.to_string())?)?;
+        assert!((decoded.velocity_auto_scale - 1.35).abs() < 1e-12);
+
+        for invalid in [0.95, 2.05, f64::NAN, f64::INFINITY] {
+            let mut bad = Calculation::default();
+            bad.velocity_auto_scale = invalid;
+            assert!(bad.validate().is_err(), "accepted invalid scale {invalid}");
+        }
+        Ok(())
+    }
 }

@@ -146,17 +146,25 @@ impl From<String> for MatlabFailure {
     fn from(message: String) -> Self { Self { message, code: None } }
 }
 
-pub(crate) fn run_matlab_worker(directory: &Path, request: &serde_json::Value) -> Result<(), MatlabFailure> {
-    let matlab = detect_matlab().ok_or_else(|| "未检测到 MATLAB，请在设置的工具链页检查安装。".to_owned())?;
-    let pivlab = detect_pivlab().ok_or_else(|| "未检测到兼容的 PIVlab，请在设置的工具链页检查安装。".to_owned())?;
-    fs::write(directory.join("request.json"), request.to_string())
-        .map_err(|error| error.to_string())?;
+pub(crate) fn stage_preprocessing_scripts(directory: &Path) -> Result<(), String> {
     for (name, source) in [
+        ("jasmine_prepare_frame.m", include_str!("jasmine_prepare_frame.m")),
         ("jasmine_preprocess.m", include_str!("jasmine_preprocess.m")),
         ("jasmine_read_piv_pixels.m", include_str!("jasmine_read_piv_pixels.m")),
     ] {
         fs::write(directory.join(name), source.trim_start_matches('\u{feff}'))
             .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_matlab_worker(directory: &Path, request: &serde_json::Value) -> Result<(), MatlabFailure> {
+    let matlab = detect_matlab().ok_or_else(|| "未检测到 MATLAB，请在设置的工具链页检查安装。".to_owned())?;
+    let pivlab = detect_pivlab().ok_or_else(|| "未检测到兼容的 PIVlab，请在设置的工具链页检查安装。".to_owned())?;
+    fs::write(directory.join("request.json"), request.to_string())
+        .map_err(|error| error.to_string())?;
+    if request.get("analysis").is_none() {
+        stage_preprocessing_scripts(directory)?;
     }
     let mut command = hidden_command(&matlab);
     command.current_dir(directory)

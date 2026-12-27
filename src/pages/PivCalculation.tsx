@@ -8,7 +8,7 @@ import { CalculationCanvas, type Trial } from './CalculationCanvas'
 import { trialCalculation, type CalculationSettings as Calculation } from '../plugins/python-piv-preview'
 import '../styles/calculation.css'
 
-type NumericField = 'firstOverlapPercent' | 'medianThreshold' | 'correlationThreshold'
+type NumericField = 'firstOverlapPercent' | 'velocityAutoScale' | 'medianThreshold' | 'correlationThreshold'
 type Draft = Omit<Calculation, 'firstStep' | NumericField> & Record<NumericField, string>
 type Configuration = { path: string; settings: Calculation }
 type ImageView = 'a' | 'b' | 'vectors'
@@ -24,32 +24,40 @@ const windowSizes = [512, 256, 128, 64, 32, 16, 8]
 const maxPasses = 4
 
 const defaults: Calculation = {
-  windows: [64, 32, 16], firstStep: 32, velocityAuto: true, interpolate: true,
+  windows: [64, 32, 16], firstStep: 32, velocityAuto: true, velocityAutoScale: 1.2, interpolate: true,
   localMedian: false, medianThreshold: 3, correlation: true, correlationThreshold: .5,
 }
+const autoScalePresets = [
+  { label: '原版 1.0×', value: '1.00' },
+  { label: '宽松 1.2×', value: '1.20' },
+  { label: '极宽 1.4×', value: '1.40' },
+]
 const initialDraft = asDraft(defaults)
 function overlapForStep(window: number, step: number) {
   return (window - step) / window * 100
 }
 
-function asDraft({ firstStep, firstOverlapPercent, ...settings }: Calculation): Draft {
+function asDraft({ firstStep, firstOverlapPercent, velocityAutoScale, ...settings }: Calculation): Draft {
   return {
     ...settings,
     firstOverlapPercent: String(firstOverlapPercent ?? overlapForStep(settings.windows[0], firstStep)),
+    velocityAutoScale: (velocityAutoScale ?? 1).toFixed(2),
     medianThreshold: String(settings.medianThreshold), correlationThreshold: String(settings.correlationThreshold),
   }
 }
 
 function fromDraft(draft: Draft): Calculation | undefined {
   const firstOverlapPercent = Number(draft.firstOverlapPercent)
+  const velocityAutoScale = Number(draft.velocityAutoScale)
   const medianThreshold = Number(draft.medianThreshold)
   const correlationThreshold = Number(draft.correlationThreshold)
   if (!draft.firstOverlapPercent.trim() || !(firstOverlapPercent >= 0 && firstOverlapPercent <= 100)) return
+  if (!draft.velocityAutoScale.trim() || !(velocityAutoScale >= 1 && velocityAutoScale <= 2)) return
   if (!(medianThreshold >= .5 && medianThreshold <= 10 && correlationThreshold >= 0 && correlationThreshold <= 1)
     || !draft.correlationThreshold.trim()) return
   // PIVlab's first step uses a positive, even number of pixels.
   const firstStep = Math.max(2, 2 * Math.round(draft.windows[0] * (100 - firstOverlapPercent) / 200))
-  return { ...draft, firstStep, firstOverlapPercent, medianThreshold, correlationThreshold }
+  return { ...draft, firstStep, firstOverlapPercent, velocityAutoScale, medianThreshold, correlationThreshold }
 }
 
 export function PivCalculation({ root, current, cases, selectCase, preprocessing, geometryRevision, unavailable, batchBusy, loading, pythonTrial, pythonPreprocessing }: {
@@ -241,6 +249,25 @@ export function PivCalculation({ root, current, cases, selectCase, preprocessing
         <Panel title="速度校核与插补">
           <div className="calculation-velocity">
             <Toggle checked={draft.velocityAuto} onChange={value => update('velocityAuto', value)}>速度 Auto 校验</Toggle>
+            {draft.velocityAuto && <div className="calculation-threshold calculation-auto-scale">
+              <div className="calculation-auto-scale-head">
+                <span>自动范围外扩（1.0–2.0×）</span>
+                <input type="number" min={1} max={2} step={0.05} value={draft.velocityAutoScale}
+                  aria-label="速度 Auto 外扩倍率"
+                  onChange={event => update('velocityAutoScale', event.target.value)} />
+              </div>
+              <input type="range" min={1} max={2} step={0.05}
+                value={Number.isFinite(Number(draft.velocityAutoScale)) ? Math.min(2, Math.max(1, Number(draft.velocityAutoScale))) : 1.2}
+                aria-label="速度 Auto 外扩倍率滑块"
+                onChange={event => update('velocityAutoScale', Number(event.target.value).toFixed(2))} />
+              <div className="calculation-auto-presets" role="group" aria-label="外扩快捷预设">
+                {autoScalePresets.map(preset => (
+                  <button key={preset.value} type="button"
+                    data-active={Math.abs(Number(draft.velocityAutoScale) - Number(preset.value)) < 0.005 || undefined}
+                    onClick={() => update('velocityAutoScale', preset.value)}>{preset.label}</button>
+                ))}
+              </div>
+            </div>}
             <Toggle checked={draft.localMedian} onChange={value => update('localMedian', value)}>局部中值校验</Toggle>
             {draft.localMedian && <label className="field calculation-threshold"><span>局部中值阈值（0.5–10）</span>
               <input type="number" min={.5} max={10} step={.1} value={draft.medianThreshold}

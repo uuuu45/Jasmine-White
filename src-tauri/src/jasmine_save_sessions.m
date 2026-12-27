@@ -1,22 +1,16 @@
-function paused = jasmine_save_sessions(request,roi,maskPositions,imageSize,x,y,pairCount,stride,background,shouldPause,emit,stage)
-sessionDir = fullfile(request.destination,'session');
-outputDir = sessionDir;
-if isfield(request,'sessionOutput'), outputDir = request.sessionOutput; end
-names = {'01_fft_session.mat','02_image_validation_session.mat'};
-phase = 'session';
-selected = 1:2;
-if nargin == 12
-    selected = stage;
-    if stage == 1, phase = 'fftSession'; end
-end
-published = cellfun(@(name) isfile(fullfile(outputDir,name)),names);
-emit(phase,nnz(published(selected)),numel(selected));
+function paused = jasmine_save_sessions(request,roi,maskPositions,imageSize,stride,background,targets,shouldPause)
+% PIVlab_GUI closes any existing pool. Build every native shell in one visit,
+% before starting the pool, and keep all unpublished files in the workspace.
 paused = false;
-if all(published(selected)), return; end
-paused = shouldPause();
-if paused, return; end
+sessionDir = fullfile(request.destination,'session');
+outputDir = request.sessionOutput;
 makeDirectory(sessionDir);
 makeDirectory(outputDir);
+needed = false(size(targets));
+for k = 1:numel(targets)
+    needed(k) = ~isfile(targets(k).path) && ~isfile(targets(k).template);
+end
+if ~any(needed), return; end
 
 % Native startup writes its settings in the working directory.
 guiDir = fullfile(request.destination,'session-ui');
@@ -39,91 +33,78 @@ set(figureHandle,'Visible','off','CloseRequestFcn',@(handle,~) delete(handle));
 gui.put('batchModeActive',1);
 if ~isempty(which('gui.apply_ui_mode')), gui.apply_ui_mode('advanced'); end
 
-starts = 1 + (0:pairCount-1)*stride;
-indices = reshape([starts;starts+1],[],1);
-paths = reshape(request.files(indices),[],1);
-sourceDirectory = fileparts(paths{1});
-labels = cell(size(paths));
-prefixes = {'A: ','B: '};
-for index = 1:numel(paths)
-    [~,name,extension] = fileparts(paths{index});
-    labels{index} = [prefixes{1 + mod(index-1,2)} name extension];
-end
-gui.put('filepath',paths);
-gui.put('filename',labels);
-gui.put('pathname',sourceDirectory);
-gui.put('homedir',sourceDirectory);
-gui.put('framenum',ones(numel(paths),1));
-gui.put('framepart',repmat([1 imageSize(1)],numel(paths),1));
-gui.put('size_of_the_image',imageSize);
-gui.put('expected_image_size',imageSize);
-gui.put('sequencer',0);
-gui.put('multitiff',0);
-gui.put('video_selection_done',0);
-gui.put('pcopanda_dbl_image',0);
-gui.put('stereomode',0);
-gui.put('cam_use_calibration',0);
-gui.put('cam_use_rectification',0);
-gui.put('calxy',1);
-gui.put('calu',1);
-gui.put('calv',1);
-gui.put('pointscali',[]);
-gui.put('displaywhat',1);
-gui.put('roirect',roi);
-gui.put('masks_in_frame',repmat({maskPositions},1,pairCount));
-gui.put('velrect',[]);
-gui.put('velrect_freehand',[]);
-gui.put('bg_img_A',background{1});
-gui.put('bg_img_B',background{2});
-gui.put('jasmine_calculation',request.analysis);
-engine = 'matlab-pivlab';
-if isfield(request,'prepared'), engine = 'python'; end
-gui.put('jasmine_preprocessing',struct('engine',engine,'settings',request.preprocessing));
-gui.sliderrange(1);
-
-handles = gui.gethand();
-set(handles.filenamebox,'String',labels);
-set(handles.remove_imgs,'Enable','on');
-configureControls(handles,request.preprocessing,request.analysis);
-gui.toolsavailable(0);
-gui.toolsavailable(1);
-for stage = selected
-    if published(stage), continue; end
+for k = find(needed(:))'
     paused = shouldPause();
     if paused, return; end
-    filtered = stage == 2;
+    target = targets(k);
+    pairCount = target.pairEnd - target.pairStart + 1;
+    starts = 1 + (target.pairStart-1:target.pairEnd-1)*stride;
+    indices = reshape([starts;starts+1],[],1);
+    paths = reshape(request.files(indices),[],1);
+    sourceDirectory = fileparts(paths{1});
+    labels = cell(size(paths));
+    prefixes = {'A: ','B: '};
+    for index = 1:numel(paths)
+        [~,name,extension] = fileparts(paths{index});
+        labels{index} = [prefixes{1 + mod(index-1,2)} name extension];
+    end
+    gui.put('filepath',paths);
+    gui.put('filename',labels);
+    gui.put('pathname',sourceDirectory);
+    gui.put('sessionpath',outputDir);
+    gui.put('homedir',sourceDirectory);
+    gui.put('framenum',ones(numel(paths),1));
+    gui.put('framepart',repmat([1 imageSize(1)],numel(paths),1));
+    gui.put('size_of_the_image',imageSize);
+    gui.put('expected_image_size',imageSize);
+    gui.put('sequencer',0);
+    gui.put('multitiff',0);
+    gui.put('video_selection_done',0);
+    gui.put('pcopanda_dbl_image',0);
+    gui.put('stereomode',0);
+    gui.put('cam_use_calibration',0);
+    gui.put('cam_use_rectification',0);
+    gui.put('calxy',1);
+    gui.put('calu',1);
+    gui.put('calv',1);
+    gui.put('pointscali',[]);
+    gui.put('displaywhat',1);
+    gui.put('roirect',roi);
+    gui.put('masks_in_frame',repmat({maskPositions},1,pairCount));
+    gui.put('velrect',[]);
+    gui.put('velrect_freehand',[]);
+    gui.put('bg_img_A',background{1});
+    gui.put('bg_img_B',background{2});
+    gui.put('jasmine_calculation',request.analysis);
+    engine = 'matlab-pivlab';
+    if isfield(request,'prepared'), engine = 'python'; end
+    gui.put('jasmine_preprocessing',struct('engine',engine,'settings',request.preprocessing));
+    gui.sliderrange(1);
+
+    handles = gui.gethand();
+    set(handles.filenamebox,'String',labels);
+    set(handles.remove_imgs,'Enable','on');
+    configureControls(handles,request.preprocessing,request.analysis);
+    gui.toolsavailable(0);
+    gui.toolsavailable(1);
+    filtered = target.filtered;
     options = request.analysis;
     set(handles.loc_median,'Value',double(filtered && options.localMedian));
     set(handles.interpol_missing,'Value',double(filtered && options.interpolate));
     set(handles.interpol_missing2,'Value',double(filtered && options.interpolate));
     set(handles.do_corr2_filter,'Value',double(filtered && options.correlation));
-    gui.put('jasmine_stage',stage);
+    gui.put('jasmine_stage',1 + filtered);
     gui.put('resultslist',cell(15,pairCount));
-
-    destination = fullfile(outputDir,names{stage});
-    pending = fullfile(sessionDir,[names{stage} '.pending.mat']);
-    if ~isfile(pending)
-        template = fullfile(sessionDir,[names{stage} '.template.mat']);
-        discardTemplate = onCleanup(@() discardFile(template));
-        export.save_session_Callback(1,template);
-        % The worker directory is temporary. Keep a valid Save As location after publication.
-        sessionpath = sourceDirectory;
-        FileName = names{stage};
-        PathName = sourceDirectory;
-        save(template,'sessionpath','FileName','PathName','-append');
-        publishFile(template,pending);
-        clear discardTemplate
-    end
-    try
-        paused = jasmine_session_results(pending,request.destination,x,y,pairCount,filtered,shouldPause);
-    catch err
-        discardFile(pending);
-        rethrow(err);
-    end
-    if paused, return; end
-    publishFile(pending,destination);
-    published(stage) = true;
-    emit(phase,nnz(published(selected)),numel(selected));
+    pending = [target.template '.building.mat'];
+    discardTemplate = onCleanup(@() discardFile(pending));
+    export.save_session_Callback(1,pending);
+    sessionpath = outputDir;
+    [~,name,ext] = fileparts(target.path);
+    FileName = [name ext];
+    PathName = outputDir;
+    save(pending,'sessionpath','FileName','PathName','-append');
+    publishFile(pending,target.template);
+    clear discardTemplate
 end
 end
 

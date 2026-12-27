@@ -15,7 +15,7 @@ use crate::{
     mask_editor::native_geometry,
     pivlab::{copy_geometry, run_matlab_worker, JobDirectory, MatlabFailure, Settings, PIV_JOB},
     piv_checkpoint::{self, Checkpoint},
-    piv_dat::{self, Engine, RunEngines},
+    piv_dat::{self, DatFormat, Engine, ExportOptions, PerformanceMode, RunEngines},
     piv_preprocessed::PreparedImages,
     pivlab_calculation::{effective_calculation, write_vector_scripts, EffectiveCalculation, Trial},
     pivlab_config::{batch_roi, load_roi, roi_dir, write_preprocessing},
@@ -37,12 +37,26 @@ pub(crate) struct Progress {
     output_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chunk_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chunk_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pair_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pair_end: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_end: Option<usize>,
+
 }
 
 impl Progress {
     pub(crate) fn new(phase: &str, completed: usize, total: usize) -> Self {
         Self { phase: phase.into(), completed, total, elapsed_seconds: 0.0, skipped: false,
-            configuration: None, output_path: None, message: None }
+            configuration: None, output_path: None, message: None,
+            chunk_index: None, chunk_count: None, pair_start: None, pair_end: None, frame_start: None, frame_end: None }
     }
 
     pub(crate) fn step(channel: &Channel<Event>, phase: &str, completed: usize, total: usize) {
@@ -114,19 +128,198 @@ pub(crate) struct BatchResult {
     summary: Summary,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChunkSessionInfo {
+    pub(crate) chunk_index: usize,
+    pub(crate) pair_start: usize,
+    pub(crate) pair_end: usize,
+    pub(crate) frame_start: usize,
+    pub(crate) frame_end: usize,
+    pub(crate) path: PathBuf,
+}
+
+fn chunk_name(index: usize, start: usize, end: usize) -> String {
+    format!("chunk_{index:04}_{start:04}-{end:04}.mat")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ChunkMode {
+    Adaptive,
+    Pairs,
+    Count,
+    None,
+}
+
+impl ChunkMode {
+    fn parse(raw: Option<&str>, chunk_pairs: Option<usize>) -> Result<Self, String> {
+        match raw {
+            Some("adaptive") => Ok(Self::Adaptive),
+            Some("pairs") => Ok(Self::Pairs),
+            Some("count") => Ok(Self::Count),
+            Some("none") => Ok(Self::None),
+            Some(other) => Err(format!("不支持的分段模式：{other}。")),
+            None => Ok(if chunk_pairs.is_some_and(|c| c > 0) { Self::Pairs } else { Self::None }),
+        }
+    }
+}
+
+#[cfg(test)]
+fn chunk_plan(directory: &Path, total: usize, stride: usize, chunk_pairs: Option<usize>) -> Vec<ChunkSessionInfo> {
+    chunk_plan_with_mode(directory, total, stride, ChunkMode::parse(None, chunk_pairs).unwrap_or(ChunkMode::None), chunk_pairs.unwrap_or(0))
+}
+
+fn build_chunks_from_ranges(directory: &Path, total: usize, stride: usize, ranges: Vec<(usize, usize)>) -> Vec<ChunkSessionInfo> {
+    let single = ranges.len() == 1;
+    ranges.into_iter().enumerate().map(|(i, (start, end))| ChunkSessionInfo {
+        chunk_index: i + 1,
+        pair_start: start,
+        pair_end: end,
+        frame_start: 1 + (start - 1) * stride,
+        frame_end: 2 + (end - 1) * stride,
+        path: directory.join(if single && end == total {
+            SessionFiles::VALIDATED.into()
+        } else {
+            chunk_name(i + 1, start, end)
+        }),
+    }).collect()
+}
+
+fn split_by_size_with_tail(total: usize, size: usize, absorb_tail: bool) -> Vec<(usize, usize)> {
+    if size == 0 || size >= total {
+        return vec![(1, total)];
+    }
+    let mut ranges = Vec::new();
+    let mut start = 1;
+    while start <= total {
+        let end = start.saturating_add(size - 1).min(total);
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    if absorb_tail && ranges.len() >= 2 {
+        let last_len = ranges.last().map_or(0, |(s, e)| e - s + 1);
+        if last_len <= size / 4 {
+            let last_end = ranges.pop().unwrap().1;
+            ranges.last_mut().unwrap().1 = last_end;
+        }
+    }
+    ranges
+}
+
+fn chunk_plan_with_mode(directory: &Path, total: usize, stride: usize, mode: ChunkMode, value: usize) -> Vec<ChunkSessionInfo> {
+    let ranges = match mode {
+        ChunkMode::None => vec![(1, total)],
+        ChunkMode::Adaptive => {
+            if total <= 1200 {
+                vec![(1, total)]
+            } else {
+                let target = if total <= 3000 { 500 } else { 1000 };
+                split_by_size_with_tail(total, target, true)
+            }
+        }
+        ChunkMode::Pairs => {
+            // Absorb tiny orphan tails for production chunk sizes (>= 50); keep exact splits for small values.
+            split_by_size_with_tail(total, value, value >= 50)
+        }
+        ChunkMode::Count => {
+            let k = value.clamp(1, total.max(1));
+            if k <= 1 {
+                vec![(1, total)]
+            } else {
+                let rounded = ((total + (k - 1) / 2) / k).max(1);
+                let base = if (k - 1).saturating_mul(rounded) < total { rounded } else { (total / k).max(1) };
+                let mut out = Vec::with_capacity(k);
+                let mut start = 1;
+                for idx in 0..k {
+                    let end = if idx + 1 == k { total } else { start + base - 1 };
+                    out.push((start, end));
+                    start = end + 1;
+                }
+                out
+            }
+        }
+    };
+    build_chunks_from_ranges(directory, total, stride, ranges)
+}
+
+impl ChunkSessionInfo {
+    fn progress(&self, total: usize) -> Progress {
+        Progress {
+            chunk_index: Some(self.chunk_index), chunk_count: Some(total),
+            pair_start: Some(self.pair_start), pair_end: Some(self.pair_end),
+            frame_start: Some(self.frame_start), frame_end: Some(self.frame_end),
+            output_path: Some(self.path.clone()), ..Progress::new("session", self.chunk_index, total)
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionFiles {
-    fft: PathBuf,
-    image_validation: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fft: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_validation: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chunks: Vec<ChunkSessionInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    chunks: Vec<ChunkSessionInfo>,
+    final_session_only: bool,
 }
 
 impl SessionFiles {
     const FFT: &'static str = "01_fft_session.mat";
     const VALIDATED: &'static str = "02_image_validation_session.mat";
+    const MANIFEST: &'static str = "manifest.json";
+
+    fn read_manifest(directory: &Path) -> Option<Manifest> {
+        let text = read_checkpoint_text(&directory.join(Self::MANIFEST), 64 * 1024 * 1024)?;
+        let mut manifest: Manifest = serde_json::from_str(&text).ok()?;
+        // Never follow a stored absolute path. Rebuild filenames even after an experiment moves.
+        let stride = manifest.chunks.get(1)?.frame_start.checked_sub(1)? / manifest.chunks[0].pair_end.max(1);
+        if !matches!(stride, 1 | 2) { return None; }
+        let mut next = 1;
+        for (index, chunk) in manifest.chunks.iter_mut().enumerate() {
+            if chunk.chunk_index != index + 1 || chunk.pair_start != next || chunk.pair_end < next
+                || chunk.frame_start != (next - 1).checked_mul(stride)?.checked_add(1)?
+                || chunk.frame_end != (chunk.pair_end - 1).checked_mul(stride)?.checked_add(2)?
+            { return None; }
+            next = chunk.pair_end.checked_add(1)?;
+            chunk.path = directory.join(chunk_name(index + 1, chunk.pair_start, chunk.pair_end));
+        }
+        Some(manifest)
+    }
+
+    fn ensure_manifest(directory: &Path, chunks: &[ChunkSessionInfo], final_session_only: bool) -> Result<(), String> {
+        let path = directory.join(Self::MANIFEST);
+        if path.try_exists().map_err(|e| e.to_string())? {
+            if Self::read_manifest(directory).is_some_and(|m| m.chunks == chunks && m.final_session_only == final_session_only) {
+                return Ok(());
+            }
+            return Err("Session 分段清单与当前任务不符。".into());
+        }
+        if chunks.len() > 1 {
+            let pending = path.with_extension("pending");
+            let data = serde_json::to_vec(&Manifest { chunks: chunks.to_vec(), final_session_only }).map_err(|e| e.to_string())?;
+            fs::write(&pending, data).and_then(|()| fs::rename(pending, path)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 
     pub(crate) fn in_directory(path: &Path) -> Option<Self> {
-        Some(Self { fft: Self::path(path, "fftSession")?, image_validation: Self::path(path, "session")? })
+        let fft = Self::path(path, "fftSession");
+        if path.join(Self::MANIFEST).try_exists().ok()? {
+            let manifest = Self::read_manifest(path)?;
+            if (!manifest.final_session_only && fft.is_none())
+                || manifest.chunks.iter().any(|chunk| checkpoint_file(&chunk.path).is_none()) { return None; }
+            return Some(Self { fft, image_validation: None, chunks: manifest.chunks });
+        }
+        Some(Self { fft, image_validation: Some(Self::path(path, "session")?), chunks: Vec::new() })
     }
 
     fn path(directory: &Path, phase: &str) -> Option<PathBuf> {
@@ -136,7 +329,7 @@ impl SessionFiles {
             _ => return None,
         };
         let path = directory.join(name);
-        fs::symlink_metadata(&path).ok().filter(|file| file.is_file() && file.len() > 0).map(|_| path)
+        checkpoint_file(&path).map(|_| path)
     }
 
     fn publish_staged(working: &Path, output: &Path) -> Result<(), String> {
@@ -151,6 +344,20 @@ impl SessionFiles {
             }
         }
         let staging = working.join("session");
+        if !directory_exists(&staging)? { return Ok(()); }
+        if let Some(manifest) = Self::read_manifest(&staging).or_else(|| Self::read_manifest(output)) {
+            let mut chunks = manifest.chunks;
+            for chunk in &mut chunks {
+                chunk.path = output.join(chunk_name(chunk.chunk_index, chunk.pair_start, chunk.pair_end));
+            }
+            Self::ensure_manifest(output, &chunks, manifest.final_session_only)?;
+            for chunk in &chunks {
+                let staged = staging.join(chunk_name(chunk.chunk_index, chunk.pair_start, chunk.pair_end));
+                if checkpoint_file(&staged).is_some() && !chunk.path.exists() {
+                    fs::rename(staged, &chunk.path).map_err(|error| format!("无法发布分段 Session：{error}"))?;
+                }
+            }
+        }
         for phase in ["fftSession", "session"] {
             if let Some(staged) = Self::path(&staging, phase) {
                 let target = output.join(staged.file_name().ok_or("无效的 PIVlab Session 文件名。")?);
@@ -163,6 +370,13 @@ impl SessionFiles {
     }
 
     fn report_existing(directory: &Path, channel: &Channel<Event>) {
+        if let Some(manifest) = Self::read_manifest(directory) {
+            for chunk in &manifest.chunks {
+                if checkpoint_file(&chunk.path).is_some() {
+                    let _ = channel.send(Event { progress: chunk.progress(manifest.chunks.len()), preview: None });
+                }
+            }
+        }
         for phase in ["fftSession", "session"] {
             if let Some(path) = Self::path(directory, phase) {
                 let _ = channel.send(Event {
@@ -193,6 +407,12 @@ struct SavedRequest {
     analysis_images: usize,
     preprocessing: Settings,
     reuse_preprocessed: Option<bool>,
+    performance_mode: Option<PerformanceMode>,
+    chunk_mode: Option<ChunkMode>,
+    chunk_pairs: Option<usize>,
+    dat_format: Option<DatFormat>,
+    stream_preprocess: Option<bool>,
+    final_session_only: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -203,6 +423,12 @@ pub(crate) struct RecoveredBatch {
     images: usize,
     preprocessing: Settings,
     reuse_preprocessed: Option<bool>,
+    performance_mode: PerformanceMode,
+    chunk_mode: ChunkMode,
+    chunk_pairs: usize,
+    dat_format: DatFormat,
+    stream_preprocess: bool,
+    final_session_only: bool,
     paused: bool,
     error: Option<String>,
     progress: Vec<Progress>,
@@ -233,18 +459,19 @@ fn recover_matlab_directory(name: &str, stage: &Path, directory: &Path) -> Optio
     let digest = signature.strip_prefix(piv_checkpoint::FORMAT)?;
     if digest.len() != 16 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
     let request_path = directory.join("request.json");
-    let request: SavedRequest = serde_json::from_str(&read_checkpoint_text(&request_path, 8 * 1024 * 1024)?).ok()?;
+    let request: SavedRequest = serde_json::from_str(&read_checkpoint_text(&request_path, 64 * 1024 * 1024)?).ok()?;
     let paused = checkpoint_file(&directory.join("paused.json")).is_some()
         || fs::symlink_metadata(directory.join("pause.request")).is_ok_and(|meta| meta.is_file() && !is_link(&meta));
     if !request.checkpoint || request.analysis_images < 2 || request.preprocessing.validate().is_err()
         || (!paused && ["background-checkpoint.mat", "vector-checkpoint.json", "dat-grid.bin"].iter()
             .all(|file| checkpoint_file(&directory.join(file)).is_none())
-            && !directory_exists(&directory.join("prepared-matlab")).ok()?)
+            && !directory_exists(&directory.join("prepared-matlab")).ok()?
+            && !directory_exists(&directory.join("session")).ok()?)
     { return None; }
 
     let mut progress = vec![Progress::new("read", request.analysis_images, request.analysis_images)];
     let progress_path = directory.join("progress.ndjson");
-    if let Some(text) = read_checkpoint_text(&progress_path, 8 * 1024 * 1024) {
+    if let Some(text) = read_checkpoint_text(&progress_path, 64 * 1024 * 1024) {
         for mut entry in text.lines().filter_map(|line| serde_json::from_str::<Progress>(line).ok()) {
             if !matches!(entry.phase.as_str(), "background" | "preprocess" | "analysis" | "fftSession" | "velocityValidation" | "imageValidation" | "session") {
                 continue;
@@ -264,6 +491,9 @@ fn recover_matlab_directory(name: &str, stage: &Path, directory: &Path) -> Optio
             step.total = cursor.total;
         } else { progress.push(Progress::new("analysis", cursor.fft, cursor.total)); }
     }
+    // The log can end mid-write, or refer to files removed after a crash.
+    // Recover Session completion from committed files only.
+    progress.retain(|e| !matches!(e.phase.as_str(), "fftSession" | "session"));
     let published_parent = stage.join("session");
     let published = published_parent.join(id);
     let staged = directory.join("session");
@@ -272,12 +502,17 @@ fn recover_matlab_directory(name: &str, stage: &Path, directory: &Path) -> Optio
             .then(|| SessionFiles::path(&published, phase)).flatten()
             .or_else(|| directory_exists(&staged).unwrap_or(false).then(|| SessionFiles::path(&staged, phase)).flatten());
         if let Some(output_path) = path {
-            if let Some(entry) = progress.iter_mut().find(|entry| entry.phase == phase) {
-                entry.completed = 1;
-                entry.total = 1;
-                entry.output_path = Some(output_path);
-            } else {
-                progress.push(Progress { output_path: Some(output_path), ..Progress::new(phase, 1, 1) });
+            progress.push(Progress { output_path: Some(output_path), ..Progress::new(phase, 1, 1) });
+        }
+    }
+    for folder in [&published, &staged] {
+        if folder == &published && !directory_exists(&published_parent).unwrap_or(false) { continue; }
+        if !directory_exists(folder).unwrap_or(false) { continue; }
+        if let Some(manifest) = SessionFiles::read_manifest(folder) {
+            if let Some(chunk) = manifest.chunks.iter().take_while(|c| checkpoint_file(&c.path).is_some()).last() {
+                progress.retain(|e| e.phase != "session");
+                progress.push(chunk.progress(manifest.chunks.len()));
+                break;
             }
         }
     }
@@ -285,7 +520,13 @@ fn recover_matlab_directory(name: &str, stage: &Path, directory: &Path) -> Optio
         .max().unwrap_or(SystemTime::UNIX_EPOCH);
     let error = read_checkpoint_text(&directory.join("last-error.txt"), 65536);
     Some((modified, RecoveredBatch { name: name.into(), id: id.into(), images: request.analysis_images,
-        preprocessing: request.preprocessing, reuse_preprocessed: request.reuse_preprocessed, paused, error, progress }))
+        preprocessing: request.preprocessing, reuse_preprocessed: request.reuse_preprocessed,
+        performance_mode: request.performance_mode.unwrap_or_default(),
+        chunk_mode: request.chunk_mode.unwrap_or_else(|| if request.chunk_pairs.unwrap_or(0) > 0 { ChunkMode::Pairs } else { ChunkMode::None }),
+        chunk_pairs: request.chunk_pairs.unwrap_or(0),
+        dat_format: request.dat_format.unwrap_or(DatFormat::Extended14),
+        stream_preprocess: request.stream_preprocess.unwrap_or(false),
+        final_session_only: request.final_session_only.unwrap_or(false), paused, error, progress }))
 }
 
 #[tauri::command]
@@ -328,8 +569,12 @@ fn reset_case_progress(case: &Path) -> Result<(), String> {
                 let entry = entry.map_err(|error| error.to_string())?;
                 if entry.file_name().to_str().is_some_and(|id| piv_checkpoint::validate_id(id).is_ok()) && directory_exists(&entry.path())? {
                     let mut files = Vec::new();
-                    for filename in [SessionFiles::FFT, SessionFiles::VALIDATED] {
-                        let path = entry.path().join(filename);
+                    let mut targets = vec![entry.path().join(SessionFiles::FFT), entry.path().join(SessionFiles::VALIDATED)];
+                    if let Some(manifest) = SessionFiles::read_manifest(&entry.path()) {
+                        targets.extend(manifest.chunks.into_iter().map(|chunk| chunk.path));
+                        targets.push(entry.path().join(SessionFiles::MANIFEST));
+                    }
+                    for path in targets {
                         match fs::symlink_metadata(&path) {
                             Ok(metadata) if metadata.is_file() && !is_link(&metadata) => files.push(path),
                             Ok(_) => return Err(format!("拒绝清理异常的 Session 路径：{}", path.display())),
@@ -412,9 +657,9 @@ pub(crate) fn dat_stage(case: &Path) -> Result<PathBuf, String> {
     Ok(case.join(stage_name(case, TECPLOT_STAGE.0, TECPLOT_STAGE.1)?))
 }
 
-pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize) -> Result<&[T], String> {
-    if !(2..=names.len()).contains(&images) || images % 2 != 0 {
-        return Err("请选择工况内至少 2 张图像，实际处理张数必须为偶数。".into());
+pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize, stride: usize) -> Result<&[T], String> {
+    if !(2..=names.len()).contains(&images) || (stride == 2 && images % 2 != 0) {
+        return Err("请选择工况内至少 2 张图像，独立配对时张数必须为偶数。".into());
     }
     Ok(&names[..images])
 }
@@ -423,9 +668,13 @@ pub(crate) fn batch_image_prefix<T>(names: &[T], images: usize) -> Result<&[T], 
 pub(crate) async fn analyze_pivlab_batch(
     root: String, case: String, images: usize, preprocessing: Settings, python_preprocessing: Option<bool>,
     on_progress: Channel<Event>, run_id: Option<String>, matlab_workers: Option<usize>, reuse_preprocessed: Option<bool>,
+    performance_mode: Option<String>, chunk_mode: Option<String>, chunk_pairs: Option<usize>, dat_format: Option<String>,
+    stream_preprocess: Option<bool>, final_session_only: Option<bool>,
 ) -> Result<BatchOutcome, String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 PIVlab 任务正在运行。")?;
+        let mut export_options = ExportOptions::parse(dat_format.as_deref(), performance_mode.as_deref())?;
+        let resolved_chunk_mode = ChunkMode::parse(chunk_mode.as_deref(), chunk_pairs)?;
         let matlab_workers = matlab_workers.unwrap_or(0);
         if matlab_workers > 32 { return Err("MATLAB 并行数必须在 0 到 32 之间。".into()); }
         preprocessing.validate()?;
@@ -434,7 +683,7 @@ pub(crate) async fn analyze_pivlab_batch(
         let raw = raw_directory(&root, &case)?;
         let available = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&available, images)?;
+        let names = batch_image_prefix(&available, images, stride)?;
         let sources = if preprocessing.background == "off" { names } else { &available[..] };
         Progress::step(&on_progress, "read", images, images);
         let files: Vec<_> = sources.iter().map(|name| raw.join(name)).collect();
@@ -459,21 +708,62 @@ pub(crate) async fn analyze_pivlab_batch(
         let geometry = native_geometry(&root, &case)?;
         let legacy = if geometry.is_none() { batch_roi(&root, &case)? } else { None };
         let session_output = stage.join("session").join(&id);
+        let chunks = chunk_plan_with_mode(&session_output, (images - 2) / stride + 1, stride, resolved_chunk_mode, chunk_pairs.unwrap_or(0));
+        // v3 jobs created before chunking signed only the original request fields.
+        let old_request = read_checkpoint_text(&directory.join("request.json"), 64 * 1024 * 1024)
+            .and_then(|text| serde_json::from_str::<SavedRequest>(&text).ok());
+        let legacy_job = old_request.as_ref().is_some_and(|r| r.dat_format.is_none());
+        if legacy_job && dat_format.is_none() { export_options.format = DatFormat::Extended14; }
+        let stream = python_preprocessing != Some(true) && stream_preprocess.unwrap_or(!legacy_job);
+        let final_only = final_session_only.unwrap_or(!legacy_job);
         let mut request = json!({
             "files": files, "names": sources, "sourceDirectory": raw, "destination": directory,
             "hasRoi": legacy.is_some(), "nativeGeometry": geometry.is_some(),
             "analysis": &options.settings, "analysisImages": images, "preprocessing": preprocessing,
         });
-        let reuse_preprocessed = reuse_preprocessed.filter(|_| python_preprocessing != Some(true));
-        if let Some(reuse) = reuse_preprocessed { request["reusePreprocessed"] = json!(reuse); }
+        let cache_choice = reuse_preprocessed.filter(|_| python_preprocessing != Some(true) && stream_preprocess == Some(false));
+        if let Some(reuse) = cache_choice { request["reusePreprocessed"] = json!(reuse); }
         if let Some(job) = &checkpoint {
             request["checkpoint"] = json!(true);
             request["pauseFile"] = json!(job.pause_file());
             request["legacyRoi"] = json!(if geometry.is_none() { load_roi(&root, &case)? } else { None });
-            job.set_signature(&request, &files, geometry.as_deref())?;
+            let mut signature = request.clone();
+            // Match a legacy cache choice when validating an old ID. Opening a
+            // PreparedImages cache still requires an explicit streamPreprocess=false.
+            if legacy_job && stream_preprocess.is_none() {
+                if let Some(reuse) = old_request.as_ref().and_then(|old| old.reuse_preprocessed) {
+                    signature["reusePreprocessed"] = json!(reuse);
+                    request["reusePreprocessed"] = json!(reuse);
+                }
+            }
+            if stream || final_only || chunks.len() > 1 || export_options.format != DatFormat::Extended14 {
+                signature["streamPreprocess"] = json!(stream);
+                signature["finalSessionOnly"] = json!(final_only);
+                signature["datFormat"] = json!(export_options.format);
+                signature["chunkBounds"] = json!(chunks.iter().map(|c| [c.pair_start, c.pair_end]).collect::<Vec<_>>());
+            }
+            if let Err(error) = job.set_signature(&signature, &files, geometry.as_deref()) {
+                // A completed pre-chunk job keeps only its original signature and summary.
+                if old_request.is_some() || !directory.join("summary.json").is_file()
+                    || dat_format.is_some() || stream_preprocess.is_some() || final_session_only.is_some()
+                    || chunks.len() > 1 { return Err(error); }
+                if let Some(reuse) = reuse_preprocessed { request["reusePreprocessed"] = json!(reuse); }
+                job.set_signature(&request, &files, geometry.as_deref())?;
+                export_options.format = DatFormat::Extended14;
+            }
         }
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         SessionFiles::publish_staged(directory, &session_output)?;
+        SessionFiles::ensure_manifest(&session_output, &chunks, final_only)?;
+        let complete_sessions = || SessionFiles::in_directory(&session_output)
+            .filter(|sessions| final_only || sessions.fft.is_some());
+        request["chunks"] = json!(chunks);
+        request["chunkMode"] = json!(resolved_chunk_mode);
+        request["chunkPairs"] = json!(chunk_pairs.unwrap_or(0));
+        request["performanceMode"] = json!(export_options.mode);
+        request["datFormat"] = json!(export_options.format);
+        request["streamPreprocess"] = json!(stream);
+        request["finalSessionOnly"] = json!(final_only);
         SessionFiles::report_existing(&session_output, &on_progress);
         request["sessionOutput"] = json!(session_output);
         request["validationWorkers"] = json!(matlab_workers);
@@ -490,10 +780,10 @@ pub(crate) async fn analyze_pivlab_batch(
             preprocessing: Engine::from_python(python_preprocessing == Some(true)),
             vectors: Engine::Matlab,
         };
-        let export = |sessions| finish_dat(directory, &output, &id, names, stride, checkpoint.as_ref(), sessions, engines, &on_progress)
+        let export = |sessions| finish_dat(directory, &output, &id, names, stride, checkpoint.as_ref(), sessions, engines, export_options, &on_progress)
             .map_err(remember_failure);
         let prepared_directory = directory.join("prepared-matlab");
-        let cache = reuse_preprocessed.filter(|_| !summary_path.is_file() || prepared_directory.is_dir())
+        let cache = cache_choice.filter(|_| !summary_path.is_file() || prepared_directory.is_dir())
             .map(|reuse| PreparedImages::open(&raw, &available, &preprocessing, geometry.as_deref(), legacy.as_deref(),
                 prepared_directory, &id, images, reuse)).transpose().map_err(remember_failure)?;
         let publish_preprocessed = || -> Result<(), String> {
@@ -504,11 +794,11 @@ pub(crate) async fn analyze_pivlab_batch(
         };
         if summary_path.is_file() {
             publish_preprocessed().map_err(remember_failure)?;
-            if let Some(sessions) = SessionFiles::in_directory(&session_output) {
+            if let Some(sessions) = complete_sessions() {
                 return export(Some(sessions));
             }
             // An older completed DAT job may be reported again after its workspace has been cleaned.
-            if !directory.join("dat-grid.bin").exists() {
+            if old_request.is_none() && !directory.join("dat-grid.bin").exists() {
                 return export(None);
             }
         }
@@ -549,7 +839,10 @@ pub(crate) async fn analyze_pivlab_batch(
             let preview = if progress.phase == "sample" {
                 Trial::read(directory, [names[0].clone(), names[1].clone()]).ok()
             } else { None };
-            if progress.completed == progress.total && progress.total > 0 {
+            if progress.phase == "session" && chunks.len() > 1 {
+                progress.output_path = progress.chunk_index.and_then(|n| chunks.get(n.checked_sub(1)?))
+                    .filter(|chunk| checkpoint_file(&chunk.path).is_some()).map(|chunk| chunk.path.clone());
+            } else if progress.completed == progress.total && progress.total > 0 {
                 progress.output_path = SessionFiles::path(&session_output, &progress.phase);
             }
             let _ = on_progress.send(Event { progress, preview });
@@ -566,7 +859,7 @@ pub(crate) async fn analyze_pivlab_batch(
                 match run_matlab_events(directory, &request, &mut report) {
                     Ok(()) => break,
                     Err(error) if error.heap_corruption() => {
-                        if summary_path.is_file() && SessionFiles::in_directory(&session_output).is_some() {
+                        if summary_path.is_file() && complete_sessions().is_some() {
                             Progress::notice(&on_progress, "MATLAB 退出时发生堆损坏 (0xC0000374)；已保存矢量和 Session，继续核验并导出 DAT。");
                             break;
                         }
@@ -587,8 +880,8 @@ pub(crate) async fn analyze_pivlab_batch(
         if paused_path.is_file() {
             return Ok(BatchOutcome::Paused { paused: true });
         }
-        let sessions = SessionFiles::in_directory(&session_output)
-            .ok_or_else(|| remember_failure("MATLAB 未保存完整的 FFT 和图像校核 Session。".into()))?;
+        let sessions = complete_sessions()
+            .ok_or_else(|| remember_failure("MATLAB 未保存全部请求的 Session。".into()))?;
         export(Some(sessions))
     }).await
 }
@@ -596,6 +889,7 @@ pub(crate) async fn analyze_pivlab_batch(
 pub(crate) fn stage_matlab_batch(directory: &Path, settings: &Settings, legacy: Option<&[u8]>, geometry: Option<&Path>) -> Result<(), String> {
     copy_geometry(directory, legacy, geometry)?;
     write_preprocessing(directory, settings)?;
+    crate::pivlab::stage_preprocessing_scripts(directory)?;
     write_vector_scripts(directory)?;
     for (file, script) in [
         ("jasmine_batch_vectors.m", include_str!("jasmine_batch_vectors.m")),
@@ -623,11 +917,11 @@ fn read_summary(directory: &Path, images: usize, stride: usize) -> Result<Summar
 
 pub(crate) fn finish_dat(
     directory: &Path, output: &Path, id: &str, names: &[String], stride: usize,
-    checkpoint: Option<&Checkpoint>, sessions: Option<SessionFiles>, engines: RunEngines, channel: &Channel<Event>,
+    checkpoint: Option<&Checkpoint>, sessions: Option<SessionFiles>, engines: RunEngines, options: ExportOptions, channel: &Channel<Event>,
 ) -> Result<BatchOutcome, String> {
     let summary = read_summary(directory, names.len(), stride)?;
     let pause_file = checkpoint.map(Checkpoint::pause_file);
-    let path = piv_dat::export(directory, output, id, names, stride, pause_file.as_deref(), engines,
+    let path = piv_dat::export(directory, output, id, names, stride, pause_file.as_deref(), engines, options,
         |done, total| Progress::step(channel, "export", done, total))?;
     let Some(path) = path else { return Ok(BatchOutcome::Paused { paused: true }); };
     if let Some(job) = checkpoint { job.cleanup(); }
@@ -718,13 +1012,123 @@ mod tests {
     #[test]
     fn workbench_accepts_even_counts_up_to_the_available_images() {
         let names: Vec<_> = (1..=412).collect();
-        assert_eq!(batch_image_prefix(&names, 412), Ok(&names[..]));
-        assert_eq!(batch_image_prefix(&names, 60), Ok(&names[..60]));
-        assert!(batch_image_prefix(&names, 411).is_err());
-        assert!(batch_image_prefix(&names, 49).is_err());
-        assert!(batch_image_prefix(&names, 0).is_err());
-        assert!(batch_image_prefix(&names, 1).is_err());
-        assert!(batch_image_prefix(&names[..12], 14).is_err());
+        assert_eq!(batch_image_prefix(&names, 412, 2), Ok(&names[..]));
+        assert_eq!(batch_image_prefix(&names, 60, 2), Ok(&names[..60]));
+        assert!(batch_image_prefix(&names, 411, 2).is_err());
+        assert!(batch_image_prefix(&names, 49, 2).is_err());
+        assert!(batch_image_prefix(&names, 0, 2).is_err());
+        assert!(batch_image_prefix(&names, 1, 2).is_err());
+        assert!(batch_image_prefix(&names[..12], 14, 2).is_err());
+    }
+
+    #[test]
+    fn contiguous_chunks_cover_every_pair_and_last_frame() {
+        for (images, stride) in [(35, 1), (9999, 1), (36, 1), (36, 2), (2, 2), (2, 1)] {
+            let names = vec![(); images];
+            assert!(batch_image_prefix(&names, images, stride).is_ok());
+            let pairs = if stride == 1 { images - 1 } else { images / 2 };
+            for size in [None, Some(0), Some(1), Some(17), Some(33), Some(1000), Some(pairs), Some(usize::MAX)] {
+                let chunks = chunk_plan(Path::new("."), pairs, stride, size);
+                let width = size.filter(|&c| c > 0).unwrap_or(pairs);
+                assert_eq!(chunks.len(), pairs.div_ceil(width));
+                assert_eq!(chunks.last().unwrap().frame_end, images);
+                assert_eq!(chunks.iter().flat_map(|c| c.pair_start..=c.pair_end).collect::<Vec<_>>(), (1..=pairs).collect::<Vec<_>>());
+                for c in &chunks {
+                    assert_eq!(c.frame_start, (c.pair_start - 1) * stride + 1);
+                    assert_eq!(c.frame_end, (c.pair_end - 1) * stride + 2);
+                }
+                for w in chunks.windows(2) { assert_eq!(w[0].frame_end + 1 - w[1].frame_start, 2 - stride); }
+            }
+        }
+    }
+
+    #[test]
+    fn only_complete_manifests_and_final_only_sessions_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-chunks-{}", job_id()?))?;
+        let case = temp.0.join("case");
+        let dir = case.join("01_pivlab/session/0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(SessionFiles::VALIDATED), b"final")?;
+        assert!(SessionFiles::in_directory(&dir).unwrap().fft.is_none());
+        fs::remove_file(dir.join(SessionFiles::VALIDATED))?;
+        let chunks = chunk_plan(&dir, 34, 1, Some(33));
+        SessionFiles::ensure_manifest(&dir, &chunks, true)?;
+        fs::write(&chunks[0].path, b"first")?;
+        assert!(SessionFiles::in_directory(&dir).is_none());
+        fs::write(&chunks[1].path, b"last")?;
+        assert_eq!(SessionFiles::in_directory(&dir).unwrap().chunks, chunks);
+        fs::write(dir.join("manual.mat"), b"keep")?;
+        reset_case_progress(&case)?;
+        assert!(dir.join("manual.mat").exists());
+        assert!(!dir.join(SessionFiles::MANIFEST).exists());
+        assert!(chunks.iter().all(|c| !c.path.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_chunk_progress_and_serializes_camel_case() -> Result<(), Box<dyn std::error::Error>> {
+        let root = JobDirectory::create(&std::env::temp_dir(), &format!("jasmine-recover-chunks-{}", job_id()?))?;
+        let id = "0123456789abcdef0123456789abcdef";
+        let work = root.0.join(format!(".matlab-piv-{id}"));
+        let published = root.0.join("session").join(id);
+        let staged = work.join("session");
+        fs::create_dir_all(&staged)?;
+        fs::write(work.join("inputs.signature"), format!("{}0123456789abcdef", piv_checkpoint::FORMAT))?;
+        fs::write(work.join("request.json"), json!({
+            "checkpoint":true, "analysisImages":35, "performanceMode":"fast", "chunkPairs":33,
+            "streamPreprocess":true, "finalSessionOnly":true, "datFormat":"compact5",
+            "preprocessing":{"pairing":"adjacent","background":"off","autoContrast":true,
+                "clahe":true,"claheSize":64,"highpass":false,"highpassSize":15,"wiener":false,"wienerSize":3}
+        }).to_string())?;
+        let plan = chunk_plan(&staged, 34, 1, Some(33));
+        SessionFiles::ensure_manifest(&staged, &plan, true)?;
+        fs::write(&plan[0].path, b"first")?;
+        SessionFiles::publish_staged(&work, &published)?;
+        let (_, recovered) = recover_matlab_directory("case", &root.0, &work).unwrap();
+        let saved = serde_json::to_value(recovered)?;
+        assert_eq!(saved["datFormat"], "compact5");
+        assert_eq!(saved["performanceMode"], "fast");
+        let event = &saved["progress"][1];
+        assert_eq!(event["chunkIndex"], 1);
+        assert_eq!(event["chunkCount"], 2);
+        assert_eq!(event["pairStart"], 1);
+        assert_eq!(event["pairEnd"], 33);
+        assert_eq!(event["frameStart"], 1);
+        assert_eq!(event["frameEnd"], 34);
+        assert_eq!(event["outputPath"], json!(published.join("chunk_0001_0001-0033.mat")));
+        fs::write(&plan[1].path, b"second")?;
+        SessionFiles::publish_staged(&work, &published)?;
+        let sessions = serde_json::to_value(SessionFiles::in_directory(&published).unwrap())?;
+        assert!(sessions.get("fft").is_none() && sessions.get("imageValidation").is_none());
+        assert_eq!(sessions["chunks"][1]["frameStart"], 34);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_and_count_chunks_place_remainder_in_last_chunk() {
+        let dir = Path::new("session");
+        let small = chunk_plan_with_mode(dir, 999, 1, ChunkMode::Adaptive, 0);
+        assert_eq!(small.len(), 1);
+        assert_eq!((small[0].pair_start, small[0].pair_end), (1, 999));
+
+        let m2 = chunk_plan_with_mode(dir, 9998, 1, ChunkMode::Adaptive, 0);
+        assert_eq!(m2.len(), 10);
+        assert!(m2[..9].iter().all(|c| c.pair_end - c.pair_start + 1 == 1000));
+        assert_eq!((m2[9].pair_start, m2[9].pair_end, m2[9].frame_end), (9001, 9998, 9999));
+
+        let absorbed = chunk_plan_with_mode(dir, 10049, 1, ChunkMode::Adaptive, 0);
+        assert_eq!(absorbed.len(), 10);
+        assert!(absorbed[..9].iter().all(|c| c.pair_end - c.pair_start + 1 == 1000));
+        assert_eq!((absorbed[9].pair_start, absorbed[9].pair_end), (9001, 10049));
+
+        let by_count = chunk_plan_with_mode(dir, 9998, 1, ChunkMode::Count, 10);
+        assert_eq!(by_count.len(), 10);
+        assert!(by_count[..9].iter().all(|c| c.pair_end - c.pair_start + 1 == 1000));
+        assert_eq!((by_count[9].pair_start, by_count[9].pair_end), (9001, 9998));
+
+        let small_count = chunk_plan_with_mode(dir, 34, 1, ChunkMode::Count, 4);
+        assert_eq!(small_count.len(), 4);
+        assert_eq!(small_count.iter().map(|c| c.pair_end - c.pair_start + 1).collect::<Vec<_>>(), vec![8, 8, 8, 10]);
     }
 
     #[test]

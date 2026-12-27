@@ -14,6 +14,42 @@ export const pythonPivPreview = {
 } satisfies PluginDefinition
 
 export type PivEngine = { python: boolean; pythonPreprocessing: boolean }
+export type PerformanceMode = 'eco' | 'normal' | 'fast'
+export type DatFormat = 'compact5' | 'extended14'
+export type ChunkMode = 'adaptive' | 'pairs' | 'count' | 'none'
+
+export interface BatchRunOptions {
+  performanceMode: PerformanceMode
+  chunkMode: ChunkMode
+  chunkPairs: number
+  datFormat: DatFormat
+  streamPreprocess: boolean
+  finalSessionOnly: boolean
+}
+
+export const defaultBatchRunOptions: BatchRunOptions = {
+  performanceMode: 'normal',
+  chunkMode: 'adaptive',
+  chunkPairs: 1000,
+  datFormat: 'compact5',
+  streamPreprocess: true,
+  finalSessionOnly: true,
+}
+
+export interface SystemResources {
+  cpuCores: number
+  totalRamBytes: number
+  availableRamBytes: number
+  targetFreeDiskBytes: number
+  targetDrive: string
+  recommendedWorkersEco: number
+  recommendedWorkersNormal: number
+  recommendedWorkersFast: number
+}
+
+export function inspectSystemResources(root?: string) {
+  return invoke<SystemResources>('inspect_system_resources', { root: root || null })
+}
 
 export function supportsCheckpoint(engine: PivEngine) {
   return engine.python || !engine.pythonPreprocessing
@@ -24,6 +60,7 @@ export interface CalculationSettings {
   firstStep: number
   firstOverlapPercent?: number
   velocityAuto: boolean
+  velocityAutoScale?: number
   interpolate: boolean
   localMedian: boolean
   medianThreshold: number
@@ -55,16 +92,37 @@ export type AnalysisProgress = {
   elapsedSeconds: number
   skipped?: boolean
   outputPath?: string
+  chunkIndex?: number
+  chunkCount?: number
+  pairStart?: number
+  pairEnd?: number
+  frameStart?: number
+  frameEnd?: number
 }
 
 export type BatchEvent = AnalysisProgress | { phase: 'sample'; preview?: Trial } | { phase: 'configuration'; configuration: BatchConfiguration }
   | { phase: 'notice'; message: string }
 
+export interface ChunkSessionInfo {
+  chunkIndex: number
+  pairStart: number
+  pairEnd: number
+  frameStart: number
+  frameEnd: number
+  path: string
+}
+
+export interface SessionFiles {
+  fft?: string
+  imageValidation?: string
+  chunks?: ChunkSessionInfo[]
+}
+
 export type AnalysisResult = {
   /** Directory containing one Tecplot DAT file for each processed image pair. */
   path: string
   format: 'dat'
-  sessions?: { fft: string; imageValidation: string }
+  sessions?: SessionFiles
   images: number
   pairs: number
   counts: [number, number, number, number]
@@ -77,6 +135,12 @@ export type RecoveredBatch = {
   images: number
   preprocessing: Preprocessing
   reusePreprocessed?: boolean | null
+  performanceMode?: PerformanceMode
+  chunkMode?: ChunkMode
+  chunkPairs?: number
+  datFormat?: DatFormat
+  streamPreprocess?: boolean
+  finalSessionOnly?: boolean
   paused: boolean
   error: string | null
   progress: AnalysisProgress[]
@@ -92,13 +156,27 @@ export function resetPivCase(root: string, name: string) {
 
 export function analyzeImages(
   engine: PivEngine, root: string, name: string, images: number, preprocessing: Preprocessing, runId: string,
-  matlabWorkers: number, reusePreprocessed: boolean | undefined, report: (event: BatchEvent) => void,
+  matlabWorkers: number, reusePreprocessed: boolean | undefined, runOptions: BatchRunOptions,
+  report: (event: BatchEvent) => void,
 ) {
   const onProgress = new Channel<BatchEvent>()
   onProgress.onmessage = report
   const command = engine.python ? 'plugin:' + pythonPivPreview.id + '|analyze' : 'analyze_pivlab_batch'
-  return invoke<AnalysisResult | { paused: true }>(command, { root, case: name, images, preprocessing, pythonPreprocessing: engine.pythonPreprocessing,
-    runId, onProgress, reusePreprocessed, ...(engine.python ? {} : { matlabWorkers }) })
+  return invoke<AnalysisResult | { paused: true }>(command, {
+    root, case: name, images, preprocessing,
+    pythonPreprocessing: engine.pythonPreprocessing,
+    runId, onProgress,
+    reusePreprocessed: runOptions.streamPreprocess ? undefined : reusePreprocessed,
+    performanceMode: runOptions.performanceMode,
+    datFormat: runOptions.datFormat,
+    ...(engine.python ? {} : {
+      matlabWorkers,
+      chunkMode: runOptions.chunkMode,
+      chunkPairs: runOptions.chunkMode === 'adaptive' || runOptions.chunkMode === 'none' ? 0 : runOptions.chunkPairs,
+      streamPreprocess: runOptions.streamPreprocess,
+      finalSessionOnly: runOptions.finalSessionOnly,
+    }),
+  })
 }
 
 export function pausePivBatch(runId: string) {

@@ -1,5 +1,5 @@
 function jasmine_batch_vectors(request,pairingMode,imageCount,roi,maskPositions, ...
-    preparedDirectory,expectedSize,emit,started,pauseRequested,publishPause,background)
+    preparedDirectory,expectedSize,emit,started,pauseRequested,publishPause,background,settings)
 stride = 1 + (pairingMode == 1);
 pairCount = floor((imageCount - 2)/stride) + 1;
 checkpoint = isfield(request,'checkpoint') && request.checkpoint;
@@ -7,300 +7,360 @@ previewOnly = isfield(request,'tecplotPreview') && request.tecplotPreview;
 options = request.analysis;
 velocityEnabled = options.velocityAuto || options.localMedian || options.interpolate;
 imageEnabled = options.correlation == 1;
-readPrepared = @(index) readPreparedFrame(preparedDirectory,index,expectedSize);
-gridFile = fullfile(request.destination,'dat-grid.bin');
-cursorFile = fullfile(request.destination,'vector-checkpoint.json');
-cursor = struct('fft',0,'velocity',0,'final',0,'total',pairCount,'imageSize',[],'counts',zeros(1,4));
+extended = isfield(request,'datFormat') && strcmp(request.datFormat,'extended14');
+destination = request.destination;
+if ~isfield(request,'sessionOutput'), request.sessionOutput = fullfile(destination,'session'); end
+if isfield(request,'chunks')
+    chunks = request.chunks;
+else
+    chunks = struct('chunkIndex',1,'pairStart',1,'pairEnd',pairCount,'frameStart',1,'frameEnd',imageCount, ...
+        'path',fullfile(request.sessionOutput,'02_image_validation_session.mat'));
+end
+chunkCount = numel(chunks);
+wantFft = ~previewOnly && isfield(request,'finalSessionOnly') && ~request.finalSessionOnly;
+gridFile = fullfile(destination,'dat-grid.bin');
+cursorFile = fullfile(destination,'vector-checkpoint.json');
+autoFile = fullfile(destination,'global-auto-positions.mat');
+cursor = struct('fft',0,'velocity',0,'final',0,'total',pairCount,'imageSize',[], ...
+    'counts',zeros(1,4),'range',zeros(1,5),'published',0);
+firstFrame = [];
+reader = struct('directory',preparedDirectory,'files',{request.files},'settings',settings, ...
+    'roi',roi,'background',{background},'imageSize',expectedSize);
 if checkpoint && isfile(cursorFile)
     cursor = jsondecode(fileread(cursorFile));
     imageSize = cursor.imageSize(:)';
     cursor.counts = cursor.counts(:)';
     stageCounts = [cursor.fft,cursor.velocity,cursor.final];
     assert(cursor.total == pairCount && all(stageCounts >= 0 & stageCounts == floor(stageCounts) & stageCounts <= pairCount) ...
-        && cursor.fft >= 1 && numel(imageSize) == 2 && all(imageSize > 0 & imageSize == floor(imageSize)) ...
-        && (cursor.fft == pairCount || all(stageCounts(2:3) == 0)), ...
-        'JasmineWhite:Checkpoint', 'Invalid MATLAB vector stage checkpoint.');
+        && cursor.fft >= 1 && cursor.final <= cursor.fft && numel(imageSize) == 2 ...
+        && all(imageSize > 0 & imageSize == floor(imageSize)) && (isempty(expectedSize) || isequal(expectedSize,imageSize)), ...
+        'JasmineWhite:Checkpoint','Invalid MATLAB vector checkpoint.');
     [x,y] = readGrid(gridFile);
     assert(numel(cursor.counts) == 4 && all(cursor.counts >= 0 & cursor.counts == floor(cursor.counts)) ...
         && sum(cursor.counts) == cursor.final*numel(x), ...
-        'JasmineWhite:Checkpoint', 'Incomplete MATLAB final vector checkpoint.');
-    if imageEnabled
-        assert(~velocityEnabled || cursor.final == 0 || cursor.velocity == pairCount, ...
-            'JasmineWhite:Checkpoint', 'Image validation preceded velocity validation.');
-    else
-        assert(cursor.final == cursor.velocity, ...
-            'JasmineWhite:Checkpoint', 'Final vectors do not match completed velocity validation.');
+        'JasmineWhite:Checkpoint','Incomplete MATLAB final vector checkpoint.');
+    if ~isfield(cursor,'published'), cursor.published = 0; end
+    if ~isfield(cursor,'range')
+        % Rebuild the small aggregate for checkpoints from the dual-Session engine.
+        cursor.range = zeros(1,5);
+        if options.velocityAuto
+            for pair = 1:cursor.fft
+                [u,v] = readFftPair(pairPath('fft',pair),size(x));
+                cursor.range = mergeRange(cursor.range,velocityRange(u,v));
+            end
+        end
     end
-    converted = mask.convert_masks_to_binary(imageSize,maskPositions);
-    if cursor.final > 0 && isfile(fullfile(request.destination,'overlay.png')) ...
-            && isfile(fullfile(request.destination,'trial.json'))
+    cursor.range = cursor.range(:)';
+    if cursor.final > 0 && isfile(fullfile(destination,'overlay.png')) && isfile(fullfile(destination,'trial.json'))
         emit('sample',1,pairCount);
     end
-end
-
-emit('analysis',cursor.fft,pairCount);
-progressAt = -inf;
-if pauseStage('analysis',cursor.fft,false), return; end
-if cursor.fft == 0
-    A = readPrepared(1);
-    B = readPrepared(2);
-    imageSize = size(A);
-    cursor.imageSize = imageSize;
-    converted = mask.convert_masks_to_binary(imageSize,maskPositions);
-    [x,y] = saveFftPair(1,A,B,request.destination,roi,converted,options,imageSize,[],[]);
-    writeBinary(gridFile,[size(x,2),size(x,1)],{x,y});
-    advanceFft(1);
-    clear A B
-end
-if pauseStage('analysis',cursor.fft,false), return; end
-
-workers = 1;
-if cursor.fft < pairCount
-    [pool,workers,message] = openProcessPool(request,pairCount-cursor.fft);
-    if ~isempty(pool), closePool = onCleanup(@() delete(pool)); end
-    emit('notice',0,0,false,message);
-    context = struct('destination',request.destination,'preparedDirectory',preparedDirectory, ...
-        'roi',roi,'converted',converted,'options',options,'imageSize',imageSize,'x',x,'y',y);
-    if workers > 1
-        emit('notice',0,0,false,sprintf('MATLAB FFT 使用 %d 个工作进程。',workers));
-        constant = parallel.pool.Constant(context);
-        blockSize = 4;
-        while cursor.fft < pairCount
-            starts = cursor.fft+1:blockSize:min(pairCount,cursor.fft+blockSize*workers);
-            try
-                runParallelFft(starts,blockSize,pairCount,stride,workers,constant);
-            catch err
-                clear constant closePool
-                workers = 1;
-                emit('notice',0,0,false,['MATLAB FFT 并行执行失败，当前批次回退到串行：' err.message]);
-                break
-            end
-            advanceFft(min(pairCount,starts(end)+blockSize-1));
-            if pauseStage('analysis',cursor.fft,false), return; end
-        end
-        clear constant
-    else
-        emit('notice',0,0,false,'MATLAB FFT 使用串行模式。');
-    end
-    B = [];
-    for pair = cursor.fft+1:pairCount
-        if pauseStage('analysis',cursor.fft,false), return; end
-        first = (pair-1)*stride+1;
-        if stride == 1 && ~isempty(B), A = B; else, A = readPrepared(first); end
-        B = readPrepared(first+1);
-        saveFftPair(pair,A,B,context.destination,roi,converted,options,imageSize,x,y);
-        advanceFft(pair);
-    end
-    clear A B context
-end
-if pauseStage('analysis',cursor.fft,false), return; end
-% Native Session creation starts PIVlab_GUI(1), which closes any active pool.
-clear closePool
-if ~previewOnly && saveSession(1,'fftSession','01_fft_session.mat'), return; end
-
-autoPositions = [];
-if options.velocityAuto && cursor.final < pairCount && size(x,1) > 1
-    autoPositions = batchAutoPositions(request.destination,x,y,pairCount);
-end
-workers = 1;
-if cursor.final < pairCount && (velocityEnabled || imageEnabled)
-    [pool,workers,message] = openProcessPool(request,pairCount-cursor.final);
-    if ~isempty(pool), closePool = onCleanup(@() delete(pool)); end
-    emit('notice',0,0,false,message);
-end
-
-if imageEnabled
-    % The correlation-enabled filter already starts from raw FFT and applies the velocity filters.
-    if velocityEnabled && cursor.velocity < pairCount
-        emit('notice',0,0,false,'速度校核与插补已并入图像校核，按原参数执行。');
-    end
-    emit('velocityValidation',0,pairCount,true);
-    cursor.velocity = pairCount;
-    commitPair();
-    if runValidation('imageValidation',true), return; end
 else
-    if runValidation('velocityValidation',false), return; end
-    emit('imageValidation',0,pairCount,true);
+    firstFrame = readFrame(reader,1);
+    imageSize = size(firstFrame);
+    cursor.imageSize = imageSize;
 end
-clear closePool
+reader.imageSize = imageSize;
+converted = mask.convert_masks_to_binary(imageSize,maskPositions);
+if pauseStage('analysis',cursor.fft,pairCount), return; end
 
+if ~previewOnly
+    targets = arrayfun(@(c) sessionTarget(destination,c.path,c.pairStart,c.pairEnd,true),chunks);
+    if wantFft
+        fftTarget = sessionTarget(destination,fullfile(request.sessionOutput,'01_fft_session.mat'),1,pairCount,false);
+        targets(end+1) = fftTarget;
+    end
+    if jasmine_save_sessions(request,roi,maskPositions,imageSize,stride,background,targets,@shouldPause)
+        publishPause('analysis',cursor.fft,pairCount);
+        return
+    end
+end
+
+if cursor.fft == 0
+    secondFrame = readFrame(reader,2);
+    [x,y,bounds] = saveFftPair(1,firstFrame,secondFrame,destination,roi,converted,options,imageSize,[],[]);
+    writeBinary(gridFile,[size(x,2),size(x,1)],{x,y});
+    advanceFft(1,bounds);
+    clear secondFrame
+end
+if pauseStage('analysis',cursor.fft,pairCount), return; end
+[pool,workers,blockSize,message] = openProcessPool(request,pairCount-cursor.final,chunkCount);
+if ~isempty(pool), closePool = onCleanup(@() delete(pool)); end
+emit('notice',0,0,false,message);
+context = struct('destination',destination,'reader',reader,'converted',converted, ...
+    'options',options,'x',x,'y',y,'stride',stride);
+if workers > 1, context = parallel.pool.Constant(context); end
+autoPositions = [];
+if options.velocityAuto
+    % Pass A: finish the global range before validating or removing any FFT input.
+    for k = 1:chunkCount
+        if runFft(chunks(k)), return; end
+    end
+    if size(x,1) > 1
+        if isfile(autoFile)
+            saved = load(autoFile,'globalAutoPositions');
+            autoPositions = saved.globalAutoPositions;
+        else
+            assert(cursor.published == 0,'JasmineWhite:Checkpoint','Missing global velocity region.');
+            stages = jasmine_vector_stages();
+            scale = 1.0;
+            if isfield(options,'velocityAutoScale') && isnumeric(options.velocityAutoScale) && isfinite(options.velocityAutoScale)
+                scale = double(options.velocityAutoScale);
+            end
+            [autoPositions,paused] = stages.autoPositions(destination,numel(x),pairCount,cursor.range,@shouldPause,scale);
+            if paused
+                publishPause('analysis',cursor.fft,pairCount);
+                return
+            end
+            savePositions(autoFile,autoPositions);
+        end
+    end
+end
+if imageEnabled || ~velocityEnabled, emit('velocityValidation',0,pairCount,true); end
+if ~imageEnabled, emit('imageValidation',0,pairCount,true); end
+
+% Without Auto, FFT and validation are closed over exactly one chunk at a time.
+% With Auto, this is pass B and every worker receives the same polygon.
+for k = 1:chunkCount
+    chunk = chunks(k);
+    if k <= cursor.published
+        assert(isfile(chunk.path) && cursor.final >= chunk.pairEnd, ...
+            'JasmineWhite:Checkpoint','Missing previously published Session: %s',chunk.path);
+        continue
+    end
+    if ~options.velocityAuto && runFft(chunk), return; end
+    if wantFft && ~isfile(fftTarget.path)
+        if jasmine_session_results(fftTarget,destination,x,y,chunk.pairStart,chunk.pairEnd,[],@shouldPause)
+            publishPause('fftSession',0,1);
+            return
+        end
+        if k == chunkCount
+            publishFile(fftTarget.template,fftTarget.path);
+            step('fftSession',1,1,chunk);
+        end
+    end
+    if runValidation(chunk), return; end
+    if ~previewOnly
+        if ~isfile(chunk.path)
+            if jasmine_session_results(targets(k),destination,x,y,chunk.pairStart,chunk.pairEnd,autoPositions,@shouldPause)
+                publishPause('session',k-1,chunkCount);
+                return
+            end
+            publishFile(targets(k).template,chunk.path);
+        end
+        % Only durable Session files allow the corresponding raw fields to be removed.
+        for pair = chunk.pairStart:chunk.pairEnd
+            discard(pairPath('fft',pair));
+            discard(pairPath('filtered-type',pair));
+        end
+        cursor.published = k;
+        commitPair();
+        step('session',k,chunkCount,chunk);
+        if pauseStage('session',k,chunkCount), return; end
+    end
+end
 assert(cursor.final == pairCount && sum(cursor.counts) == pairCount*numel(x), ...
-    'JasmineWhite:Output', 'Vector results are incomplete.');
-if ~previewOnly && saveSession(2,'session','02_image_validation_session.mat'), return; end
-writeJson(fullfile(request.destination,'summary.json'), ...
+    'JasmineWhite:Output','Vector results are incomplete.');
+writeJson(fullfile(destination,'summary.json'), ...
     struct('images',imageCount,'pairs',pairCount,'counts',cursor.counts,'elapsedSeconds',toc(started)));
 
-    function advanceFft(completed)
-        cursor.fft = completed;
-        commitPair();
-        reportAdvance('analysis',completed);
+    function paused = runFft(part)
+        paused = false;
+        if cursor.fft > part.pairEnd, return; end
+        step('analysis',cursor.fft,pairCount,part);
+        while cursor.fft < part.pairEnd
+            paused = pauseStage('analysis',cursor.fft,pairCount);
+            if paused, return; end
+            starts = cursor.fft+1:blockSize:min(part.pairEnd,cursor.fft+blockSize*workers);
+            ranges = fftBlocks(starts,blockSize,part.pairEnd,workers,context);
+            advanceFft(min(part.pairEnd,starts(end)+blockSize-1),ranges);
+            step('analysis',cursor.fft,pairCount,part);
+        end
+        paused = pauseStage('analysis',cursor.fft,pairCount);
     end
 
-    function paused = runValidation(phase,useCorrelation)
-        writesFinal = useCorrelation || ~imageEnabled;
-        skipped = ~useCorrelation && ~velocityEnabled;
-        if useCorrelation
-            completed = cursor.final;
-        else
-            completed = cursor.velocity;
+    function advanceFft(completed,ranges)
+        cursor.fft = completed;
+        for row = 1:size(ranges,1)
+            cursor.range = mergeRange(cursor.range,ranges(row,:));
         end
-        if skipped
-            emit(phase,0,pairCount,true);
-        else
-            emit(phase,completed,pairCount);
-        end
-        progressAt = -inf;
-        chunkSize = max(1,2*workers*(workers > 1));
-        destination = request.destination;
-        for first = completed+1:chunkSize:pairCount
-            paused = pauseStage(phase,completed,skipped);
-            if paused, return; end
-            last = min(first+chunkSize-1,pairCount);
-            results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers,autoPositions);
-            for index = first:last
-                if writesFinal
-                    result = results{index-first+1};
-                    writeBinary(pairPath('dat',index),[],{result.u,result.v,result.correlation,result.uncertainty});
-                    writeBinary(pairPath('filtered-type',index),[],{result.filteredType});
-                    if options.interpolate
-                        writeBinary(pairPath('derivative',index),[],{result.derivativeU,result.derivativeV});
-                    end
-                    if index == 1
-                        previewFrame = readPrepared(1);
-                        jasmine_trial_vectors(destination,previewFrame,converted,roi,x,y,result.u,result.v, ...
-                            result.rawU,result.rawV,result.status,result.autoApplied);
-                    end
-                    cursor.counts = cursor.counts + result.counts;
-                    cursor.final = index;
-                end
-                if ~useCorrelation, cursor.velocity = index; end
-                completed = index;
-                commitPair();
-                if writesFinal && index == 1, emit('sample',1,pairCount); end
-                if ~skipped, reportAdvance(phase,completed); end
+        commitPair();
+    end
+
+    function paused = runValidation(part)
+        phase = 'velocityValidation';
+        if imageEnabled, phase = 'imageValidation'; end
+        if velocityEnabled || imageEnabled, step(phase,cursor.final,pairCount,part); end
+        paused = pauseStage(phase,cursor.final,pairCount);
+        if paused, return; end
+        while cursor.final < part.pairEnd
+            first = cursor.final+1;
+            last = min(part.pairEnd,cursor.final+blockSize*workers);
+            [counts,sample] = validateChunk(first,last,destination,x,y,options,workers,autoPositions,extended,previewOnly);
+            if first == 1
+                if isempty(firstFrame), firstFrame = readFrame(reader,1); end
+                jasmine_trial_vectors(destination,firstFrame,converted,roi,x,y,sample.u,sample.v, ...
+                    sample.rawU,sample.rawV,sample.status,sample.autoApplied);
+                firstFrame = [];
+                emit('sample',1,pairCount);
             end
-            paused = pauseStage(phase,completed,skipped);
+            cursor.counts = cursor.counts + counts;
+            cursor.final = last;
+            cursor.velocity = last;
+            commitPair();
+            if velocityEnabled || imageEnabled, step(phase,last,pairCount,part); end
+            paused = pauseStage(phase,last,pairCount);
             if paused, return; end
         end
-        paused = pauseStage(phase,completed,skipped);
+    end
+
+    function step(phase,completed,total,part)
+        if isfield(request,'chunks')
+            emit(phase,completed,total,false,'',part);
+        else
+            emit(phase,completed,total);
+        end
     end
 
     function path = pairPath(prefix,index)
-        path = fullfile(request.destination,sprintf('%s-%08d.bin',prefix,index));
+        path = fullfile(destination,sprintf('%s-%08d.bin',prefix,index));
     end
 
     function commitPair()
         if checkpoint, writeJson(cursorFile,cursor); end
     end
 
-    function reportAdvance(phase,completed)
-        elapsed = toc(started);
-        if elapsed - progressAt >= 0.3 || completed == pairCount
-            emit(phase,completed,pairCount);
-            progressAt = elapsed;
-        end
-    end
-
-    function paused = pauseStage(phase,completed,skipped)
+    function paused = shouldPause()
         paused = checkpoint && pauseRequested();
-        if paused
-            if ~skipped, emit(phase,completed,pairCount); end
-            publishPause(phase,completed,pairCount);
-        end
     end
 
-    function paused = saveSession(stage,phase,name)
-        paused = jasmine_save_sessions(request,roi,maskPositions,imageSize,x,y,pairCount,stride,background, ...
-            @sessionPauseRequested,emit,stage);
-        if paused
-            sessionDir = fullfile(request.destination,'session');
-            if isfield(request,'sessionOutput'), sessionDir = request.sessionOutput; end
-            completed = double(isfile(fullfile(sessionDir,name)));
-            publishPause(phase,completed,1);
-        end
-    end
-
-    function paused = sessionPauseRequested()
-        paused = checkpoint && pauseRequested();
+    function paused = pauseStage(phase,completed,total)
+        paused = shouldPause();
+        if paused, publishPause(phase,completed,total); end
     end
 end
 
-function [pool,workers,message] = openProcessPool(request,remaining)
+function target = sessionTarget(directory,path,first,last,filtered)
+[~,name] = fileparts(path);
+target = struct('path',path,'template',fullfile(directory,'session',[name '.template.mat']), ...
+    'pairStart',first,'pairEnd',last,'filtered',filtered);
+end
+
+function discard(path)
+if isfile(path), delete(path); end
+end
+
+function savePositions(path,globalAutoPositions)
+temp = [path '.tmp.mat'];
+save(temp,'globalAutoPositions');
+publishFile(temp,path);
+end
+
+function [pool,workers,blockSize,message] = openProcessPool(request,remaining,chunkCount)
 pool = [];
-workers = 1;
-message = 'MATLAB 使用 1 个工作进程（串行）。';
-if ~isfield(request,'validationWorkers') || request.validationWorkers == 1, return; end
-requested = request.validationWorkers;
-cpuCount = request.validationCpuCount;
-automatic = requested == 0;
-if automatic
-    if remaining < 32, return; end
-    requested = min(8,max(1,floor(cpuCount/2)));
+mode = 'normal';
+if isfield(request,'performanceMode'), mode = request.performanceMode; end
+switch mode
+    case 'eco'
+        maxWorkers = 3; targetThreads = 6; reserveGB = 3; util = 0.60; blockSize = 8;
+    case 'normal'
+        maxWorkers = 6; targetThreads = 12; reserveGB = 2; util = 0.80; blockSize = 16;
+    case 'fast'
+        maxWorkers = 10; targetThreads = 18; reserveGB = 1; util = 0.92; blockSize = 32;
+    otherwise
+        error('JasmineWhite:Mode','Unknown performance mode.');
 end
-limit = cpuCount;
+if isfield(request,'validationWorkers') && request.validationWorkers > 0, maxWorkers = request.validationWorkers; end
+cpuCount = feature('numcores');
+if isfield(request,'validationCpuCount'), cpuCount = request.validationCpuCount; end
+memLimit = maxWorkers;
 if ispc
     [~,system] = memory;
-    limit = min(limit,max(1,floor(system.PhysicalMemory.Available / (2*1024^3))-1));
+    availGB = system.PhysicalMemory.Available / 1024^3;
+    budgetGB = max(0,(availGB-reserveGB)*util);
+    memLimit = max(1,floor(budgetGB/0.85));
 end
-desired = min([requested,remaining,limit]);
-if desired < 2, return; end
-if isempty(ver('parallel')) || ~license('test','Distrib_Computing_Toolbox')
-    message = 'Parallel Computing Toolbox 不可用，MATLAB 回退到串行。';
-    return
-end
-try
-    cluster = parcluster('Processes');
-    desired = min(desired,cluster.NumWorkers);
-    if desired < 2, return; end
-    storage = fullfile(request.destination,'validation-pool');
-    if ~isfolder(storage)
-        [made,errorMessage] = mkdir(storage);
-        assert(made,'JasmineWhite:Output','Unable to create worker directory: %s',errorMessage);
-    end
-    cluster.JobStorageLocation = storage;
-    pool = parpool(cluster,desired);
-    workers = pool.NumWorkers;
-    if automatic
-        message = sprintf('MATLAB 自动分配 %d 个工作进程。',workers);
-    elseif workers < requested
-        message = sprintf('MATLAB 使用 %d 个工作进程（请求 %d，受当前资源或配置限制）。',workers,requested);
-    else
-        message = sprintf('MATLAB 使用 %d 个工作进程。',workers);
-    end
-catch err
-    message = sprintf('MATLAB 并行池无法启动，回退到串行：%s',err.message);
-end
-end
-
-function runParallelFft(starts,blockSize,total,stride,workers,constant)
-parfor (block = 1:numel(starts), workers)
-    context = constant.Value;
-    firstPair = starts(block);
-    lastPair = min(total,firstPair+blockSize-1);
-    B = [];
-    for pair = firstPair:lastPair
-        first = (pair-1)*stride+1;
-        if stride == 1 && ~isempty(B)
-            A = B;
-        else
-            A = readPreparedFrame(context.preparedDirectory,first,context.imageSize);
+workers = max(1,min([maxWorkers,memLimit,remaining]));
+reason = '';
+if workers > 1
+    try
+        cluster = parcluster('Processes');
+        workers = min(workers,cluster.NumWorkers);
+        if workers > 1
+            pool = parpool('Processes',workers);
+            workers = pool.NumWorkers;
+            threadsPerWorker = max(1,floor(min(cpuCount,targetThreads)/workers));
+            setup = parfevalOnAll(pool,@maxNumCompThreads,0,threadsPerWorker);
+            wait(setup);
+            if ~isempty(setup.Error), throw(setup.Error); end
         end
-        B = readPreparedFrame(context.preparedDirectory,first+1,context.imageSize);
-        saveFftPair(pair,A,B,context.destination,context.roi,context.converted,context.options, ...
-            context.imageSize,context.x,context.y);
+    catch err
+        if ~isempty(pool), delete(pool); pool = []; end
+        workers = 1;
+        reason = [' 并行池不可用，回退到串行。' err.message];
+    end
+end
+threadsPerWorker = max(1,floor(min(cpuCount,targetThreads)/workers));
+if workers == 1, maxNumCompThreads(threadsPerWorker); end
+message = sprintf('MATLAB %s 档，%d 个进程，每进程 %d 个线程，每块 %d 对，共 %d 段。%s', ...
+    mode,workers,threadsPerWorker,blockSize,chunkCount,reason);
+end
+
+function ranges = fftBlocks(starts,blockSize,last,workers,shared)
+ranges = zeros(numel(starts),5);
+if workers == 1
+    ranges(1,:) = fftBlock(shared,starts(1),min(last,starts(1)+blockSize-1));
+else
+    parfor (block = 1:numel(starts), workers)
+        % Only the parallel.pool.Constant handle is broadcast, never its payload.
+        ranges(block,:) = fftBlock(shared.Value,starts(block),min(last,starts(block)+blockSize-1)); %#ok<PFBNS>
     end
 end
 end
 
-function frame = readPreparedFrame(directory,index,expectedSize)
-frame = jasmine_read_piv_pixels(fullfile(directory,sprintf('%08d.pixels',index)));
-if ~isempty(expectedSize)
-    assert(isequal(size(frame),expectedSize), ...
-        'JasmineWhite:ROI', 'ROI image size differs from source frame %d.',index);
+function bounds = fftBlock(context,firstPair,lastPair)
+bounds = zeros(1,5);
+B = [];
+for pair = firstPair:lastPair
+    first = (pair-1)*context.stride+1;
+    if context.stride == 1 && ~isempty(B)
+        A = B;
+    else
+        A = readFrame(context.reader,first);
+    end
+    B = readFrame(context.reader,first+1);
+    [~,~,current] = saveFftPair(pair,A,B,context.destination,context.reader.roi,context.converted, ...
+        context.options,context.reader.imageSize,context.x,context.y);
+    bounds = mergeRange(bounds,current);
 end
 end
 
-function [x,y] = saveFftPair(pair,A,B,destination,roi,converted,options,imageSize,x,y)
+function frame = readFrame(reader,index)
+if isempty(reader.directory)
+    frame = jasmine_prepare_frame(reader.files,index,reader.imageSize,reader.background,reader.settings,reader.roi);
+else
+    frame = jasmine_read_piv_pixels(fullfile(reader.directory,sprintf('%08d.pixels',index)));
+    if ~isempty(reader.imageSize)
+        assert(isequal(size(frame),reader.imageSize),'JasmineWhite:ROI','Image size differs at frame %d.',index);
+    end
+end
+end
+
+function bounds = velocityRange(u,v)
+valid = isfinite(u) & isfinite(v);
+bounds = zeros(1,5);
+if any(valid(:))
+    u = u(valid); v = v(valid);
+    bounds = [double([min(u(:)),max(u(:)),min(v(:)),max(v(:))]),nnz(valid)];
+end
+end
+
+function result = mergeRange(a,b)
+if a(5) == 0, result = b; return; end
+if b(5) == 0, result = a; return; end
+result = [min(a(1),b(1)),max(a(2),b(2)),min(a(3),b(3)),max(a(4),b(4)),a(5)+b(5)];
+end
+
+function [x,y,bounds] = saveFftPair(pair,A,B,destination,roi,converted,options,imageSize,x,y)
 assert(isequal(size(A),imageSize), ...
     'JasmineWhite:ImageSize', 'Image dimensions changed at pair %d.',pair);
 stages = jasmine_vector_stages();
@@ -316,52 +376,51 @@ if isempty(peakU), peakU = nan(size(x),'single'); end
 if isempty(peakV), peakV = nan(size(x),'single'); end
 if isempty(quality), quality = zeros(size(x),'single'); end
 if isempty(uncertainty), uncertainty = zeros(size(x),'single'); end
+bounds = zeros(1,5);
+if options.velocityAuto, bounds = velocityRange(single(u),single(v)); end
 path = fullfile(destination,sprintf('fft-%08d.bin',pair));
 writeBinary(path,[],{u,v,type,peakU,peakV,quality,uncertainty});
 end
 
-function positions = batchAutoPositions(destination,x,y,total)
-results = cell(4,total);
-for index = 1:total
-    path = fullfile(destination,sprintf('fft-%08d.bin',index));
-    [u,v] = readFftPair(path,size(x));
-    results(:,index) = {x;y;u;v};
-end
-stages = jasmine_vector_stages();
-positions = stages.autoPositions(results);
-end
-
-function results = validateChunk(first,last,destination,x,y,options,useCorrelation,writesFinal,workers,autoPositions)
+function [totals,sample] = validateChunk(first,last,destination,x,y,options,workers,autoPositions,extended,previewOnly)
+% Workers commit their own binary fields. Only counters and one preview cross
+% the process boundary, regardless of the number of vectors in a block.
 count = last-first+1;
-results = cell(1,count);
+counts = zeros(count,4);
+samples = cell(count,1);
 if workers == 1
     for offset = 1:count
-        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal,autoPositions);
+        [counts(offset,:),samples{offset}] = validatePair(first+offset-1,destination,x,y,options,autoPositions,extended,previewOnly);
     end
 else
     parfor (offset = 1:count, workers)
-        results{offset} = validatePair(first+offset-1,destination,x,y,options,useCorrelation,writesFinal,autoPositions);
+        [counts(offset,:),samples{offset}] = validatePair(first+offset-1,destination,x,y,options,autoPositions,extended,previewOnly);
     end
 end
+totals = sum(counts,1);
+sample = samples{1};
 end
 
-function result = validatePair(index,destination,x,y,options,useCorrelation,writesFinal,autoPositions)
+function [counts,sample] = validatePair(index,destination,x,y,options,autoPositions,extended,previewOnly)
 path = fullfile(destination,sprintf('fft-%08d.bin',index));
 [rawU,rawV,type,u2,v2,correlation,uncertainty] = readFftPair(path,size(x));
 stages = jasmine_vector_stages();
-[applyValidation,autoApplied,regionCleanup] = stages.validation(x,y,rawU,rawV,type,u2,v2,correlation,options,autoPositions);
-[u,v,status,filteredType,derivativeU,derivativeV] = applyValidation(useCorrelation);
+[applyValidation,autoApplied,regionCleanup] = stages.validation(x,y,rawU,rawV,type,u2,v2,correlation,options,autoPositions); %#ok<ASGLU>
+if extended && options.interpolate
+    [u,v,status,filteredType,derivativeU,derivativeV] = applyValidation(options.correlation);
+    writeBinary(fullfile(destination,sprintf('derivative-%08d.bin',index)),[],{derivativeU,derivativeV});
+else
+    [u,v,status,filteredType] = applyValidation(options.correlation);
+end
 clear regionCleanup applyValidation
-result = [];
-if writesFinal
-    result = struct('u',u,'v',v,'correlation',correlation,'uncertainty',uncertainty, ...
-        'filteredType',filteredType,'derivativeU',derivativeU,'derivativeV',derivativeV,'counts',histcounts(status,-0.5:1:3.5));
-    if index == 1
-        result.rawU = rawU;
-        result.rawV = rawV;
-        result.status = status;
-        result.autoApplied = autoApplied;
-    end
+writeBinary(fullfile(destination,sprintf('dat-%08d.bin',index)),[],{u,v,correlation,uncertainty});
+if ~previewOnly
+    writeBinary(fullfile(destination,sprintf('filtered-type-%08d.bin',index)),[],{filteredType});
+end
+counts = histcounts(status,-0.5:1:3.5);
+sample = [];
+if index == 1
+    sample = struct('u',u,'v',v,'rawU',rawU,'rawV',rawV,'status',status,'autoApplied',autoApplied);
 end
 end
 

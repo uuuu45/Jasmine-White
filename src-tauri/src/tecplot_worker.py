@@ -33,7 +33,6 @@ DEFAULTS = {'speed': (0, 600), 'u': (-600, 600), 'v': (-600, 600), 'vorticity': 
 PIXEL_DEFAULTS = {'speed': (0, 12), 'u': (-12, 12), 'v': (-12, 12), 'vorticity': (-.09, .09)}
 SPEED_INPUT = ('x', 'y', 'u', 'v', 'isNaN')
 SPEED_VARIABLE = 'Velocity Magnitude'
-REQUIRED = {*SPEED_INPUT, 'magnitude', 'vorticity'}
 STREAM_DIRECTIONS = ('both', 'forward', 'reverse')
 SPEED_TARGET_BANDS = 12
 # Tecplot 360 EX 2024 R1 Diverging - Blue/Red, sampled from a 13-level banded contour.
@@ -117,8 +116,7 @@ def read_frame(path, units, calibration, speed_only=False):
         header = ''.join(header)
         variables = re.search(r'^\s*VARIABLES\s*=\s*([^\r\n]+)', header, re.I | re.M)
         names = tuple(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', variables[1])) if variables else ()
-        required = set(SPEED_INPUT) if speed_only else REQUIRED
-        if not required.issubset(names) or len(set(names)) != len(names):
+        if not set(SPEED_INPUT).issubset(names) or len(set(names)) != len(names):
             raise ValueError(f'{path.name} 缺少必需的 PIVlab 变量或变量重复。')
         dims = [re.search(rf'\b{axis}\s*=\s*(\d+)', zone, re.I) for axis in 'IJK']
         if (not re.search(r'\b(?:F|DATAPACKING)\s*=\s*POINT\b', zone, re.I)
@@ -131,6 +129,12 @@ def read_frame(path, units, calibration, speed_only=False):
     if speed_only:
         data = data[:, [names.index(name) for name in SPEED_INPUT]]
         names = SPEED_INPUT
+    elif len(names) == len(SPEED_INPUT):
+        # Treat non-finite compact velocities like blanked vectors, including
+        # values from external five-column writers that omitted the flag.
+        for name in ('u', 'v'):
+            component = data[:, names.index(name)]
+            component[~np.isfinite(component)] = np.nan
     elif np.isinf(data).any():
         raise ValueError(f'{path.name} 的数据含有无穷大。')
     frame = Frame(names, shape, data)
@@ -146,8 +150,8 @@ def read_frame(path, units, calibration, speed_only=False):
     if units == 'pixel':
         if not raw:
             raise ValueError(f'{path.name} 缺少未校准的像素单位，无法按像素导出。')
-        return frame
-    if raw:
+        spatial = velocity = gradient = 1
+    elif raw:
         if calibration is None:
             raise ValueError(f'{path.name} 使用像素数据，请先选择包含 mm_per_px 和 interval_ms 的校准 JSON。')
         spatial, seconds = calibration
@@ -156,7 +160,7 @@ def read_frame(path, units, calibration, speed_only=False):
         spatial = velocity = 1000
         gradient = 1
     elif '# BATCH_UNITS: mm mm/s' in header:
-        return frame
+        spatial = velocity = gradient = 1
     else:
         raise ValueError(f'{path.name} 的坐标和速度单位无法识别。')
     factors = dict.fromkeys(GRADIENTS, gradient)
@@ -167,6 +171,15 @@ def read_frame(path, units, calibration, speed_only=False):
     if np.isinf(data).any() and not speed_only:
         raise ValueError(f'{path.name} 校准后数值溢出。')
     frame.velocity_scale = velocity
+    if not speed_only:
+        if 'magnitude' not in names:
+            magnitude = np.where(frame.valid, np.hypot(frame.column('u'), frame.column('v')), np.nan)
+            frame.names += ('magnitude',)
+            frame.data = np.column_stack((frame.data, magnitude))
+        if 'vorticity' not in names:
+            frame.names += ('vorticity',)
+            frame.data = np.column_stack((frame.data, np.full(len(data), np.nan)))
+            recompute_vorticity(frame, None, 1, allow_empty=True)
     return frame
 
 
@@ -233,7 +246,7 @@ def smoothing_response(shape, strength):
     return 1 / (1 + strength * (y[:, None] + x[None, :]) ** 2)
 
 
-def recompute_vorticity(frame, strength, step, mean=False):
+def recompute_vorticity(frame, strength, step, mean=False, *, allow_empty=False):
     from scipy.ndimage import minimum_filter1d
 
     x, y = (frame.column(name).reshape(frame.shape) for name in ('x', 'y'))
@@ -241,7 +254,7 @@ def recompute_vorticity(frame, strength, step, mean=False):
     if (not np.allclose(x, xs[None, :]) or not np.allclose(y, ys[:, None])
             or any(not (np.all(np.diff(axis) > 0) or np.all(np.diff(axis) < 0)) for axis in (xs, ys))):
         raise ValueError('涡量后处理需要严格单调的矩形网格。')
-    if min(frame.shape) <= 2 * step:
+    if not allow_empty and min(frame.shape) <= 2 * step:
         raise ValueError(f'涡量差分半径 {step} 个网格超出当前 DAT 的网格尺寸。')
     valid = frame.valid.reshape(frame.shape)
     velocity = np.stack([frame.column(name).reshape(frame.shape) for name in ('u', 'v')], axis=-1)
@@ -257,8 +270,9 @@ def recompute_vorticity(frame, strength, step, mean=False):
     width = 2 * step + 1
     stencil = (minimum_filter1d(valid, width, axis=0, mode='constant')
                & minimum_filter1d(valid, width, axis=1, mode='constant'))
-    if not stencil.any():
+    if not allow_empty and not stencil.any():
         raise ValueError(f'差分半径 {step} 个网格在当前有效 ROI / Mask 内没有完整的差分模板。')
+    velocity[~valid] = np.nan
     middle = slice(step, -step)
     uy = (velocity[2 * step:, middle, 0] - velocity[:-2 * step, middle, 0]) / (ys[2 * step:] - ys[:-2 * step])[:, None]
     vx = (velocity[middle, 2 * step:, 1] - velocity[middle, :-2 * step, 1]) / (xs[2 * step:] - xs[:-2 * step])[None, :]
@@ -299,6 +313,13 @@ def read_mean(sources, first, units, calibration, phase, postprocess=None):
     result.column('x')[:] = reference[:, 0]
     result.column('y')[:] = reference[:, 1]
     u, v = (result.column(name).reshape(first.shape) for name in ('u', 'v'))
+    if VORTICITY_MASK in result.names:
+        # The mean has its own valid domain. Never average per-frame stencil masks.
+        result.column('isNaN')[:] = (~(np.isfinite(u) & np.isfinite(v))).ravel()
+        result.column('magnitude')[:] = np.hypot(u, v).ravel()
+        if postprocess:
+            return postprocess(result, mean=True)
+        return recompute_vorticity(result, None, 1, mean=True, allow_empty=True)
     omega = np.gradient(v, xs, axis=1) - np.gradient(u, ys, axis=0)
     valid = np.isfinite(u) & np.isfinite(v)
     if postprocess is None:
@@ -380,6 +401,8 @@ def get_ranges(settings, shared, products, units, sample=None):
         if auto != 'manual':
             column = sample.column(PRODUCTS[product][1])
             values = np.abs(column[sample.valid & np.isfinite(column)])
+            if not values.size:
+                raise ValueError(f'{PRODUCTS[product][0]} 在时均场中没有可用的色标数值。')
             result[product] = nice_color_range(product, range_upper(values, auto))
             continue
         low, high = ranges.get(product, defaults[product])

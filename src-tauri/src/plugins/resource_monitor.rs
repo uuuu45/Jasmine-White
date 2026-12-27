@@ -1,3 +1,73 @@
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SystemResources {
+    cpu_cores: usize,
+    total_ram_bytes: u64,
+    available_ram_bytes: u64,
+    target_free_disk_bytes: u64,
+    target_drive: String,
+    recommended_workers_eco: usize,
+    recommended_workers_normal: usize,
+    recommended_workers_fast: usize,
+}
+
+fn recommend(available: u64, cap: usize, reserve: f64, util: f64) -> usize {
+    let gib = available as f64 / 1024_f64.powi(3);
+    let budget = (gib - reserve).max(0.0) * util;
+    ((budget / 0.85).floor() as usize).clamp(1, cap)
+}
+
+#[tauri::command]
+pub(crate) fn inspect_system_resources(root: Option<String>) -> Result<SystemResources, String> {
+    #[cfg(windows)]
+    {
+        use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let target = root.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| ".".into());
+        let target = dunce::canonicalize(target).map_err(|err| format!("无法定位目标目录：{err}"))?;
+        let target_drive = target.components().next().ok_or("无法定位目标卷。")?
+            .as_os_str().to_string_lossy().into_owned();
+        let mut path: Vec<_> = target.as_os_str().encode_wide().collect();
+        if !path.ends_with(&[b'\\' as u16]) { path.push(b'\\' as u16); }
+        path.push(0);
+        let mut free = 0;
+        if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, null_mut(), null_mut()) } == 0 {
+            return Err(format!("无法查询目标卷空间：{}", std::io::Error::last_os_error()));
+        }
+        let memory = windows::physical_memory().ok_or("无法查询物理内存。")?;
+        let available = memory.ullAvailPhys;
+        Ok(SystemResources {
+            cpu_cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            total_ram_bytes: memory.ullTotalPhys,
+            available_ram_bytes: available,
+            target_free_disk_bytes: free,
+            target_drive,
+            recommended_workers_eco: recommend(available, 3, 3.0, 0.60),
+            recommended_workers_normal: recommend(available, 6, 2.0, 0.80),
+            recommended_workers_fast: recommend(available, 10, 1.0, 0.92),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        Err("系统资源预检目前仅支持 Windows。".into())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resource_recommendations_respect_memory() {
+    assert_eq!(recommend(0, 10, 1.0, 0.92), 1);
+    assert_eq!(recommend(5 << 30, 6, 2.0, 0.80), 2);
+    assert_eq!(recommend(64 << 30, 3, 3.0, 0.60), 3);
+    #[cfg(windows)]
+    {
+        let resources = inspect_system_resources(None).unwrap();
+        assert!(resources.total_ram_bytes >= resources.available_ram_bytes && resources.total_ram_bytes > 0);
+        assert!(!resources.target_drive.is_empty());
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 pub struct Usage {
     cpu: Option<f64>,
@@ -146,11 +216,16 @@ mod windows {
         engines.into_values().reduce(f64::max).map(|value| value.min(100.0))
     }
 
-    fn memory() -> Option<f64> {
+    pub(super) fn physical_memory() -> Option<MEMORYSTATUSEX> {
         let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 || memory.ullTotalPhys == 0 {
             return None;
         }
+        Some(memory)
+    }
+
+    fn memory() -> Option<f64> {
+        let memory = physical_memory()?;
         let used = memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys);
         Some(100.0 * used as f64 / memory.ullTotalPhys as f64)
     }

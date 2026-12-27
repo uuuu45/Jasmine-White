@@ -9,7 +9,7 @@ use crate::{
     mask_editor::native_geometry,
     piv_batch::{batch_image_prefix, configuration, dat_stage, finish_dat, prepare_with_matlab, BatchOutcome, Event, Progress},
     piv_checkpoint as checkpoint,
-    piv_dat::{Engine, RunEngines},
+    piv_dat::{Engine, ExportOptions, RunEngines},
     piv_preprocessed::PreparedImages,
     pivlab::{job_id, JobDirectory, Settings, PIV_JOB},
     pivlab_calculation::{effective_calculation, Calculation, Trial, TrialImages},
@@ -66,6 +66,7 @@ async fn trial<R: Runtime>(
 async fn analyze(
     root: String, case: String, images: usize, preprocessing: Settings,
     on_progress: Channel<Event>, python_preprocessing: Option<bool>, run_id: Option<String>, reuse_preprocessed: Option<bool>,
+    dat_format: Option<String>, performance_mode: Option<String>,
 ) -> Result<BatchOutcome, String> {
     blocking(move || {
         let _guard = PIV_JOB.try_lock().map_err(|_| "已有 Python 任务正在运行。")?;
@@ -75,7 +76,8 @@ async fn analyze(
         Progress::step(&on_progress, "read", 0, images);
         let available = image_names(&root, &case)?;
         let stride = if preprocessing.pairing == "pairwise" { 2 } else { 1 };
-        let names = batch_image_prefix(&available, images)?;
+        let names = batch_image_prefix(&available, images, stride)?;
+        let mut export = ExportOptions::parse(dat_format.as_deref(), performance_mode.as_deref())?;
         Progress::step(&on_progress, "read", images, images);
         let raw = raw_directory(&root, &case)?;
         let case_folder = raw.parent().ok_or("无法读取工况目录。")?;
@@ -112,10 +114,19 @@ async fn analyze(
             if let Some(reuse) = reuse_preprocessed { request["reusePreprocessed"] = json!(reuse); }
         }
         let sources = if backgrounds.is_empty() { &files } else { &backgrounds };
-        job.set_signature(&request, sources, geometry.as_deref())?;
+        if export.format == crate::piv_dat::DatFormat::Compact5 {
+            request["datFormat"] = json!(export.format);
+        }
+        if let Err(error) = job.set_signature(&request, sources, geometry.as_deref()) {
+            // Pre-compact checkpoints have no format in their signature.
+            if dat_format.is_some() { return Err(error); }
+            request.as_object_mut().unwrap().remove("datFormat");
+            job.set_signature(&request, sources, geometry.as_deref())?;
+            export.format = crate::piv_dat::DatFormat::Extended14;
+        }
         Progress::configuration(&on_progress, configuration(&root, &case, Ok(&options)));
         if directory.join("summary.json").is_file() {
-            return finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, &on_progress);
+            return finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, export, &on_progress);
         }
         fs::write(directory.join("jasmine_vector_trial.py"), include_bytes!("jasmine_vector_trial.py"))
             .map_err(|error| error.to_string())?;
@@ -164,6 +175,6 @@ async fn analyze(
         if directory.join("paused.json").is_file() {
             return Ok(BatchOutcome::Paused { paused: true });
         }
-        finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, &on_progress)
+        finish_dat(directory, &output, &id, names, stride, Some(&job), None, engines, export, &on_progress)
     }).await
 }

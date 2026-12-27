@@ -69,27 +69,41 @@ small { color: var(--muted); font-size: 12px; }
 }
 
 .nav-group button {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
   gap: 11px;
-  min-height: 42px;
+  min-height: 40px;
   margin: 3px 0;
   padding: 7px 12px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   text-align: left;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
 }
 
-.nav-group button:hover { background: var(--nav-hover); }
+.nav-group button:hover { background: var(--nav-hover); color: #f5f7fa; }
 .nav-group button[aria-current] {
-  background: linear-gradient(var(--nav-selected-top), var(--nav-selected-bottom));
-  border-color: color-mix(in srgb, var(--nav-selected-top) 90%, white);
-  color: var(--nav-selected-text);
+  background: var(--nav-active-bg);
+  border-color: var(--nav-active-border);
+  color: var(--nav-active-text);
   font-weight: 650;
 }
+.nav-group button[aria-current]::before {
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--nav-accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--nav-accent) 65%, transparent);
+  content: '';
+}
+.nav-group button[aria-current] svg { color: var(--nav-accent); }
 
 .topbar, .statusbar {
   min-width: 0;
@@ -180,7 +194,18 @@ small { color: var(--muted); font-size: 12px; }
 }
 .workspace > * { flex: 0 0 auto; }
 .workspace[data-portrait] { z-index: 1; }
-.workspace[data-portrait] :where(.panel) { background-color: color-mix(in srgb, var(--panel) 70%, transparent); }
+.workspace[data-portrait] :where(.panel, .context, .metric) {
+  background-color: var(--glass-bg);
+}
+.workspace[data-portrait] :where(.actions) {
+  background-color: var(--glass-actions);
+}
+.workspace[data-portrait] :where(.theme-options button, .background-option, .background-placement, .piv-run-node, .piv-chunk-ribbon, .piv-run-detail, .piv-run-log, .piv-run-output, .piv-run-monitor-empty) {
+  background-color: var(--glass-well);
+}
+.workspace[data-portrait] :where(.theme-options button[aria-pressed='true']) {
+  background-color: color-mix(in srgb, var(--accent-wash) 76%, transparent);
+}
 .page-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .page-icon { width: 44px; height: 44px; color: var(--accent); background: var(--accent-wash); border: 1px solid var(--line); }
 .page-heading h1 { font-size: 25px; font-weight: 650; line-height: 1.28; }
@@ -218,6 +243,8 @@ small { color: var(--muted); font-size: 12px; }
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);
+  box-shadow: inset 0 1px 0 var(--panel-highlight), var(--panel-shadow);
+  transition: border-color 160ms var(--ease);
 }
 
 .panel-heading {
@@ -266,18 +293,25 @@ input[type='range'] { width: 100%; }
   align-items: center;
   gap: 7px;
   width: auto;
-  padding: 6px 12px;
-  font-weight: 580;
+  padding: 6px 13px;
+  font-weight: 600;
   text-align: center;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease), transform 120ms var(--ease), box-shadow 140ms var(--ease);
 }
-.button:not(:disabled):hover { border-color: var(--accent); }
-.button:disabled { opacity: .73; color: var(--muted); }
+.button:not(:disabled):hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--well)); }
+.button:not(:disabled):active { transform: translateY(0.5px); }
+.button:disabled { opacity: .62; color: var(--muted); }
 .button.primary {
   color: var(--primary-text);
-  background: linear-gradient(var(--primary-top), var(--primary-bottom));
-  border-color: var(--accent);
+  background: linear-gradient(180deg, var(--primary-top), var(--primary-bottom));
+  border-color: color-mix(in srgb, var(--primary-top) 75%, var(--accent));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%), 0 2px 10px -4px color-mix(in srgb, var(--accent) 55%, transparent);
 }
-.button.primary:disabled { opacity: .77; }
+.button.primary:not(:disabled):hover {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--primary-top) 92%, white), var(--primary-bottom));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 32%), 0 4px 14px -4px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.button.primary:disabled { opacity: .66; box-shadow: none; }
 .button.danger { color: var(--danger); }
 .button.path-button { padding-inline: 11px; }
 

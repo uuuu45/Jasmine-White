@@ -349,6 +349,89 @@ class SpeedWorkflowTest(unittest.TestCase):
         self.assertEqual(result['files'], 4)
 
 
+class CompactDatTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def source(self, name='a.dat', scale=1, hole=False, extended=False, units='pixel'):
+        y, x = np.mgrid[:7, :7].astype(float)
+        mask = np.zeros_like(x)
+        u, v = scale * 3 * y, scale * x
+        if hole:
+            mask[3, 2] = 1
+            u[3, 2] = v[3, 2] = 0
+        names = worker.SPEED_INPUT
+        fields = [x, y, u, v, mask]
+        if extended:
+            names += ('vorticity', 'magnitude', 'divergence', 'Q_criterion', 'shear_rate',
+                      'simple_strain', 'vector_direction', 'correlation_map', 'uncertainty_map')
+            fields.extend(np.full_like(x, i) for i in range(10, 19))
+        path = self.root / name
+        worker.Frame(names, x.shape, np.column_stack([a.ravel() for a in fields])).write(path, units)
+        return path
+
+    def test_pixel_speed_and_image_coordinate_sign(self):
+        path = self.source(hole=True)
+        original = path.read_bytes()
+        frame = worker.read_frame(path, 'pixel', None)
+        self.assertAlmostEqual(frame.column('magnitude')[24], np.hypot(9, 3))
+        self.assertTrue(np.isnan(frame.column('magnitude')[23]))
+        self.assertEqual(frame.column('vorticity')[25], 2)
+        self.assertTrue(frame.valid[24])
+        for index in (0, 16, 22, 23, 24, 30):
+            self.assertTrue(np.isnan(frame.column('vorticity')[index]))
+            self.assertEqual(frame.column(worker.VORTICITY_MASK)[index], 1)
+        self.assertEqual(worker.read_frame(path, 'pixel', None, speed_only=True).names, worker.SPEED_INPUT)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_nonfinite_velocities_do_not_contaminate_neighbors(self):
+        path = self.source()
+        path.write_text(path.read_text().replace('2 3 9 2 0', '2 3 inf 2 0'))
+        frame = worker.read_frame(path, 'pixel', None)
+        self.assertFalse(frame.valid[23])
+        self.assertTrue(np.isnan(frame.column('magnitude')[23]))
+        self.assertEqual(frame.column(worker.VORTICITY_MASK)[24], 1)
+        self.assertEqual(frame.column('vorticity')[25], 2)
+
+    def test_calibrate_before_differentiating(self):
+        path = self.source()
+        frame = worker.read_frame(path, 'physical', (.25, .02))
+        self.assertAlmostEqual(frame.column('magnitude')[24], np.hypot(9, 3) * 12.5)
+        self.assertAlmostEqual(frame.column('vorticity')[24], 100)
+        self.assertEqual(frame.velocity_scale, 12.5)
+
+    def test_physical_sources(self):
+        path = self.source(units='physical')
+        mm = worker.read_frame(path, 'physical', None)
+        self.assertEqual(mm.column('vorticity')[24], 2)
+        path.write_text(path.read_text().replace('mm', 'm'))
+        si = worker.read_frame(path, 'physical', None)
+        self.assertAlmostEqual(si.column('magnitude')[24], 1000 * np.hypot(9, 3))
+        self.assertAlmostEqual(si.column('vorticity')[24], 2)
+
+    def test_mean_rebuilds_stencil_with_existing_mean_sign(self):
+        sources = [self.source(hole=True), self.source('b.dat', scale=3)]
+        first = worker.read_frame(sources[0], 'pixel', None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mean = worker.read_mean(sources, first, 'pixel', None, 'mean')
+        self.assertAlmostEqual(mean.column('magnitude')[24], 2 * np.hypot(9, 3))
+        self.assertEqual(mean.column('vorticity')[25], -4)
+        self.assertEqual(mean.column(worker.VORTICITY_MASK)[24], 0)
+        self.assertTrue(mean.valid[0])
+        self.assertEqual(mean.column(worker.VORTICITY_MASK)[0], 1)
+
+    def test_extended_columns_preserved(self):
+        path = self.source(extended=True)
+        original = path.read_bytes()
+        frame = worker.read_frame(path, 'pixel', None)
+        self.assertEqual(len(frame.names), 14)
+        np.testing.assert_array_equal(frame.column('vorticity'), 10)
+        np.testing.assert_array_equal(frame.column('magnitude'), 11)
+        self.assertEqual(path.read_bytes(), original)
+
+
 class VorticityPostprocessingTest(unittest.TestCase):
     def frame(self, size=9):
         y, x = np.mgrid[:size, :size] * 8.

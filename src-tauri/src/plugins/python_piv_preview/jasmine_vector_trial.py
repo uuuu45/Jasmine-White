@@ -307,7 +307,7 @@ def largest_region(mask):
     return region
 
 
-def velocity_bounds(u, v, valid):
+def velocity_bounds(u, v, valid, scale=1.0):
     if valid.sum() < 5:
         return None
     data = np.stack((u[valid], v[valid])).astype(float)
@@ -337,17 +337,34 @@ def velocity_bounds(u, v, valid):
         density = np.apply_along_axis(
             lambda vector: np.convolve(np.pad(vector, 2*sigma, mode='edge'),kernel,mode='valid'), axis, density)
     region = largest_region(density > .333)
-    return (region, low, span) if region.any() else None
+    if not region.any():
+        return None
+    scale = min(2.0, max(1.0, float(scale)))
+    if scale > 1.0 + 1e-9:
+        from scipy.ndimage import distance_transform_edt
+        ys, xs = np.nonzero(region)
+        rx = max((xs.max() - xs.min()) / 2.0, 0.5)
+        ry = max((ys.max() - ys.min()) / 2.0, 0.5)
+        pad_x = int(np.ceil((scale - 1.0) * rx)) + 1
+        pad_y = int(np.ceil((scale - 1.0) * ry)) + 1
+        step_x = span[0] / (n - 1)
+        step_y = span[1] / (n - 1)
+        padded = np.pad(region, ((pad_y, pad_y), (pad_x, pad_x)), constant_values=False)
+        dist = distance_transform_edt(~padded, sampling=(1.0 / ry, 1.0 / rx))
+        region = dist <= (scale - 1.0)
+        low = np.array([low[0] - pad_x * step_x, low[1] - pad_y * step_y], dtype=float)
+        span = np.array([span[0] + 2 * pad_x * step_x, span[1] + 2 * pad_y * step_y], dtype=float)
+    return (region, low, span)
 
 
 def inside_bounds(u,v,bounds):
     region, low, span = bounds
-    n = len(region)
+    h, w = region.shape
     uu = (u-low[0])/span[0]
     vv = (v-low[1])/span[1]
     finite = np.isfinite(uu) & np.isfinite(vv)
-    x = np.rint(np.where(finite,uu,0).clip(0,1)*(n-1)).astype(np.intp)
-    y = np.rint(np.where(finite,vv,0).clip(0,1)*(n-1)).astype(np.intp)
+    x = np.rint(np.where(finite,uu,0).clip(0,1)*(w-1)).astype(np.intp)
+    y = np.rint(np.where(finite,vv,0).clip(0,1)*(h-1)).astype(np.intp)
     return region[y,x] & finite & (uu >= 0) & (uu <= 1) & (vv >= 0) & (vv <= 1)
 
 
@@ -451,7 +468,9 @@ def measured_vectors(raw):
 
 
 def correlation_velocity_bounds(raw, options):
-    return velocity_bounds(raw.u,raw.v,measured_vectors(raw)) if options['velocityAuto'] else None
+    if not options['velocityAuto']:
+        return None
+    return velocity_bounds(raw.u, raw.v, measured_vectors(raw), options.get('velocityAutoScale', 1.0))
 
 
 def validate_correlation(raw, options, bounds, find_alternates, *, image_validation=False):
